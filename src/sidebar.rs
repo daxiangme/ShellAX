@@ -1560,6 +1560,16 @@ impl Root {
                     false,
                 )
                 .on_click(cx.listener(|this, _, w, cx| this.save_current_place(w, cx))),
+            )
+            .child(
+                self.strip_btn(
+                    "rail-hide",
+                    IconName::ChevronRight,
+                    action_tip(t("ui.toggle_right_rail"), &Action::ToggleRightRail.binding()),
+                    false,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.run(Action::ToggleRightRail, w, cx))),
             );
         rail
     }

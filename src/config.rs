@@ -23,7 +23,7 @@ d!(s_system, String, "system".into());
 d!(s_block, String, "block".into());
 d!(s_visual, String, "visual".into());
 d!(s_auto, String, "auto".into());
-d!(s_both, String, "both".into());
+d!(s_right, String, "right".into());
 d!(s_ask, String, "ask".into());
 d!(s_kh, String, "~/.ssh/known_hosts".into());
 d!(s_sc, String, "~/.ssh/config".into());
@@ -110,6 +110,8 @@ pub struct Appearance {
     pub ui_font_size: f32,
     /// Skip non-essential animations (menus, dialogs, toasts, skeleton pulses).
     pub reduce_motion: bool,
+    /// Clean / Zen mode: hides icon rails, bottom bars, and floating pane buttons at once.
+    pub clean_mode: bool,
 }
 impl Default for Appearance {
     fn default() -> Self {
@@ -123,6 +125,7 @@ impl Default for Appearance {
             opacity: f_opacity(),
             ui_font_size: f_ui(),
             reduce_motion: false,
+            clean_mode: false,
         }
     }
 }
@@ -207,6 +210,12 @@ pub struct Terminal {
     pub show_cwd: bool,
     /// Compact CPU / memory / disk / load / latency readout on the right of the path bar.
     pub show_host_stats: bool,
+    /// Bottom-most status bar (local terminal button, connection status, size, encoding, theme, mode).
+    #[serde(default = "t")]
+    pub show_statusbar: bool,
+    /// Hovering split/close floating action bar at the top-right of each terminal pane.
+    #[serde(default = "t")]
+    pub show_pane_actions: bool,
     /// On connect, turn on ls/grep colors for this session only. Does not edit remote shell rc files.
     #[serde(default = "t")]
     pub style: bool,
@@ -243,6 +252,8 @@ impl Default for Terminal {
             padding: f_pad(),
             show_cwd: t(),
             show_host_stats: t(),
+            show_statusbar: t(),
+            show_pane_actions: t(),
             style: t(),
             prompt_style: s_system(),
             prompt_override: false,
@@ -276,17 +287,25 @@ pub struct Suggest {
     pub ai: bool,
     /// history dropdown under the cursor while typing
     pub popup: bool,
+    /// Prioritize commands run in the current working directory and suppress cross-directory relative scripts
+    #[serde(default = "t")]
+    pub dir_aware: bool,
+    /// Suggest scripts / executable files from the current working directory for `./` or script runners
+    #[serde(default = "t")]
+    pub dir_files: bool,
 }
 impl Default for Suggest {
     fn default() -> Self {
         Self {
             enabled: t(),
-            accept: s_both(),
+            accept: s_right(),
             local_history: t(),
             remote_history: t(),
             filter_patterns: vec!["(?i)vault +login".into()],
             ai: false,
             popup: t(),
+            dir_aware: t(),
+            dir_files: t(),
         }
     }
 }
@@ -756,6 +775,10 @@ pub struct Sidebar {
     pub bottom_tab: String,
     /// Left tool window collapsed (activity strip only).
     pub panel_hidden: bool,
+    /// Also hide the left 36px activity icon strip when the left sidebar panel is collapsed.
+    pub hide_strip_when_collapsed: bool,
+    /// Hide the right 36px session tool icon strip.
+    pub right_rail_hidden: bool,
     /// 工具模块：收藏与最近使用的工具 id。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools_fav: Vec<String>,
@@ -788,6 +811,8 @@ impl Default for Sidebar {
             bottom_height: BOTTOM_H,
             bottom_tab: "transfers".into(),
             panel_hidden: false,
+            hide_strip_when_collapsed: false,
+            right_rail_hidden: false,
             tools_fav: vec![],
             tools_recent: vec![],
             empty_hide: vec![],
@@ -1351,6 +1376,22 @@ impl Settings {
         matches!(self.get(path), Some(toml::Value::Boolean(true)))
     }
 
+    pub fn left_strip_auto_hide(&self) -> bool {
+        self.appearance.clean_mode || self.sidebar.hide_strip_when_collapsed
+    }
+    pub fn right_rail_hidden(&self) -> bool {
+        self.appearance.clean_mode || self.sidebar.right_rail_hidden
+    }
+    pub fn cwd_bar_visible(&self) -> bool {
+        !self.appearance.clean_mode && self.terminal.show_cwd
+    }
+    pub fn statusbar_visible(&self) -> bool {
+        !self.appearance.clean_mode && self.terminal.show_statusbar
+    }
+    pub fn pane_actions_visible(&self) -> bool {
+        !self.appearance.clean_mode && self.terminal.show_pane_actions
+    }
+
     /// Production = carries the production tag itself or through a group.
     pub fn host_is_production(&self, h: &HostEntry) -> bool {
         ssh_term_proto::hosttree::is_production(h, &self.groups, &self.tags.production)
@@ -1716,6 +1757,29 @@ mod tests {
         let text = toml::to_string_pretty(&s).unwrap();
         assert!(!text.contains("[[db]]"));
         assert_eq!(Settings::parse(&text).unwrap(), s);
+    }
+    #[test]
+    fn clean_mode_and_suggest_defaults() {
+        let mut s = Settings::default();
+        assert_eq!(s.suggest.accept, "right");
+        assert!(!s.appearance.clean_mode);
+        assert!(!s.sidebar.hide_strip_when_collapsed);
+        assert!(!s.sidebar.right_rail_hidden);
+        assert!(s.terminal.show_cwd);
+        assert!(s.terminal.show_statusbar);
+        assert!(s.terminal.show_pane_actions);
+        assert!(!s.left_strip_auto_hide());
+        assert!(!s.right_rail_hidden());
+        assert!(s.cwd_bar_visible());
+        assert!(s.statusbar_visible());
+        assert!(s.pane_actions_visible());
+
+        s.appearance.clean_mode = true;
+        assert!(s.left_strip_auto_hide());
+        assert!(s.right_rail_hidden());
+        assert!(!s.cwd_bar_visible());
+        assert!(!s.statusbar_visible());
+        assert!(!s.pane_actions_visible());
     }
     #[test]
     fn db_assets_share_groups() {

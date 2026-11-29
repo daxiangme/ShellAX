@@ -670,6 +670,24 @@ impl SettingsView {
             ),
             r(
                 Appearance,
+                t("ui.clean_mode"),
+                t("ui.clean_mode_desc"),
+                Ctl::Toggle("appearance.clean_mode"),
+            ),
+            r(
+                Appearance,
+                t("ui.hide_left_strip_collapsed"),
+                t("ui.hide_left_strip_collapsed_desc"),
+                Ctl::Toggle("sidebar.hide_strip_when_collapsed"),
+            ),
+            r(
+                Appearance,
+                t("ui.hide_right_rail"),
+                t("ui.hide_right_rail_desc"),
+                Ctl::Toggle("sidebar.right_rail_hidden"),
+            ),
+            r(
+                Appearance,
                 t("ui.dock_multi"),
                 t("ui.dock_multi_desc"),
                 Ctl::Toggle("sidebar.dock_multi"),
@@ -739,6 +757,18 @@ impl SettingsView {
                 t("ui.show_host_stats"),
                 t("ui.show_host_stats_desc"),
                 Ctl::Toggle("terminal.show_host_stats"),
+            ),
+            r(
+                Terminal,
+                t("ui.show_statusbar"),
+                t("ui.show_statusbar_desc"),
+                Ctl::Toggle("terminal.show_statusbar"),
+            ),
+            r(
+                Terminal,
+                t("ui.show_pane_actions"),
+                t("ui.show_pane_actions_desc"),
+                Ctl::Toggle("terminal.show_pane_actions"),
             ),
             r(
                 Terminal,
@@ -852,6 +882,18 @@ impl SettingsView {
                 t("ui.hist_popup"),
                 t("ui.hist_popup.d"),
                 Ctl::Toggle("suggest.popup"),
+            ),
+            r(
+                Suggest,
+                t("ui.suggest_dir_aware"),
+                t("ui.suggest_dir_aware_desc"),
+                Ctl::Toggle("suggest.dir_aware"),
+            ),
+            r(
+                Suggest,
+                t("ui.suggest_dir_files"),
+                t("ui.suggest_dir_files_desc"),
+                Ctl::Toggle("suggest.dir_files"),
             ),
             r(
                 Suggest,

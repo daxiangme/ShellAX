@@ -21,6 +21,10 @@ pub fn init(rt: tokio::runtime::Handle, prompts: ssh::Prompts) {
     let _ = RT.set((rt, prompts));
 }
 
+pub fn runtime() -> Option<tokio::runtime::Handle> {
+    RT.get().map(|(rt, _)| rt.clone())
+}
+
 pub fn host_key(target: Option<&SshTarget>) -> String {
     target
         .map(|t| t.pool_key())

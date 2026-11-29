@@ -4101,6 +4101,12 @@ impl Root {
                     }
                     SettingsEvent::Changed(path) => {
                         this.settings_dirty.push(path.clone());
+                        if path == "appearance.clean_mode"
+                            && config::get().appearance.clean_mode
+                            && this.sidebar_visible
+                        {
+                            this.toggle_sidebar(cx);
+                        }
                         if path == "sidebar.dock_multi" && !config::get().sidebar.dock_multi {
                             this.collapse_docks_to_latest(window, cx);
                         }
@@ -4322,6 +4328,31 @@ impl Root {
                 self.toast(t("ui.command_suggestion_history_cleared").into(), cx);
             }
             Action::ToggleSidebar => self.toggle_sidebar(cx),
+            Action::ToggleCleanMode => {
+                let next = !config::get().appearance.clean_mode;
+                self.report(config::update(|s| s.appearance.clean_mode = next), cx);
+                if next && self.sidebar_visible {
+                    self.toggle_sidebar(cx);
+                }
+            }
+            Action::ToggleRightRail => {
+                self.report(
+                    config::update(|s| s.sidebar.right_rail_hidden = !s.sidebar.right_rail_hidden),
+                    cx,
+                );
+            }
+            Action::ToggleStatusbar => {
+                self.report(
+                    config::update(|s| s.terminal.show_statusbar = !s.terminal.show_statusbar),
+                    cx,
+                );
+            }
+            Action::ToggleCwdBar => {
+                self.report(
+                    config::update(|s| s.terminal.show_cwd = !s.terminal.show_cwd),
+                    cx,
+                );
+            }
             Action::SettingsPermissions => self.open_settings(Cat::Permissions, window, cx),
             Action::SettingsAppearance => self.open_settings(Cat::Appearance, window, cx),
             Action::SettingsTerminal => self.open_settings(Cat::Terminal, window, cx),
@@ -4399,7 +4430,7 @@ impl Root {
         if pane.as_ref().is_some_and(|p| p.read(cx).embedded()) {
             return None;
         }
-        if !config::get().terminal.show_cwd {
+        if !config::get().cwd_bar_visible() {
             return None;
         }
         let local = pane
@@ -4472,7 +4503,29 @@ impl Root {
                     }),
             );
         }
-        row = row.child(crumb_row).children(stats);
+        row = row
+            .child(crumb_row)
+            .children(stats)
+            .child(
+                div()
+                    .id("cwd-hide")
+                    .size(px(18.))
+                    .rounded(px(ui::R_SM))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .opacity(0.55)
+                    .hover(|d| d.opacity(1.0).bg(theme::hover_bg()))
+                    .tooltip(crate::ui::tip(t("ui.hide_bar")))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _w, cx| {
+                        this.report(config::update(|s| s.terminal.show_cwd = false), cx);
+                        cx.notify();
+                    }))
+                    .child(icon(IconName::X, ui::IC_XS, c(cur().overlay0))),
+            );
         Some(row.into_any_element())
     }
 
@@ -4534,7 +4587,9 @@ impl Root {
                                 .border_color(c(th.accent).opacity(0.32)),
                         );
                     }
-                    d = d.child(self.pane_header(p, pg, cx));
+                    if config::get().pane_actions_visible() {
+                        d = d.child(self.pane_header(p, pg, cx));
+                    }
                 }
                 if cx.has_active_drag() && self.tabs.len() > 1 {
                     // drop zones for a dragged tab: left/right quarter, top/bottom half of the middle (PRD US-03)
@@ -4802,8 +4857,15 @@ impl Render for Root {
             .flex()
             .items_center()
             .overflow_hidden();
-        // 侧栏收起后标签栏左移贴近红黄绿按钮：扣除左侧活动栏（STRIP_W + CARD_GAP）已占据的宽度，避免留出大片死白
-        let collapsed_pad = (chrome::LIGHTS_W - activity::STRIP_W - CARD_GAP).max(4.);
+        let hide_left_strip = s.left_strip_auto_hide();
+        let show_right_rail = !s.right_rail_hidden();
+        let show_statusbar = s.statusbar_visible();
+        // 侧栏收起后标签栏左移贴近红黄绿按钮：仅在左侧活动栏仍保留时扣除其宽度，否则留出完整红绿灯宽度
+        let collapsed_pad = if hide_left_strip {
+            chrome::LIGHTS_W
+        } else {
+            (chrome::LIGHTS_W - activity::STRIP_W - CARD_GAP).max(4.)
+        };
         row = if mac && !chrome::NATIVE_LIGHTS && !self.sidebar_visible {
             row.child(self.lights(window, cx))
         } else if mac && chrome::NATIVE_LIGHTS {
@@ -4816,6 +4878,8 @@ impl Render for Root {
                 0.
             };
             row.pl(px(2. + (collapsed_pad - 2.) * (1. - p_sb)))
+        } else if hide_left_strip && !self.sidebar_visible {
+            row.pl(px(card_layout::EDGE_GAP))
         } else {
             row.pl(px(4.))
         };
@@ -5281,6 +5345,20 @@ impl Render for Root {
                     .flex_shrink_0()
                     .flex_grow(1.),
             );
+        let clean_on = s.appearance.clean_mode;
+        row = row.child(
+            ui::icon_button_state(
+                "title-clean",
+                if clean_on { IconName::Eye } else { IconName::EyeOff },
+                ui::IconBtn::Lg,
+                crate::sidebar::action_tip(t("ui.clean_mode"), &Action::ToggleCleanMode.binding()),
+                clean_on,
+                false,
+            )
+            .mr(px(2.))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, w, cx| this.run(Action::ToggleCleanMode, w, cx))),
+        );
         let gear_on = self.settings_active();
         row = row.child(
             ui::icon_button_state(
@@ -5472,73 +5550,85 @@ impl Render for Root {
                 .flex_shrink_0()
         };
         // 状态栏：24px 极简静默底栏（无多余顶框与竖线干扰，保持岛卡片悬浮呼吸感）
-        let statusbar = div()
-            .h(px(24.))
-            .px_3()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .text_size(px(ui::fs_caption()))
-            .text_color(theme::muted_text())
-            .child(
-                sb_btn("sb-local")
-                    .tooltip(crate::ui::tip(t("ui.local_terminal")))
-                    .on_click(cx.listener(|this, _, w, cx| this.new_tab(Spec::Local, w, cx)))
-                    .child(icon(IconName::SquareTerminal, ui::IC_XS, c(th.overlay1)))
-                    .child(t("ui.local_terminal")),
-            )
-            .child(sb_dot())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(div().size(px(6.)).rounded_full().bg(scolor))
-                    .child(status),
-            )
-            .when(!title.is_empty(), |d| {
-                d.child(sb_dot()).child(
-                    div()
-                        .min_w_0()
-                        .max_w(px(360.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_color(c(th.subtext))
-                        .child(title),
+        let statusbar = show_statusbar.then(|| {
+            div()
+                .h(px(24.))
+                .px_3()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(ui::fs_caption()))
+                .text_color(theme::muted_text())
+                .child(
+                    sb_btn("sb-local")
+                        .tooltip(crate::ui::tip(t("ui.local_terminal")))
+                        .on_click(cx.listener(|this, _, w, cx| this.new_tab(Spec::Local, w, cx)))
+                        .child(icon(IconName::SquareTerminal, ui::IC_XS, c(th.overlay1)))
+                        .child(t("ui.local_terminal")),
                 )
-            })
-            .child(div().flex_1())
-            .children(self.update_status_chip(cx))
-            .when(!hist.is_empty(), |d| d.child(hist).child(sb_dot()))
-            .when(!dims.is_empty(), |d| {
-                d.child(div().font_family(ui::mono_family()).child(dims))
-                    .child(sb_dot())
-            })
-            .child(div().font_family(ui::mono_family()).child("UTF-8"))
-            .child(sb_dot())
-            .child(
-                sb_btn("theme-btn")
-                    .on_click(cx.listener(|this, _, w, cx| this.cycle_theme(w, cx)))
-                    .child(icon(IconName::Palette, ui::IC_XS, c(th.overlay1)))
-                    .child(theme_label),
-            )
-            .child(
-                sb_btn("mode-btn")
-                    .rounded_full()
-                    .px(px(7.))
-                    .bg(mode_col.opacity(0.11))
-                    .text_color(mode_col)
-                    .font_weight(FontWeight::MEDIUM)
-                    .on_click(
-                        cx.listener(|this, _, w, cx| this.run(Action::CyclePermissionMode, w, cx)),
+                .child(sb_dot())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(div().size(px(6.)).rounded_full().bg(scolor))
+                        .child(status),
+                )
+                .when(!title.is_empty(), |d| {
+                    d.child(sb_dot()).child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(360.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(c(th.subtext))
+                            .child(title),
                     )
-                    .child(icon(IconName::Shield, ui::IC_XS, mode_col))
-                    .child(tf("main.perm_status", &[("mode", &mode.label())]))
-                    .when(org.is_some(), |d| {
-                        d.child(div().pl_1().child(t("main.org_badge")))
-                    }),
-            );
+                })
+                .child(div().flex_1())
+                .children(self.update_status_chip(cx))
+                .when(!hist.is_empty(), |d| d.child(hist).child(sb_dot()))
+                .when(!dims.is_empty(), |d| {
+                    d.child(div().font_family(ui::mono_family()).child(dims))
+                        .child(sb_dot())
+                })
+                .child(div().font_family(ui::mono_family()).child("UTF-8"))
+                .child(sb_dot())
+                .child(
+                    sb_btn("theme-btn")
+                        .on_click(cx.listener(|this, _, w, cx| this.cycle_theme(w, cx)))
+                        .child(icon(IconName::Palette, ui::IC_XS, c(th.overlay1)))
+                        .child(theme_label),
+                )
+                .child(
+                    sb_btn("mode-btn")
+                        .rounded_full()
+                        .px(px(7.))
+                        .bg(mode_col.opacity(0.11))
+                        .text_color(mode_col)
+                        .font_weight(FontWeight::MEDIUM)
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.run(Action::CyclePermissionMode, w, cx)
+                        }))
+                        .child(icon(IconName::Shield, ui::IC_XS, mode_col))
+                        .child(tf("main.perm_status", &[("mode", &mode.label())]))
+                        .when(org.is_some(), |d| {
+                            d.child(div().pl_1().child(t("main.org_badge")))
+                        }),
+                )
+                .child(
+                    sb_btn("sb-hide")
+                        .px(px(3.))
+                        .tooltip(crate::ui::tip(t("ui.hide_bar")))
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.report(config::update(|s| s.terminal.show_statusbar = false), cx);
+                            cx.notify();
+                        }))
+                        .child(icon(IconName::X, ui::IC_XS, c(th.overlay0))),
+                )
+        });
 
         // 顶层：活动图标栏 + 工具窗口（全高）| 右列 [标签栏 / 内容 / 底部工具窗口]
         let mut content = div()
@@ -5554,8 +5644,8 @@ impl Render for Root {
             window.request_animation_frame();
         }
         {
-            // 宽度跟着进度从 0 收到面板全宽，内容保持全宽被裁切（不淡入淡出），旁边的内容区一起让位。
-            // 图标栏与顶部标题行的结构在展开 / 收起 / 动画中完全一致（收起时只是面板宽度为 0），图标不会换父级或位移。
+            // 宽度跟着进度从 0（隐藏图标栏时）或 STRIP_W 收到面板全宽，内容保持全宽被裁切（不淡入淡出），旁边的内容区一起让位。
+            // 展开状态与动画中图标栏结构完全一致，收起且开启隐藏图标栏时连同 36px 活动栏一起让出空间。
             // 「ShellAX」只放在面板上方，随面板一起被裁掉。
             let open = self.sidebar_visible;
             let p = if open {
@@ -5568,87 +5658,96 @@ impl Render for Root {
                 0.
             };
             let w = self.sb_width;
-            let head_inner = if mac {
-                // macOS 原生风格：红黄绿按钮旁保持干净留白（Linear / Zed 风格，不堆叠冗余应用名）
-                let lights = if open {
-                    self.lights(window, cx)
-                } else {
-                    div()
-                        .w(px(chrome::LIGHTS_W))
-                        .flex_shrink_0()
-                        .into_any_element()
-                };
-                div()
-                    .h_full()
-                    .w(px(activity::STRIP_W + w))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .child(lights)
+            let left_w = if hide_left_strip {
+                (activity::STRIP_W + w) * p
             } else {
-                let name = div()
-                    .text_size(px(ui::fs_body()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(th.text))
-                    .whitespace_nowrap()
-                    .child("ShellAX");
-                let title = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .pl(px(12.))
-                    .child(crate::file_icon::brand_icon(ui::IC_MD))
-                    .child(name);
-                div()
-                    .h_full()
-                    .w(px(activity::STRIP_W + w))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .child(div().w(px(activity::STRIP_W)).h_full().flex_shrink_0())
-                    .child(title)
-            }
-            .child(chrome::drag_spacer("sb-drag"));
-            let head = chrome::drag_region(div().id("sb-chrome"))
-                .h(px(chrome::TAB_H))
-                .w_full()
-                .flex_shrink_0()
-                .overflow_hidden()
-                .window_control_area(gpui::WindowControlArea::Drag)
-                .child(head_inner);
-            let mut body_row = div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_hidden()
-                .flex()
-                .flex_row()
-                .child(strip);
-            if open {
-                let sb = self.tool_panel(window, cx);
-                body_row = body_row.child(
+                activity::STRIP_W + w * p
+            };
+            if left_w > 0.5 || !hide_left_strip {
+                let head_inner = if mac {
+                    // macOS 原生风格：红黄绿按钮旁保持干净留白（Linear / Zed 风格，不堆叠冗余应用名）
+                    let lights = if open {
+                        self.lights(window, cx)
+                    } else {
+                        div()
+                            .w(px(chrome::LIGHTS_W))
+                            .flex_shrink_0()
+                            .into_any_element()
+                    };
                     div()
                         .h_full()
-                        .w(px(w))
+                        .w(px(activity::STRIP_W + w))
                         .flex_shrink_0()
                         .flex()
-                        .flex_col()
-                        .pb(px(card_layout::EDGE_GAP))
-                        .child(sb),
-                );
-            }
-            content = content.child(
-                div()
-                    .h_full()
-                    .w(px(activity::STRIP_W + w * p))
-                    .min_w(px(0.))
+                        .items_center()
+                        .child(lights)
+                } else {
+                    let name = div()
+                        .text_size(px(ui::fs_body()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(th.text))
+                        .whitespace_nowrap()
+                        .child("ShellAX");
+                    let title = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .pl(px(12.))
+                        .child(crate::file_icon::brand_icon(ui::IC_MD))
+                        .child(name);
+                    div()
+                        .h_full()
+                        .w(px(activity::STRIP_W + w))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .child(div().w(px(activity::STRIP_W)).h_full().flex_shrink_0())
+                        .child(title)
+                }
+                .child(chrome::drag_spacer("sb-drag"));
+                let head = chrome::drag_region(div().id("sb-chrome"))
+                    .h(px(chrome::TAB_H))
+                    .w_full()
                     .flex_shrink_0()
                     .overflow_hidden()
+                    .window_control_area(gpui::WindowControlArea::Drag)
+                    .child(head_inner);
+                let mut body_row = div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
                     .flex()
-                    .flex_col()
-                    .child(head)
-                    .child(body_row),
-            );
+                    .flex_row()
+                    .child(strip);
+                if open {
+                    let sb = self.tool_panel(window, cx);
+                    body_row = body_row.child(
+                        div()
+                            .h_full()
+                            .w(px(w))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .pb(px(card_layout::EDGE_GAP))
+                            .child(sb),
+                    );
+                }
+                content = content.child(
+                    div()
+                        .h_full()
+                        .w(px(left_w))
+                        .min_w(px(0.))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(head)
+                        .child(body_row),
+                );
+            } else {
+                content = content.pl(px(card_layout::EDGE_GAP));
+            }
         }
         // 右侧栏自己带左侧间隙，并让间隙跟着栏宽一起收掉，避免收起结束时缝突然消失
         let mut work = div()
@@ -5669,8 +5768,9 @@ impl Render for Root {
             .flex_row()
             .items_stretch()
             .pb(px(card_layout::EDGE_GAP))
+            .when(!show_right_rail, |d| d.pr(px(card_layout::EDGE_GAP)))
             .child(work)
-            .child(self.tool_rail(cx));
+            .when(show_right_rail, |d| d.child(self.tool_rail(cx)));
         let mut right = div()
             .id("right-col")
             .flex_1()
@@ -5696,7 +5796,11 @@ impl Render for Root {
                 .child({
                     let panel = div()
                         .w_full()
-                        .pr(px(crate::activity::STRIP_W))
+                        .pr(px(if show_right_rail {
+                            crate::activity::STRIP_W
+                        } else {
+                            card_layout::EDGE_GAP
+                        }))
                         .pb(px(card_layout::EDGE_GAP))
                         .child(self.bottom_panel(cx));
                     match self.bottom_anim {
@@ -5728,7 +5832,10 @@ impl Render for Root {
                     && !k.modifiers.control
                     && !k.modifiers.alt
                     && !k.modifiers.platform;
-                if bare_tab {
+                if bare_tab
+                    && matches!(this.overlay, Overlay::None)
+                    && this.sb_modal.is_none()
+                {
                     if let Some(p) = this.tabs.get(this.active).and_then(|t| {
                         t.layout
                             .leaves()
@@ -5736,6 +5843,7 @@ impl Render for Root {
                             .find(|p| p.read(cx).focus.is_focused(w) && !p.read(cx).embedded())
                     }) {
                         p.update(cx, |v, cx| v.on_key(ev, w, cx));
+                        w.prevent_default();
                         cx.stop_propagation();
                         return;
                     }
@@ -5900,7 +6008,9 @@ impl Render for Root {
             || self.agent_hub.finish_task.is_some();
         root = root
             .child(body.when(modal_active, |d| d.opacity(0.28)))
-            .child(statusbar.when(modal_active, |d| d.opacity(0.28)));
+            .when_some(statusbar, |d, sb| {
+                d.child(sb.when(modal_active, |d| d.opacity(0.28)))
+            });
         if let Some(e) = chrome::resize_edges(window) {
             root = root.child(e);
         }
@@ -7543,19 +7653,21 @@ fn open_main(
                         let Some(ent) = weak.upgrade() else {
                             return;
                         };
-                        let shift = k.modifiers.shift;
                         let _ = ent.update(cx, |this, cx| {
                             if !matches!(this.overlay, Overlay::None) || this.sb_modal.is_some() {
                                 return;
                             }
-                            let Some(p) = this.tabs.get(this.active).and_then(|t| {
-                                t.layout.leaves().into_iter().find(|p| {
+                            let focused = this.tabs.get(this.active).is_some_and(|t| {
+                                t.layout.leaves().into_iter().any(|p| {
                                     p.read(cx).focus.is_focused(window) && !p.read(cx).embedded()
                                 })
-                            }) else {
+                            });
+                            if !focused {
                                 return;
-                            };
-                            p.update(cx, |v, cx| v.inject_tab(shift, window, cx));
+                            }
+                            // Only suppress GPUI keybinding-level Tab focus cycling here;
+                            // GPUI's finish_dispatch_key_event still runs Capture phase once,
+                            // where Root::capture_key_down forwards Tab to TermView::on_key.
                             window.prevent_default();
                             cx.stop_propagation();
                         });

@@ -25,7 +25,9 @@ use ssh_term_proto::agent::{self, AgentState, DetectionInput, Manifest};
 use ssh_term_proto::boxdraw;
 use ssh_term_proto::policy::{self, Effect, Risk};
 use ssh_term_proto::ssh::SshTarget;
-use ssh_term_proto::suggest::{History, InputTracker, Key};
+use ssh_term_proto::suggest::{
+    cwd_matches, DirFile, History, InputTracker, Key, MatchSource, SuggestCtx,
+};
 use ssh_term_proto::term::{Session, Size};
 
 use crate::theme::{c, cur, scheme, term_color, Scheme, Theme};
@@ -882,7 +884,7 @@ fn pop_key(sel: Option<usize>, n: usize, key: &str) -> PopKey {
         ("up", None) => PopKey::Select(n - 1),
         ("up", Some(i)) => PopKey::Select((i + n - 1) % n),
         ("enter" | "tab", Some(i)) => PopKey::Accept(i.min(n - 1)),
-        ("enter", None) => PopKey::CloseAndPass,
+        ("enter" | "tab", None) => PopKey::CloseAndPass,
         ("escape", _) => PopKey::Close,
         _ => PopKey::Pass,
     }
@@ -909,6 +911,13 @@ pub struct PendingAgentResume {
     pub session_id: String,
     pub transcript_path: Option<String>,
     pub cmd: String,
+}
+
+struct DirCmdCache {
+    cwd: String,
+    files: Vec<DirFile>,
+    fetched_at: Instant,
+    in_flight: bool,
 }
 
 pub struct TermView {
@@ -995,6 +1004,7 @@ pub struct TermView {
     /// History dropdown under the cursor while typing at the prompt.
     hist_pop: Option<HistPop>,
     hist_pop_seq: u64,
+    dir_cache: Option<DirCmdCache>,
     /// Enter already written to the PTY in this key handler.
     enter_sent: bool,
     /// Input the dropdown was closed for (Esc / accepted); it reopens once the input changes.
@@ -1475,6 +1485,7 @@ impl TermView {
             ai_inline_seq: 0,
             hist_pop: None,
             hist_pop_seq: 0,
+            dir_cache: None,
             enter_sent: false,
             hist_pop_dismissed: None,
             ai_inline: None,
@@ -1695,10 +1706,19 @@ impl TermView {
                 if was || self.failed.is_some() {
                     cx.notify();
                 }
+                self.maybe_refresh_dir_cache(true, cx);
             }
         }
         self.last_activity = Instant::now();
         self.st.borrow_mut().blink_on = true;
+        if let Some(ls) = self.line_state() {
+            if !ls.alt_screen && ls.prompt_col.is_none() {
+                self.tracker.observe_screen(&ls.before_cursor);
+            }
+            if !ls.alt_screen && self.agent.is_none() {
+                self.maybe_refresh_dir_cache(false, cx);
+            }
+        }
         let sug = self.compute_suggestion();
         if sug.is_none() {
             self.schedule_ai_suggestion(cx);
@@ -2388,8 +2408,108 @@ fn clip_caption(s: &str) -> String {
         }
         self.current_input().filter(|i| !i.trim().is_empty())
     }
+    fn suggest_home(&self) -> Option<String> {
+        match self.spec {
+            Spec::Local => std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok(),
+            Spec::Ssh(_) => None,
+        }
+    }
+    fn cached_dir_files(&self, cwd: Option<&str>, home: Option<&str>) -> &[DirFile] {
+        self.dir_cache
+            .as_ref()
+            .filter(|c| cwd_matches(Some(&c.cwd), cwd, home))
+            .map(|c| c.files.as_slice())
+            .unwrap_or(&[])
+    }
+    fn maybe_refresh_dir_cache(&mut self, force: bool, cx: &mut Context<Self>) {
+        let cfg = config::get();
+        if !cfg.suggest.enabled || (!cfg.suggest.dir_files && !cfg.suggest.dir_aware) {
+            return;
+        }
+        let Some(cwd) = self.shell_cwd() else {
+            return;
+        };
+        let home = self.suggest_home();
+        if let Some(c) = &self.dir_cache {
+            if cwd_matches(Some(&c.cwd), Some(&cwd), home.as_deref()) {
+                if c.in_flight {
+                    return;
+                }
+                let ttl = if force {
+                    Duration::from_millis(600)
+                } else {
+                    Duration::from_secs(5)
+                };
+                if c.fetched_at.elapsed() < ttl {
+                    return;
+                }
+            }
+        }
+        let keep_files = self
+            .dir_cache
+            .as_ref()
+            .filter(|c| cwd_matches(Some(&c.cwd), Some(&cwd), home.as_deref()))
+            .map(|c| c.files.clone())
+            .unwrap_or_default();
+        self.dir_cache = Some(DirCmdCache {
+            cwd: cwd.clone(),
+            files: keep_files,
+            fetched_at: Instant::now(),
+            in_flight: true,
+        });
+        let spec = self.spec.clone();
+        let cwd_req = cwd.clone();
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move {
+                    match spec {
+                        Spec::Local => list_local_dir_files(&cwd_req),
+                        Spec::Ssh(target) => list_remote_dir_files(&target, &cwd_req),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                let h = v.suggest_home();
+                if let Some(c) = v.dir_cache.as_mut() {
+                    if cwd_matches(Some(&c.cwd), Some(&cwd), h.as_deref()) {
+                        c.in_flight = false;
+                        c.fetched_at = Instant::now();
+                        if let Some(files) = files {
+                            c.files = files;
+                        }
+                        if v.hist_pop.is_some() {
+                            v.refresh_hist_pop(cx);
+                        }
+                        let sug = v.compute_suggestion();
+                        if v.st.borrow().suggestion != sug {
+                            v.st.borrow_mut().suggestion = sug.or_else(|| v.ai_suggestion());
+                            v.repaint_grid(cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
     fn hist_pop_items(&self, input: &str) -> Vec<ssh_term_proto::suggest::Match> {
-        self.history.lock().unwrap().matches(input, HIST_POP_MAX)
+        let cfg = config::get();
+        let cwd = self.shell_cwd();
+        let home = self.suggest_home();
+        let files = self.cached_dir_files(cwd.as_deref(), home.as_deref());
+        let ctx = SuggestCtx {
+            cwd: cwd.as_deref(),
+            home: home.as_deref(),
+            dir_files: files,
+            dir_aware: cfg.suggest.dir_aware,
+            include_dir_files: cfg.suggest.dir_files,
+        };
+        self.history
+            .lock()
+            .unwrap()
+            .matches_in(input, &ctx, HIST_POP_MAX)
     }
     /// Keep the dropdown in step with the prompt line. While open it updates at once (no
     /// flicker); opening waits briefly so fast typing does not flash it.
@@ -2411,11 +2531,11 @@ fn clip_caption(s: &str) -> String {
             return;
         }
         self.hist_pop_dismissed = None;
-        if let Some(p) = self.hist_pop.as_mut() {
-            let items = self.history.lock().unwrap().matches(&input, HIST_POP_MAX);
+        if self.hist_pop.is_some() {
+            let items = self.hist_pop_items(&input);
             if items.is_empty() {
                 self.hist_pop = None;
-            } else {
+            } else if let Some(p) = self.hist_pop.as_mut() {
                 p.input = input;
                 p.items = items;
                 p.sel = None;
@@ -2498,9 +2618,13 @@ fn clip_caption(s: &str) -> String {
                 cx.notify();
                 true
             }
-            // close, then let the key reach the shell (runs the typed line)
+            // close, then let the key reach the shell (runs the typed line or shell completion)
             PopKey::CloseAndPass => {
-                self.hist_pop = None;
+                if let Some(p) = self.hist_pop.take() {
+                    if key == "tab" {
+                        self.hist_pop_dismissed = Some(p.input);
+                    }
+                }
                 cx.notify();
                 false
             }
@@ -2585,11 +2709,16 @@ fn clip_caption(s: &str) -> String {
                             v.hist_pop_accept(i, cx);
                         }),
                     )
-                    .child(crate::ui::icon(
-                        crate::ui::IconName::Clock,
-                        ui::IC_SM,
-                        c(th.overlay1),
-                    ))
+                    .child({
+                        let (ic, ic_col) = match m.source {
+                            MatchSource::DirFile => (crate::ui::IconName::FileCode, c(th.accent)),
+                            MatchSource::DirHistory => (crate::ui::IconName::Clock, c(th.accent)),
+                            MatchSource::GlobalHistory => {
+                                (crate::ui::IconName::Clock, c(th.overlay1))
+                            }
+                        };
+                        crate::ui::icon(ic, ui::IC_SM, ic_col)
+                    })
                     .child(
                         div()
                             .min_w_0()
@@ -2629,7 +2758,8 @@ fn clip_caption(s: &str) -> String {
     }
 
     fn compute_suggestion(&self) -> Option<String> {
-        if !config::get().suggest.enabled {
+        let cfg = config::get();
+        if !cfg.suggest.enabled {
             return None;
         }
         let ls = self.line_state()?;
@@ -2639,7 +2769,17 @@ fn clip_caption(s: &str) -> String {
         let (input, _) = self
             .tracker
             .current_input(&ls.before_cursor, ls.prompt_col)?;
-        self.history.lock().unwrap().suggest(&input)
+        let cwd = self.shell_cwd();
+        let home = self.suggest_home();
+        let files = self.cached_dir_files(cwd.as_deref(), home.as_deref());
+        let ctx = SuggestCtx {
+            cwd: cwd.as_deref(),
+            home: home.as_deref(),
+            dir_files: files,
+            dir_aware: cfg.suggest.dir_aware,
+            include_dir_files: cfg.suggest.dir_files,
+        };
+        self.history.lock().unwrap().suggest_in(&input, &ctx)
     }
 
     fn mode(&self) -> TermMode {
@@ -2779,6 +2919,14 @@ fn clip_caption(s: &str) -> String {
         self.paste_text(text, cx);
     }
 
+    fn anchor_tracker(&mut self) {
+        if let Some(ls) = self.line_state() {
+            if !ls.alt_screen && ls.prompt_col.is_none() {
+                self.tracker.anchor_prompt_hint(&ls.before_cursor);
+            }
+        }
+    }
+
     pub fn paste_text(&mut self, text: String, cx: &mut Context<Self>) {
         let Some(s) = self.session.clone() else {
             return;
@@ -2789,6 +2937,7 @@ fn clip_caption(s: &str) -> String {
             None
         };
         let bytes = paste_bytes(&text, self.mode().contains(TermMode::BRACKETED_PASTE));
+        self.anchor_tracker();
         self.tracker.key(Key::Other); // pasted text can't be tracked reliably
         self.scroll_to_bottom(cx);
         fanout(&s, bytes);
@@ -2801,22 +2950,6 @@ fn clip_caption(s: &str) -> String {
     }
 
     // ---------------- keyboard
-    /// Tab / Shift+Tab stay in the terminal: completion, or accept a suggestion when one is showing.
-    pub fn inject_tab(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let ev = KeyDownEvent {
-            keystroke: gpui::Keystroke {
-                key: "tab".into(),
-                key_char: None,
-                modifiers: gpui::Modifiers {
-                    shift,
-                    ..Default::default()
-                },
-            },
-            is_held: false,
-            prefer_character_input: false,
-        };
-        self.on_key(&ev, window, cx);
-    }
     pub(crate) fn on_key(
         &mut self,
         ev: &KeyDownEvent,
@@ -3002,7 +3135,11 @@ fn clip_caption(s: &str) -> String {
                             .tracker
                             .submitted_input(&ls.before_cursor, ls.prompt_col)
                         {
-                            self.history.lock().unwrap().add(&cmd);
+                            let cwd = self.shell_cwd();
+                            self.history
+                                .lock()
+                                .unwrap()
+                                .add_in(&cmd, cwd.as_deref());
                             // remember the command word for agent identification over SSH (not while an agent runs)
                             if config::get().audit.log_commands {
                                 let _ = crate::audit_log().append(
@@ -3046,6 +3183,9 @@ fn clip_caption(s: &str) -> String {
                     }
                 }
                 self.tracker.key(Key::Enter);
+                if let Some(c) = self.dir_cache.as_mut() {
+                    c.fetched_at = Instant::now() - Duration::from_secs(10);
+                }
             }
             "backspace" => {
                 self.tracker.key(Key::Backspace);
@@ -3068,6 +3208,7 @@ fn clip_caption(s: &str) -> String {
                     self.tracker
                         .key(Key::Text(std::str::from_utf8(&bytes).unwrap_or("")));
                 } else {
+                    self.anchor_tracker();
                     self.tracker.key(Key::Other);
                 }
             }
@@ -4502,11 +4643,12 @@ fn clip_caption(s: &str) -> String {
             return;
         };
         let mut bytes = vec![self.kill_line_byte()];
+        let cwd = self.shell_cwd();
         for line in lines {
             let one = line.replace(['\r', '\n'], " ");
             bytes.extend(one.as_bytes());
             bytes.push(b'\r');
-            self.history.lock().unwrap().add(&one);
+            self.history.lock().unwrap().add_in(&one, cwd.as_deref());
             if config::get().audit.log_commands {
                 let _ = crate::audit_log().append(
                     "command",
@@ -4643,7 +4785,11 @@ fn clip_caption(s: &str) -> String {
             .or_else(|| self.ctx_pending.clone())
             .unwrap_or_default();
         if !cmd.is_empty() {
-            self.history.lock().unwrap().add(&cmd);
+            let cwd = self.shell_cwd();
+            self.history
+                .lock()
+                .unwrap()
+                .add_in(&cmd, cwd.as_deref());
             if config::get().audit.log_commands {
                 let _ = crate::audit_log().append(
                     "command",
@@ -6363,14 +6509,100 @@ pub fn play_sound() {
     });
 }
 
+fn list_local_dir_files(cwd: &str) -> Option<Vec<DirFile>> {
+    let path = ssh_term_proto::hosts::expand_tilde(cwd);
+    let rd = std::fs::read_dir(&path).ok()?;
+    let mut out = Vec::new();
+    for entry in rd.take(500).flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        #[cfg(unix)]
+        let is_exec = {
+            use std::os::unix::fs::PermissionsExt;
+            !is_dir && (meta.permissions().mode() & 0o111) != 0
+        };
+        #[cfg(not(unix))]
+        let is_exec = !is_dir && {
+            let l = name.to_ascii_lowercase();
+            [".exe", ".cmd", ".bat", ".ps1", ".sh"]
+                .iter()
+                .any(|ext| l.ends_with(ext))
+        };
+        out.push(DirFile {
+            name,
+            is_exec,
+            is_dir,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Some(out)
+}
+
+fn parse_ls_fa(body: &str) -> Vec<DirFile> {
+    let mut out = Vec::new();
+    for raw in body.lines().take(500) {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let is_dir = line.ends_with('/');
+        let is_exec = line.ends_with('*');
+        let name = line
+            .trim_end_matches(['/', '*', '@', '|', '=', '%'])
+            .to_string();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        out.push(DirFile {
+            name,
+            is_exec,
+            is_dir,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn list_remote_dir_files(target: &SshTarget, cwd: &str) -> Option<Vec<DirFile>> {
+    let rt = crate::ctxmenu_view::runtime()?;
+    let tg = target.clone();
+    let q = ssh_term_proto::ctxmenu::quote_path(cwd);
+    let cmd = format!("ls -1FA -- {q} 2>/dev/null | head -n 500");
+    rt.block_on(async move {
+        let conn = ssh_term_proto::ssh::pooled(&tg).await?;
+        let (_, body) = conn.exec(&cmd, Duration::from_secs(2)).await.ok()?;
+        Some(parse_ls_fa(&String::from_utf8_lossy(&body)))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn parses_ls_fa_entries() {
+        let out = "dir/\ninstall_docker.sh*\nnotes.txt\n.\n..\nlink@\n";
+        let files = parse_ls_fa(out);
+        assert_eq!(files.len(), 4);
+        assert!(files.iter().any(|f| f.name == "dir" && f.is_dir && !f.is_exec));
+        assert!(files
+            .iter()
+            .any(|f| f.name == "install_docker.sh" && f.is_exec && !f.is_dir));
+        assert!(files
+            .iter()
+            .any(|f| f.name == "notes.txt" && !f.is_exec && !f.is_dir));
+    }
+
+    #[test]
     fn hist_pop_keys() {
-        // nothing selected on open: Enter runs the typed line, Tab / Right go to the shell
+        // nothing selected on open: Enter runs the typed line, Tab closes popup and goes to the shell
         assert_eq!(pop_key(None, 3, "enter"), PopKey::CloseAndPass);
-        assert_eq!(pop_key(None, 3, "tab"), PopKey::Pass);
+        assert_eq!(pop_key(None, 3, "tab"), PopKey::CloseAndPass);
         assert_eq!(pop_key(None, 3, "right"), PopKey::Pass);
         assert_eq!(pop_key(None, 3, "a"), PopKey::Pass);
         // Up/Down select (wrapping), then Enter / Tab fill
