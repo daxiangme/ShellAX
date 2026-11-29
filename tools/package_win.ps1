@@ -110,7 +110,8 @@ try {
     Copy-Item $exes['shellax.exe'] $stage
     Copy-Item $exes['shellax-cli.exe'] $stage
     Copy-Item (Join-Path $root 'THIRD_PARTY_NOTICES.md') $stage
-    Copy-Item (Join-Path $root 'docs\WINDOWS_TEST.md') $stage
+    $winTestDoc = Join-Path $root 'docs\WINDOWS_TEST.md'
+    if (Test-Path $winTestDoc) { Copy-Item $winTestDoc $stage }
 
     # ---- installer -------------------------------------------------------------------------------------
     $verTag = "v$version"
@@ -137,15 +138,17 @@ try {
     Move-Item (Join-Path $stage 'shellax.exe') $bundle
     Move-Item (Join-Path $stage 'shellax-cli.exe') $bundle
     Move-Item (Join-Path $stage 'THIRD_PARTY_NOTICES.md') $bundle
-    Move-Item (Join-Path $stage 'WINDOWS_TEST.md') $bundle
+    $stageWinTest = Join-Path $stage 'WINDOWS_TEST.md'
+    if (Test-Path $stageWinTest) { Move-Item $stageWinTest $bundle }
     Step "zipping -> $zip"
     Compress-Archive -Path $bundle -DestinationPath $zip -CompressionLevel Optimal
 } finally {
     Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# WINDOWS_TEST.md also travels outside the packages, as it did before.
-Copy-Item (Join-Path $root 'docs\WINDOWS_TEST.md') $Out -Force
+# WINDOWS_TEST.md also travels outside the packages when present locally.
+$winTestDocOut = Join-Path $root 'docs\WINDOWS_TEST.md'
+if (Test-Path $winTestDocOut) { Copy-Item $winTestDocOut $Out -Force }
 
 # ---- checksums -----------------------------------------------------------------------------------------
 Step 'writing SHA256SUMS.txt'

@@ -47,7 +47,7 @@ Section "Install"
   File "${SRC}\shellax.exe"
   File "${SRC}\shellax-cli.exe"
   File "${SRC}\THIRD_PARTY_NOTICES.md"
-  File "${SRC}\WINDOWS_TEST.md"
+  File /nonfatal "${SRC}\WINDOWS_TEST.md"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateDirectory "$SMPROGRAMS\${APP}"
   CreateShortcut "$SMPROGRAMS\${APP}\${APP}.lnk" "$INSTDIR\shellax.exe" "" "$INSTDIR\shellax.exe" 0
