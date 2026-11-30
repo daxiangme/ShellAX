@@ -4,13 +4,23 @@
 
 # ShellAX
 
-[中文](README.md)
+[中文](README.md) · [Download](https://github.com/daxiangme/ShellAX/releases) · [Screenshots](#interface) · [Build](#build) · [Changelog](CHANGELOG.md) · [LINUX DO](https://linux.do/)
 
-ShellAX is a cross-platform terminal and infrastructure workbench written in Rust and GPUI. One native window combines a terminal / SSH client, an **Agent Workbench**, SFTP, databases (including Dameng), Redis, Docker, Homebrew (macOS), port forwarding, and 50 built-in utilities, along with multi-agent orchestration, permission control, and a hash-chained audit log for AI agents.
+[![Release](https://img.shields.io/github/v/release/daxiangme/ShellAX?style=flat-square)](https://github.com/daxiangme/ShellAX/releases)
+[![License](https://img.shields.io/github/license/daxiangme/ShellAX?style=flat-square)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/Rust-GPUI-orange?style=flat-square)](https://github.com/daxiangme/ShellAX)
+[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue?style=flat-square)](#install)
 
-Platforms: Windows x64 and Mac (Apple Silicon). There is no Linux release build yet; build it from source.
+**ShellAX** is a cross-platform terminal and infrastructure workbench powered by **Rust + GPUI** native GPU rendering (not Electron or WebView). One native window combines **Terminal / SSH**, an **Agent Workbench**, **SFTP**, **12 databases (including Dameng) with Database MCP**, **Redis**, **Docker**, **Homebrew (macOS)**, **Port Forwarding**, and **50 built-in utilities**.
 
-What changed in each version is in the [changelog](CHANGELOG.md).
+### Highlights
+- **Native & Fast**: Hardware-accelerated Rust + GPUI UI with frosted glass translucency (native `NSGlassEffectView` on macOS) and a one-click **Clean mode (`Ctrl+Shift+Z`)** plus per-bar visibility toggles.
+- **Built for AI Coding Agents**: Scans Claude Code, Codex, and Antigravity sessions; tracks exact `ctx` context breakdowns, 5h/weekly subscription quotas, output speed, and parallel Git worktree tasks with policy & audit controls.
+- **All-in-One Ops Workbench**: Pooled SSH with drag-and-drop uploads, two-pane SFTP, MySQL/PostgreSQL/Dameng/SQL Server/ClickHouse/MongoDB + Database MCP, Redis, Docker, port forwarding, and 50 sandboxed Wasm utilities.
+- **Directory-Aware Suggestions**: Prioritizes history from the current working directory, suggests matching scripts in `cwd` (`./` and `bash`/`sh`/`python`/`node`), suppresses cross-directory relative script noise, and leaves `Tab` for native shell completion (`→` accepts inline suggestions by default).
+- **Local-First Security**: Key passphrases and API keys stay in the OS keychain (or encrypted fallback), never in plain config files; secrets are redacted before leaving the machine.
+
+> **Platforms**: Ready-to-run installers for **Windows x64** and **macOS (Apple Silicon)**; **Linux** (X11 / Wayland + system tray) builds directly from source via `cargo build --release`. See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## Interface
 
@@ -79,7 +89,7 @@ The bottom tool window has two tabs: **Transfers** and **Execution log** (what e
 ### Terminal and SSH
 - **Terminal**: local shell and SSH sessions, tabs, splits (drag a tab to a pane edge), regex search, rectangular selection, URL detection, OSC 52, keyword highlighting, Sixel / Kitty graphics, asciicast v2 recording and playback (recordings are redacted by default and skip hidden input), broadcast input (confirm when a target is a production host), layout snapshots and rollback, and restoring the last layout on startup.
 - **Local terminal prompt themes**: read-only detection of `Starship`, `Oh My Posh`, `Oh My Zsh`, `Powerlevel10k`, `posh-git`, `Clink`, or custom prompts on `zsh` / `bash` / `pwsh` / Windows PowerShell / `cmd.exe`. When unconfigured, 4 zero-dependency ANSI-16 presets (**Pure**, **Capsule**, **DevOps**, **Classic**) adapt to light/dark themes and read `.git/HEAD` (including worktrees) without touching local dotfiles, with live preview in onboarding and Settings.
-- **Suggestions and history**: gray ghost text from history (Right arrow or Tab to accept). While typing at the prompt, matching history can list under the cursor; Up/Down to choose, Enter or Tab to fill the line, Esc to close (this can be turned off). History can be kept per host or read from the remote shell. Commands that contain secrets are filtered; the rules are editable.
+- **Suggestions and history**: directory-aware gray ghost suggestions (`→` accepts by default, keeping `Tab` for native shell completion). Prioritizes commands previously run in the current working directory plus matching scripts/executables in `cwd` (for `./` and `bash`/`sh`/`python`/`node`), while suppressing relative script commands from other directories. A cursor-anchored dropdown lets you pick with Up/Down, fill with Enter or Tab, and dismiss with Esc (configurable in Settings). Sensitive commands containing secrets are filtered automatically.
 - **Terminal drag-and-drop upload**: drop local files onto an SSH terminal pane to upload them straight into the remote `cwd` (auto-renaming conflicts and refreshing the Directory card) or insert escaped paths; local terminals insert escaped paths directly.
 - **SSH**: public key, password, ssh-agent, and keyboard-interactive (2FA); `known_hosts` checks; `ProxyJump`; HTTP CONNECT and SOCKS5 proxies; connection reuse; automatic reconnect; optional remote `tmux` to keep the session.
 - **Hosts**: nested groups (`a/b/c`), color tags, a production mark, and a menu to change the group, place, or icon (8 colors, 12 folder glyphs, 11 host icons). Import from `~/.ssh/config`, open `ssh://` and `sftp://` links, and generate or import keys. Key passphrases and API keys go into the OS keychain, or an encrypted file if the keychain is unavailable. They are not written into the config file.
@@ -138,7 +148,7 @@ Six cards: **Host tools**, **AI assistant**, **Snippets**, **History**, **Direct
 
 ### Interface and settings
 - **9 built-in themes & frosted glass**: Light, Dark, Catppuccin Latte, Catppuccin Mocha, ShellAX Daylight, ShellAX Midnight, Linear Carbon, Linear Paper, and Tokyo Night (plus follow-the-system split preview), along with imported terminal palettes (ShellAX TOML, `.itermcolors`, and generic TOML). Windows use a soft translucent backdrop by default (`0.5–1.0` adjustable opacity, with native `NSGlassEffectView` glass layering on macOS), and solid elevated surfaces with scrims for modals and popovers.
-- **Global UX**: top-centered floating Toast notifications (with loading spinners and 4-step SSH diagnostics), Chinese and English UI, optional reduced motion, a Linux system tray showing running agent count, command palette (`Ctrl+Shift+P`), and customizable context menu and shortcuts.
+- **Global UX & Clean mode**: one-click **Clean mode (`Ctrl+Shift+Z`)** and independent toggles for icon strips, directory bar, bottom status bar, and pane hover actions (hides the left icon strip when collapsed while restoring full module icons when expanded); top-centered floating Toast notifications (with loading spinners and 4-step SSH diagnostics), Chinese and English UI, optional reduced motion, a Linux system tray showing running agent count, command palette (`Ctrl+Shift+P`), and customizable context menu and shortcuts.
 - **18 Settings categories**: General, Appearance, Terminal, Suggestions, SSH, Proxy, Credentials and keys, AI, External agents, Permissions, Tags, Audit, Session and layout, Shortcuts, Notifications, Context menu, Extensions, and About (General and About also include repository, issue feedback, and Star links).
 
 ### Updates
@@ -188,6 +198,11 @@ source testenv/test.env
 cargo test --release
 ```
 The test account, port, and password are only for the loopback environment.
+
+## Community & Acknowledgements
+
+- Thanks to the [LINUX DO](https://linux.do/) community for feedback and discussion
+- Bug reports and feature requests are welcome via [GitHub Issues](https://github.com/daxiangme/ShellAX/issues); if you find ShellAX useful, consider leaving a Star
 
 ## License
 ShellAX is AGPL-3.0. See [LICENSE](LICENSE). Third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [licenses/](licenses/).

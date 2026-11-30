@@ -4,13 +4,23 @@
 
 # ShellAX
 
-[English](README.en.md)
+[English](README.en.md) · [下载最新版](https://github.com/daxiangme/ShellAX/releases) · [功能截图](#界面) · [构建](#构建) · [更新记录](CHANGELOG.md) · [LINUX DO](https://linux.do/)
 
-ShellAX 是用 Rust + GPUI 编写的跨平台终端与基础设施工作台。在同一个原生窗口里集成终端 / SSH、**Agent 工作台**、SFTP、数据库（含达梦）、Redis、Docker、Homebrew（macOS）、端口转发与 50 个内置效率工具，并为本地与外部 AI Agent 提供并发编排、权限管控与审计能力。
+[![Release](https://img.shields.io/github/v/release/daxiangme/ShellAX?style=flat-square)](https://github.com/daxiangme/ShellAX/releases)
+[![License](https://img.shields.io/github/license/daxiangme/ShellAX?style=flat-square)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/Rust-GPUI-orange?style=flat-square)](https://github.com/daxiangme/ShellAX)
+[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue?style=flat-square)](#安装)
 
-支持平台：Windows x64、Mac（Apple Silicon）。Linux 暂无发布包，可从源码构建。
+**ShellAX** 是基于 **Rust + GPUI** 原生 GPU 渲染的跨平台终端与基础设施工作台（非 Electron / WebView）。在一个原生窗口里集成 **终端 / SSH**、**Agent 工作台**、**SFTP**、**12 种数据库（含达梦）与 DB MCP**、**Redis**、**Docker**、**Homebrew（macOS）**、**端口转发** 与 **50 个内置效率工具**。
 
-各版本详细变更见 [更新记录](CHANGELOG.md)。
+### 核心亮点
+- **原生轻量**：Rust + GPUI 硬件加速渲染，默认半透磨砂与 macOS 液态玻璃质感，支持一键「纯净模式（`Ctrl+Shift+Z`）」与侧栏/底栏按需隐藏。
+- **AI Agent 工作台**：原生扫描 Claude Code / Codex / Antigravity 会话，实时追踪 `ctx` 上下文构成、5h/周订阅额度与输出速率，支持 Git Worktree 并发编排与权限审计。
+- **全栈运维一体**：SSH 会话复用与拖入直传、双栏 SFTP、主流及国产数据库（含数据库 MCP 精细授权）、Redis、Docker、端口转发与 50 个 Wasm 沙箱效率工具。
+- **目录上下文命令推荐**：按当前目录历史优先 + 当前目录脚本补位，屏蔽跨目录相对脚本噪音，`Tab` 留给 Shell 原生补全，`→` 采纳行内建议。
+- **凭据不出本机**：密钥口令与 API Key 存入系统钥匙串（或加密文件），不写入明文配置，外发 AI 上下文自动脱敏。
+
+> **支持平台**：提供 **Windows x64** 与 **macOS（Apple Silicon）** 开箱安装包；**Linux**（支持 X11 / Wayland 与系统托盘）可通过 `cargo build --release` 从源码构建。各版本详细变更见 [更新记录](CHANGELOG.md)。
 
 ## 界面
 
@@ -77,7 +87,7 @@ ShellAX 是用 Rust + GPUI 编写的跨平台终端与基础设施工作台。�
 ### 终端与 SSH
 - **终端**：本地 shell 与 SSH 会话，多标签、分屏（拖动标签到面板边缘分屏）、正则搜索、矩形选择、URL 识别、OSC 52、关键字高亮、Sixel / Kitty 图形协议、asciicast v2 录制与回放（录制默认脱敏、不记录无回显输入）、广播输入（目标含生产主机时需确认）、布局快照与回滚、启动时恢复上次布局。
 - **本地终端提示符主题**：纯只读检测默认 Shell（`zsh` / `bash` / `pwsh` / Windows PowerShell / `cmd.exe`）是否已配置 `Starship`、`Oh My Posh`、`Oh My Zsh`、`Powerlevel10k`、`posh-git` 或自定义提示符；未配置时内置 **Pure 极简**、**Capsule 胶囊**、**DevOps 工程**、**Classic 经典** 4 套零依赖 ANSI 16 色样式（随深浅主题自适应，纯读 `.git/HEAD` 展示分支并兼容 worktree，不改写本地配置文件），支持在引导向导与设置中实时预览。
-- **命令建议与历史下拉**：基于历史的灰色命令建议（→ / Tab 接受）；在提示符输入时，光标下方可列出匹配的历史命令，上下键选择，回车或 Tab 填入当前行，Esc 关闭（可在设置中关闭）。历史可按主机记录，也可读取远端 shell 历史，含密钥等敏感命令会被过滤，过滤规则可自定义。
+- **命令建议与历史下拉**：基于当前目录上下文的灰色行内命令建议（默认 `→` 接受，把 `Tab` 完整留给 Shell 原生补全）。优先推荐当前目录执行过的历史命令及当前目录下的匹配脚本/可执行文件（支持 `./` 与 `bash`/`sh`/`python`/`node` 等），同时屏蔽其他目录的相对脚本噪音；在提示符输入时光标下方列出匹配候选，上下键选择，回车或 Tab 填入当前行，Esc 关闭（可在设置中调整或关闭）。历史可按主机记录，也可读取远端 shell 历史，含密钥等敏感命令会被自动过滤。
 - **终端拖入上传**：把本地文件拖入 SSH 终端窗格后，可一键上传至当前远程工作目录（同名自动保留副本并刷新目录栏）或插入转义路径；本地终端拖入直接插入转义路径。
 - **SSH**：公钥 / 密码 / ssh-agent / keyboard-interactive（2FA）认证，known_hosts 校验，ProxyJump，HTTP CONNECT / SOCKS5 代理，连接复用，断线自动重连，可选用远端 tmux 保持会话。
 - **主机管理**：分组（`a/b/c` 嵌套）、颜色标签、生产主机标记、右键更换分组 / 位置 / 主机图标（8 色、12 个文件夹字形、11 个主机图标）、从 `~/.ssh/config` 导入、`ssh://` / `sftp://` 链接、SSH 密钥生成与导入；密钥口令与 API Key 存入系统钥匙串，不可用时退回加密文件，不写入配置文件。
@@ -136,7 +146,7 @@ SFTP 在独立标签页中打开，两侧各自选择“本机”或任一已保
 
 ### 界面与设置
 - **9 套内置主题与磨砂质感**：内置 Light、Dark、Catppuccin Latte、Catppuccin Mocha、ShellAX Daylight、ShellAX Midnight、Linear Carbon、Linear Paper、Tokyo Night（支持「跟随系统」双色分割预览）；支持导入终端配色（ShellAX TOML、`.itermcolors` 与通用 TOML）；窗口默认采用柔和半透磨砂背景（`0.5–1.0` 透明度可调，macOS 接入原生 `NSGlassEffectView` 液态玻璃层次），弹出层采用实心抬升表面配合遮罩避免穿透重影。
-- **全局交互**：顶部居中悬浮 Toast 通知（含加载态与 SSH 四步诊断进度）、中英文界面、可选“减少动态效果”、Linux 系统托盘（显示运行中 Agent 数量）、命令面板（`Ctrl+Shift+P`）、可自定义右键上下文菜单与快捷键。
+- **全局交互与纯净模式**：支持「纯净模式（`Ctrl+Shift+Z`）」及左右图标条、底部目录栏、全局状态栏与窗格悬浮按钮的独立显隐开关（收起左侧栏时隐藏模块条，展开时完整恢复）；顶部居中悬浮 Toast 通知（含加载态与 SSH 四步诊断进度）、中英文界面、可选“减少动态效果”、Linux 系统托盘（显示运行中 Agent 数量）、命令面板（`Ctrl+Shift+P`）、可自定义右键上下文菜单与快捷键。
 - **18 项设置分类**：通用、外观、终端、命令建议、SSH、代理、凭据与密钥、AI、外部 Agent、权限与安全、标签、审计、会话与布局、快捷键、通知、右键菜单、扩展、关于；通用与关于页提供开源协议、反馈建议（GitHub Issue）与点 Star 快捷入口。
 
 ### 更新
@@ -186,6 +196,11 @@ source testenv/test.env
 cargo test --release
 ```
 测试账号、端口和密码只用于本机回环环境。
+
+## 社区与致谢
+
+- 感谢 [LINUX DO](https://linux.do/) 社区的技术交流与反馈支持
+- 欢迎通过 [GitHub Issues](https://github.com/daxiangme/ShellAX/issues) 提交 Bug 反馈或功能建议；如果这个项目对你有帮助，欢迎点一个 Star 支持
 
 ## 许可证
 ShellAX 以 AGPL-3.0 发布，见 [LICENSE](LICENSE)。第三方组件许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [licenses/](licenses/)。
