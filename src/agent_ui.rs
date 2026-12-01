@@ -109,6 +109,69 @@ pub(crate) struct ModelPopover {
     pub last_turn_ms: Option<u64>,
 }
 
+fn format_tps(tps: f32) -> String {
+    if tps >= 10.0 {
+        format!("{tps:.0} tok/s")
+    } else {
+        format!("{tps:.1} tok/s")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModelBarDisplay {
+    primary: String,
+    secondary: Option<String>,
+    speed_only_icon: bool,
+}
+
+fn format_model_bar_parts(
+    mode: config::AgentModelBarMode,
+    model_short: Option<&str>,
+    focus_label: &str,
+    speed_tps: Option<f32>,
+    working_secs: Option<u64>,
+) -> ModelBarDisplay {
+    let model_text = model_short
+        .filter(|s| !s.is_empty())
+        .unwrap_or(focus_label)
+        .to_string();
+    let speed_text = speed_tps.map(format_tps);
+    let wait_text = working_secs.map(format_wait);
+    match mode {
+        config::AgentModelBarMode::Model => ModelBarDisplay {
+            primary: model_text,
+            secondary: None,
+            speed_only_icon: false,
+        },
+        config::AgentModelBarMode::Speed => {
+            if let Some(sp) = speed_text {
+                ModelBarDisplay {
+                    primary: sp,
+                    secondary: None,
+                    speed_only_icon: true,
+                }
+            } else if let Some(w) = wait_text {
+                ModelBarDisplay {
+                    primary: w,
+                    secondary: None,
+                    speed_only_icon: false,
+                }
+            } else {
+                ModelBarDisplay {
+                    primary: model_text,
+                    secondary: None,
+                    speed_only_icon: false,
+                }
+            }
+        }
+        config::AgentModelBarMode::Both => ModelBarDisplay {
+            primary: model_text,
+            secondary: speed_text.or(wait_text),
+            speed_only_icon: false,
+        },
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct GitLogPopover {
     pub pos: Point<Pixels>,
@@ -1231,26 +1294,41 @@ impl Root {
             let mut tick: u32 = 0;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_secs(3))
+                    .timer(Duration::from_secs(1))
                     .await;
                 tick = tick.wrapping_add(1);
                 let active = this
                     .update(cx, |r, cx| {
                         if r.tool == Tool::Agents {
-                            // Fast single-file stat/re-parse of open live panes so compact/clear
-                            // and live turn token counts update within 1-3s even while idle.
-                            r.refresh_active_pane_sessions(cx);
+                            let pop_open = r.agent_hub.model_popover.is_some();
+                            let has_working = r.tabs.iter().any(|t| {
+                                Root::tab_module(t, cx) == Tool::Agents
+                                    && t.layout.leaves().iter().any(|p| {
+                                        p.read(cx)
+                                            .agent
+                                            .is_some_and(|(_, st)| st == AgentState::Working)
+                                    })
+                            });
+                            // Stat & re-parse active panes every 1s while working or inspecting
+                            // the model popover, and every 3s while idle.
+                            if has_working || pop_open || tick.is_multiple_of(3) {
+                                r.refresh_active_pane_sessions(cx);
+                            }
+                            if has_working || pop_open {
+                                cx.notify();
+                            }
                             if !r.agent_hub.scanning {
-                                let has_active_turn = r.tabs.iter().any(|t| {
-                                    Root::tab_module(t, cx) == Tool::Agents
-                                        && t.layout.leaves().iter().any(|p| {
-                                            let v = p.read(cx);
-                                            v.agent.is_some_and(|(_, st)| st == AgentState::Working)
-                                                || (v.agent.is_some()
-                                                    && v.agent_session_id.is_none())
-                                        })
-                                });
-                                if has_active_turn || tick.is_multiple_of(5) {
+                                let has_active_turn = has_working
+                                    || r.tabs.iter().any(|t| {
+                                        Root::tab_module(t, cx) == Tool::Agents
+                                            && t.layout.leaves().iter().any(|p| {
+                                                let v = p.read(cx);
+                                                v.agent.is_some() && v.agent_session_id.is_none()
+                                            })
+                                    });
+                                if (has_active_turn && tick.is_multiple_of(3))
+                                    || tick.is_multiple_of(15)
+                                {
                                     r.refresh_agent_history(cx);
                                 }
                             }
@@ -1781,15 +1859,8 @@ impl Root {
         }
     }
 
-    fn toggle_model_popover_from_bar(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        if self.agent_hub.model_popover.is_some() {
-            self.agent_hub.model_popover = None;
-            cx.notify();
-            return;
-        }
-        let Some(tab) = self.tabs.get(self.active) else {
-            return;
-        };
+    fn build_model_popover(&self, pos: Point<Pixels>, cx: &App) -> Option<ModelPopover> {
+        let tab = self.tabs.get(self.active)?;
         let v = tab.focused.read(cx);
         let ag_lbl = v.agent_label();
         let state = ag_lbl.as_ref().map(|(_, st)| *st);
@@ -1823,13 +1894,8 @@ impl Root {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| agent::display_name(&aid).to_string());
 
-        self.agent_hub.menu = None;
-        self.agent_hub.agent_menu = false;
-        self.agent_hub.ctx_popover = None;
-        self.agent_hub.quota_popover = None;
-        self.agent_hub.git_popover = None;
-        self.agent_hub.model_popover = Some(ModelPopover {
-            pos: gpui::point(pos.x, pos.y - px(12.)),
+        Some(ModelPopover {
+            pos,
             agent: aid,
             billing,
             state,
@@ -1840,7 +1906,25 @@ impl Root {
             speed_tps: bound_meta.and_then(|m| m.speed_tps()),
             last_output_tokens: bound_meta.and_then(|m| m.last_output_tokens),
             last_turn_ms: bound_meta.and_then(|m| m.last_turn_ms),
-        });
+        })
+    }
+
+    fn toggle_model_popover_from_bar(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.agent_hub.model_popover.is_some() {
+            self.agent_hub.model_popover = None;
+            cx.notify();
+            return;
+        }
+        let Some(pop) = self.build_model_popover(gpui::point(pos.x, pos.y - px(12.)), cx) else {
+            return;
+        };
+
+        self.agent_hub.menu = None;
+        self.agent_hub.agent_menu = false;
+        self.agent_hub.ctx_popover = None;
+        self.agent_hub.quota_popover = None;
+        self.agent_hub.git_popover = None;
+        self.agent_hub.model_popover = Some(pop);
         cx.notify();
     }
 
@@ -5637,36 +5721,41 @@ fn render_running_row_el(
 
     fn render_model_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let th = cur();
-        let pop = self.agent_hub.model_popover.clone().unwrap();
+        let saved = self.agent_hub.model_popover.clone().unwrap();
+        let pop = self.build_model_popover(saved.pos, cx).unwrap_or(saved);
         let card_w = 304.0_f32;
         let provider_name = agent::display_name(&pop.agent).to_string();
         let provider_col = agent_badge_color(&pop.agent);
 
         let desc = model_brief_description(pop.model_raw.as_deref(), &provider_name);
 
-        let speed_val = if let Some(secs) = pop.working_secs {
-            tf("ag.speed_working", &[("sec", &secs)])
-        } else if let Some(tps) = pop.speed_tps {
-            if tps >= 10.0 {
-                format!("{tps:.0} tok/s")
-            } else {
-                format!("{tps:.1} tok/s")
+        let speed_val = pop
+            .speed_tps
+            .map(format_tps)
+            .unwrap_or_else(|| t("ag.model_speed_na").to_string());
+        let speed_sub = match (pop.last_output_tokens, pop.last_turn_ms) {
+            (Some(out), Some(ms)) => {
+                let sec_s = format!("{:.1}", ms as f64 / 1000.0);
+                let out_s = agent::format_tokens_precise(out);
+                Some(tf("ag.speed_tip", &[("out", &out_s), ("sec", &sec_s)]))
             }
-        } else {
-            t("ag.model_speed_na").to_string()
+            _ => None,
         };
-        let speed_sub = if pop.working_secs.is_none() {
-            match (pop.last_output_tokens, pop.last_turn_ms) {
-                (Some(out), Some(ms)) => {
-                    let sec_s = format!("{:.1}", ms as f64 / 1000.0);
-                    let out_s = agent::format_tokens_precise(out);
-                    Some(tf("ag.speed_tip", &[("out", &out_s), ("sec", &sec_s)]))
-                }
-                _ => None,
-            }
+        let turn_time: Option<(String, bool)> = if let Some(secs) = pop.working_secs {
+            let wt = format_wait(secs);
+            Some((tf("ag.turn_running", &[("t", &wt)]), true))
         } else {
-            None
+            pop.last_turn_ms
+                .map(|ms| (format!("{:.1}s", ms as f64 / 1000.0), false))
         };
+
+        let bar_mode = config::get().agents.model_bar_mode;
+        let bar_opts = vec![
+            ("model".to_string(), t("ag.model_bar_model").to_string()),
+            ("speed".to_string(), t("ag.model_bar_speed").to_string()),
+            ("both".to_string(), t("ag.model_bar_both").to_string()),
+        ];
+        let root_weak = cx.entity().downgrade();
 
         let kv_row = |label: &'static str, val: AnyElement| -> AnyElement {
             div()
@@ -5828,7 +5917,7 @@ fn render_running_row_el(
                                     .child(icon(
                                         IconName::Zap,
                                         ui::IC_XS,
-                                        if pop.working_secs.is_some() || pop.speed_tps.is_some() {
+                                        if pop.speed_tps.is_some() {
                                             c(th.accent)
                                         } else {
                                             c(th.overlay0)
@@ -5838,15 +5927,11 @@ fn render_running_row_el(
                                         div()
                                             .text_size(px(ui::fs_small()))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(
-                                                if pop.working_secs.is_some()
-                                                    || pop.speed_tps.is_some()
-                                                {
-                                                    c(th.text)
-                                                } else {
-                                                    c(th.overlay1)
-                                                },
-                                            )
+                                            .text_color(if pop.speed_tps.is_some() {
+                                                c(th.text)
+                                            } else {
+                                                c(th.overlay1)
+                                            })
                                             .child(speed_val),
                                     )
                                     .into_any_element(),
@@ -5862,7 +5947,66 @@ fn render_running_row_el(
                                         .child(sub),
                                 )
                             }),
-                    ),
+                    )
+                    .when_some(turn_time, |d, (val, is_running)| {
+                        d.child(kv_row(
+                            t("ag.model_turn_time"),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(icon(
+                                    IconName::Clock,
+                                    ui::IC_XS,
+                                    if is_running {
+                                        c(th.accent)
+                                    } else {
+                                        c(th.overlay1)
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(ui::fs_small()))
+                                        .when(is_running, |el| el.font_weight(FontWeight::MEDIUM))
+                                        .text_color(if is_running {
+                                            c(th.text)
+                                        } else {
+                                            c(th.subtext)
+                                        })
+                                        .child(val),
+                                )
+                                .into_any_element(),
+                        ))
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(crate::theme::divider())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(ui::SP_2))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(ui::fs_caption()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(th.overlay1))
+                            .child(t("ag.model_bar_display")),
+                    )
+                    .child(div().flex_shrink_0().child(ui::segmented(
+                        "ag-model-bar-mode",
+                        &bar_opts,
+                        bar_mode.as_str(),
+                        move |val, _w, cx| {
+                            let mode = config::AgentModelBarMode::from_str_lossy(&val);
+                            let _ = config::update(|s| s.agents.model_bar_mode = mode);
+                            let _ = root_weak.update(cx, |_, cx| cx.notify());
+                        },
+                    ))),
             )
             .when_some(desc, |d, txt| {
                 d.child(
@@ -7465,7 +7609,8 @@ fn render_running_row_el(
             model_short: Option<String>,
             quota_pct: Option<(String, u8, String)>, // (window_label, left_pct, tooltip)
             local_5h_label: Option<String>,
-            speed_label: Option<String>,
+            speed_tps: Option<f32>,
+            working_secs: Option<u64>,
             has_wt_tab: bool,
             active_tab_idx: usize,
         }
@@ -7603,17 +7748,8 @@ fn render_running_row_el(
                     None
                 };
 
-                let speed_label = if working {
-                    Some(format_wait(v.agent_state_since.elapsed().as_secs()))
-                } else {
-                    bound_meta.and_then(|m| m.speed_tps()).map(|tps| {
-                        if tps >= 10.0 {
-                            format!("{tps:.0} tok/s")
-                        } else {
-                            format!("{tps:.1} tok/s")
-                        }
-                    })
-                };
+                let speed_tps = bound_meta.and_then(|m| m.speed_tps());
+                let working_secs = working.then(|| v.agent_state_since.elapsed().as_secs());
 
                 let wt = tab.task.as_ref().and_then(|t| t.worktree.as_ref()).is_some();
                 BarTelemetry {
@@ -7626,7 +7762,8 @@ fn render_running_row_el(
                     model_short,
                     quota_pct,
                     local_5h_label,
-                    speed_label,
+                    speed_tps,
+                    working_secs,
                     has_wt_tab: wt,
                     active_tab_idx: self.active,
                 }
@@ -7641,7 +7778,8 @@ fn render_running_row_el(
                 model_short: None,
                 quota_pct: None,
                 local_5h_label: None,
-                speed_label: None,
+                speed_tps: None,
+                working_secs: None,
                 has_wt_tab: false,
                 active_tab_idx: 0,
             });
@@ -7803,16 +7941,27 @@ fn render_running_row_el(
             .when(has_model_pill, |d| {
                 let has_prev =
                     has_quota_item || bar.ctx_info.is_some() || !bar.branch_label.is_empty();
-                let pill_label = bar
-                    .model_short
-                    .clone()
-                    .unwrap_or_else(|| bar.focus_label.clone());
+                let bar_mode = config::get().agents.model_bar_mode;
+                let bar_disp = format_model_bar_parts(
+                    bar_mode,
+                    bar.model_short.as_deref(),
+                    &bar.focus_label,
+                    bar.speed_tps,
+                    bar.working_secs,
+                );
                 let mut tip_parts: Vec<String> = Vec::new();
                 if !bar.focus_label.is_empty() {
                     tip_parts.push(bar.focus_label.clone());
                 }
-                if let Some(ref sp) = bar.speed_label {
-                    tip_parts.push(sp.clone());
+                if let Some(ref m) = bar.model_short {
+                    tip_parts.push(m.clone());
+                }
+                if let Some(tps) = bar.speed_tps {
+                    tip_parts.push(format_tps(tps));
+                }
+                if let Some(secs) = bar.working_secs {
+                    let wt = format_wait(secs);
+                    tip_parts.push(tf("ag.turn_running", &[("t", &wt)]));
                 }
                 tip_parts.push(t("ag.model_view").to_string());
                 let tip = tip_parts.join(" · ");
@@ -7856,13 +8005,30 @@ fn render_running_row_el(
                         .items_center()
                         .gap(px(5.))
                         .child(lead_icon)
+                        .when(bar_disp.speed_only_icon, |el| {
+                            el.child(icon(IconName::Zap, ui::IC_XS, c(th.accent)))
+                        })
                         .child(
                             div()
                                 .text_size(px(ui::fs_caption()))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(c(th.text))
-                                .child(pill_label),
-                        ),
+                                .child(bar_disp.primary),
+                        )
+                        .when_some(bar_disp.secondary, |el, sec| {
+                            el.child(
+                                div()
+                                    .text_size(px(ui::fs_caption()))
+                                    .text_color(c(th.overlay1))
+                                    .child("·"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(ui::fs_caption()))
+                                    .text_color(c(th.subtext))
+                                    .child(sec),
+                            )
+                        }),
                 )
             })
             .when(bar.has_wt_tab, |d| {
@@ -8790,4 +8956,75 @@ mod tests {
             Some("Gemini 4 Hydrogen (High)")
         );
     }
+
+    #[test]
+    fn model_bar_display_modes_cover_all_combinations() {
+        use config::AgentModelBarMode as Mode;
+
+        assert_eq!(format_tps(54.2), "54 tok/s");
+        assert_eq!(format_tps(9.46), "9.5 tok/s");
+
+        // Model-only mode always shows model name and hides secondary speed/elapsed.
+        assert_eq!(
+            format_model_bar_parts(Mode::Model, Some("Gemini 4 Neon (High)"), "Antigravity", Some(54.2), Some(5)),
+            ModelBarDisplay {
+                primary: "Gemini 4 Neon (High)".into(),
+                secondary: None,
+                speed_only_icon: false,
+            }
+        );
+
+        // Speed-only mode shows speed when available, else working elapsed, else falls back to model.
+        assert_eq!(
+            format_model_bar_parts(Mode::Speed, Some("Gemini 4 Neon (High)"), "Antigravity", Some(54.2), Some(5)),
+            ModelBarDisplay {
+                primary: "54 tok/s".into(),
+                secondary: None,
+                speed_only_icon: true,
+            }
+        );
+        assert_eq!(
+            format_model_bar_parts(Mode::Speed, Some("Gemini 4 Neon (High)"), "Antigravity", None, Some(5)),
+            ModelBarDisplay {
+                primary: "5s".into(),
+                secondary: None,
+                speed_only_icon: false,
+            }
+        );
+        assert_eq!(
+            format_model_bar_parts(Mode::Speed, Some("Gemini 4 Neon (High)"), "Antigravity", None, None),
+            ModelBarDisplay {
+                primary: "Gemini 4 Neon (High)".into(),
+                secondary: None,
+                speed_only_icon: false,
+            }
+        );
+
+        // Both mode shows model + speed (or elapsed when working without prior speed).
+        assert_eq!(
+            format_model_bar_parts(Mode::Both, Some("Gemini 4 Neon (High)"), "Antigravity", Some(54.2), Some(5)),
+            ModelBarDisplay {
+                primary: "Gemini 4 Neon (High)".into(),
+                secondary: Some("54 tok/s".into()),
+                speed_only_icon: false,
+            }
+        );
+        assert_eq!(
+            format_model_bar_parts(Mode::Both, Some("Gemini 4 Neon (High)"), "Antigravity", None, Some(5)),
+            ModelBarDisplay {
+                primary: "Gemini 4 Neon (High)".into(),
+                secondary: Some("5s".into()),
+                speed_only_icon: false,
+            }
+        );
+        assert_eq!(
+            format_model_bar_parts(Mode::Both, Some("Gemini 4 Neon (High)"), "Antigravity", None, None),
+            ModelBarDisplay {
+                primary: "Gemini 4 Neon (High)".into(),
+                secondary: None,
+                speed_only_icon: false,
+            }
+        );
+    }
+
 }

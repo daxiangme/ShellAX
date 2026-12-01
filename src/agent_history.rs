@@ -2550,17 +2550,17 @@ fn parse_antigravity_transcript_telemetry(path: &Path) -> AgyTranscriptTelemetry
     if size == 0 {
         return AgyTranscriptTelemetry::default();
     }
-    let mtime = md
+    let mtime_ms = md
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
+        .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
 
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = cache.lock() {
         if let Some((cm, cs, tel)) = g.get(path) {
-            if *cm == mtime && *cs == size {
+            if *cm == mtime_ms && *cs == size {
                 return tel.clone();
             }
         }
@@ -2655,7 +2655,6 @@ fn parse_antigravity_transcript_telemetry(path: &Path) -> AgyTranscriptTelemetry
         // Fallback for the final PLANNER_RESPONSE at the end of a turn (no subsequent GENERIC step):
         // use transcript file mtime when the step is marked DONE.
         if let Some((pr_ms, pr_out, true)) = pending_pr {
-            let mtime_ms = mtime.saturating_mul(1000);
             if mtime_ms > pr_ms {
                 let dt_ms = (mtime_ms - pr_ms) as u64;
                 if let Some(tps_x10) = compute_tps_x10(pr_out, dt_ms) {
@@ -2682,7 +2681,7 @@ fn parse_antigravity_transcript_telemetry(path: &Path) -> AgyTranscriptTelemetry
         if g.len() > 1024 {
             g.clear();
         }
-        g.insert(path.to_path_buf(), (mtime, size, out.clone()));
+        g.insert(path.to_path_buf(), (mtime_ms, size, out.clone()));
     }
     out
 }
@@ -4798,6 +4797,39 @@ mod tests {
             parse_codex_toml_model("model = \"gpt-5.3-codex\"\n[mcp]\nmodel = \"other\"\n").as_deref(),
             Some("gpt-5.3-codex")
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn antigravity_subsecond_final_turn_uses_ms_mtime_fallback() {
+        let tmp = std::env::temp_dir().join(format!(
+            "shellax_tel_ms_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tr = tmp.join("transcript.jsonl");
+        let line = concat!(
+            r#"{"step_index":0,"type":"PLANNER_RESPONSE","created_at":"2026-11-27T10:00:00.100Z","model":"gemini-4-neon-high","input_tokens":1000,"output_tokens":300,"status":"DONE"}"#,
+            "\n"
+        );
+        std::fs::write(&tr, line).unwrap();
+        // Set mtime to 2026-11-27T10:00:00.700Z (same second as created_at, +600ms).
+        let pr_ms = parse_iso_ms("2026-11-27T10:00:00.100Z").unwrap() as u64;
+        let mtime = UNIX_EPOCH + std::time::Duration::from_millis(pr_ms + 600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tr)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+
+        let tel = parse_antigravity_transcript_telemetry(&tr);
+        assert_eq!(tel.last_output_tokens, Some(300));
+        assert_eq!(tel.last_turn_ms, Some(600));
+        // 300 / 0.6 = 500.0 tok/s -> 5000 tenths
+        assert_eq!(tel.last_speed_tps_x10, Some(5000));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

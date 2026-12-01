@@ -1360,6 +1360,7 @@ impl Root {
                                 | AgentState::Idle
                                 | AgentState::Blocked
                         ) {
+                            this.refresh_active_pane_sessions(cx);
                             this.maybe_auto_refresh_agent_history(true, cx);
                         }
                         this.check_pane_waiters(cx);

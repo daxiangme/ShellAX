@@ -492,6 +492,37 @@ pub struct Agents {
     pub quick_launch: Vec<QuickLaunch>,
     /// Host sidebar Agents card. Off until the user turns it on.
     pub show_panel: bool,
+    /// Bottom status-bar model pill display mode (`model` / `speed` / `both`).
+    #[serde(default)]
+    pub model_bar_mode: AgentModelBarMode,
+}
+
+/// What the bottom status-bar model pill displays (`model`, `speed`, or `both`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentModelBarMode {
+    Model,
+    Speed,
+    #[default]
+    Both,
+}
+
+impl AgentModelBarMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Speed => "speed",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "model" => Self::Model,
+            "speed" => Self::Speed,
+            _ => Self::Both,
+        }
+    }
 }
 fn s_allow() -> String {
     "allow".into()
@@ -548,6 +579,7 @@ impl Default for Agents {
             recent_projects: Vec::new(),
             quick_launch: default_quick_launch(),
             show_panel: false,
+            model_bar_mode: AgentModelBarMode::default(),
         }
     }
 }
@@ -2070,6 +2102,25 @@ mod tests {
         preview(|s| s.appearance.opacity = 0.72);
         assert!(generation() > before);
         assert!((get().appearance.opacity - 0.72).abs() < 1e-5);
+    }
+    #[test]
+    fn agent_model_bar_mode_defaults_and_roundtrips() {
+        let def = Settings::parse("").unwrap();
+        assert_eq!(def.agents.model_bar_mode, AgentModelBarMode::Both);
+        assert_eq!(AgentModelBarMode::from_str_lossy("unknown"), AgentModelBarMode::Both);
+
+        for (raw, expected) in [
+            ("model", AgentModelBarMode::Model),
+            ("speed", AgentModelBarMode::Speed),
+            ("both", AgentModelBarMode::Both),
+        ] {
+            let src = format!("[agents]\nmodel_bar_mode = \"{raw}\"\n");
+            let parsed = Settings::parse(&src).unwrap();
+            assert_eq!(parsed.agents.model_bar_mode, expected);
+            assert_eq!(parsed.agents.model_bar_mode.as_str(), raw);
+            let encoded = toml::to_string_pretty(&parsed).unwrap();
+            assert_eq!(Settings::parse(&encoded).unwrap().agents.model_bar_mode, expected);
+        }
     }
 }
 
