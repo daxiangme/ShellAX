@@ -503,8 +503,38 @@ impl Root {
         );
     }
 
-    fn db_truncate(&mut self, gk: &str, name: &str, cx: &mut Context<Self>) {
+    /// Reload open data tabs of this table after its contents changed.
+    fn db_reload_table_views(&mut self, gk: &str, name: &str, cx: &mut Context<Self>) {
         let Some((node, _)) = split_group(gk) else {
+            return;
+        };
+        let (id, db, schema) = key_parts(node);
+        for v in self.db_views(cx) {
+            v.update(cx, |v, cx| {
+                let t = &v.target;
+                if t.conn == id
+                    && Some(&t.database) == db.as_ref()
+                    && t.schema.as_deref().filter(|s| !s.is_empty())
+                        == schema.as_deref().filter(|s| !s.is_empty())
+                    && t.table.as_deref() == Some(name)
+                {
+                    v.load_page(true, cx);
+                }
+            });
+        }
+    }
+
+    fn db_truncate(&mut self, gk: &str, name: &str, cx: &mut Context<Self>) {
+        self.db_run_table_stmt(gk, name, false, cx);
+    }
+
+    fn db_drop_table(&mut self, gk: &str, name: &str, cx: &mut Context<Self>) {
+        self.db_run_table_stmt(gk, name, true, cx);
+    }
+
+    fn db_run_table_stmt(&mut self, gk: &str, name: &str, drop: bool, cx: &mut Context<Self>) {
+        let gk = gk.to_string();
+        let Some((node, _)) = split_group(&gk) else {
             return;
         };
         let (id, db, schema) = key_parts(node);
@@ -513,7 +543,12 @@ impl Root {
         };
         let f = live.driver.family();
         let db = db.unwrap_or_default();
-        let sql = objtree::truncate_sql(f, &dialect::qualified(f, &db, schema.as_deref(), name));
+        let q = dialect::qualified(f, &db, schema.as_deref(), name);
+        let sql = if drop {
+            objtree::drop_sql(&q)
+        } else {
+            objtree::truncate_sql(f, &q)
+        };
         let (log, cname, name) = (self.exec_log.clone(), conn.name.clone(), name.to_string());
         let h = self.rt.spawn(async move {
             live.driver
@@ -526,7 +561,13 @@ impl Root {
             let _ = this.update(cx, |this, cx| match r {
                 Ok(sql) => {
                     crate::activity::log_push(&log, &cname, &sql, true, String::new());
-                    this.toast(tf("dbt.truncated", &[("name", &name)]), cx);
+                    if drop {
+                        this.toast(tf("dbt.dropped", &[("name", &name)]), cx);
+                        this.db_refresh(&gk, cx);
+                    } else {
+                        this.toast(tf("dbt.truncated", &[("name", &name)]), cx);
+                        this.db_reload_table_views(&gk, &name, cx);
+                    }
                 }
                 Err(e) => this.toast(tf("dbt.failed", &[("e", &format!("{e:#}"))]), cx),
             });
@@ -1279,6 +1320,27 @@ impl Root {
             || !self.table_hits(&d.id, q, cx).is_empty()
     }
 
+    /// 搜索时：库 / 模式节点本身对上，或其下已加载的子节点、表对上，才保留。
+    fn node_hit(&self, ck: &str, name: &str, q: &str) -> bool {
+        let q = q.trim().to_lowercase();
+        if q.is_empty() || name.to_lowercase().contains(&q) {
+            return true;
+        }
+        let under = format!("{ck}{SEP}");
+        let has = |v: &Vec<String>| v.iter().any(|n| n.to_lowercase().contains(&q));
+        self.dbp
+            .kids
+            .iter()
+            .any(|(k, v)| k.starts_with(&under) && matches!(v, Kids::Ready(v) if has(v)))
+            || self.dbp.members.iter().any(|(gk, v)| {
+                matches!(v, Kids::Ready(v) if has(v))
+                    && split_group(gk).is_some_and(|(node, g)| {
+                        matches!(g, Group::Tables | Group::Collections)
+                            && (node == ck || node.starts_with(&under))
+                    })
+            })
+    }
+
     fn table_hits(&self, conn_id: &str, q: &str, cx: &gpui::App) -> Vec<TableHit> {
         let q = q.trim().to_lowercase();
         if q.is_empty() {
@@ -1592,6 +1654,9 @@ impl Root {
         let is_schema = parent_db.is_some() || Self::db_kind(&pid).is_some_and(|k| k.schema_root());
         for name in names {
             let ck = format!("{key}{SEP}{name}");
+            if !q.trim().is_empty() && !self.node_hit(&ck, &name, q) {
+                continue;
+            }
             let opened = self.dbp.opened.contains(&ck);
             let open = opened && self.dbp.open.contains(&ck);
             let sel = self.dbp.selected.as_deref() == Some(ck.as_str());
@@ -1737,6 +1802,16 @@ impl Root {
             },
         };
         let q = self.dbp.filters.get(&gk).cloned().unwrap_or_default();
+        let finding = !find.trim().is_empty();
+        if finding {
+            let any = match &names {
+                Some(Ok(v)) => !objtree::filter(v, find).is_empty(),
+                _ => false,
+            };
+            if !any {
+                return list;
+            }
+        }
         let count = match &names {
             Some(Ok(v)) if g != Group::Backups => {
                 let n = objtree::filter(v, &q).len();
@@ -1800,7 +1875,10 @@ impl Root {
             Some(Err(e)) => return list.child(err_row(&e, depth + 1)),
             Some(Ok(v)) => v,
         };
-        let shown: Vec<String> = objtree::filter(&names, &q).into_iter().cloned().collect();
+        let mut shown: Vec<String> = objtree::filter(&names, &q).into_iter().cloned().collect();
+        if finding {
+            shown.retain(|n| !objtree::filter(std::slice::from_ref(n), find).is_empty());
+        }
         if shown.is_empty() {
             return list.child(note_row(
                 &t(if g == Group::Queries {
@@ -2078,6 +2156,7 @@ impl Root {
                         );
                     }
                     m = m.child(ui::menu_sep());
+                    let drop_key = format!("{key}\u{1}drop");
                     let armed = self.dbp.arm.as_deref() == Some(key.as_str());
                     let (g2, nm, k2) = (gk.clone(), name.clone(), key.clone());
                     m = m.child(
@@ -2098,6 +2177,30 @@ impl Root {
                                 this.db_truncate(&g2, &nm, cx);
                             } else {
                                 this.dbp.arm = Some(k2.clone());
+                            }
+                            cx.notify();
+                        })),
+                    );
+                    let armed_d = self.dbp.arm.as_deref() == Some(drop_key.as_str());
+                    let (g3, nm3, k3) = (gk.clone(), name.clone(), drop_key.clone());
+                    m = m.child(
+                        ui::menu_item(
+                            "dbm-tdrop",
+                            Some(IconName::Trash),
+                            if armed_d {
+                                t("dbt.drop_confirm")
+                            } else {
+                                t("dbt.drop")
+                            },
+                            true,
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _, _w, cx| {
+                            if this.dbp.arm.as_deref() == Some(k3.as_str()) {
+                                close(this);
+                                this.db_drop_table(&g3, &nm3, cx);
+                            } else {
+                                this.dbp.arm = Some(k3.clone());
                             }
                             cx.notify();
                         })),

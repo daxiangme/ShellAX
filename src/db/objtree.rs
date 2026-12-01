@@ -152,6 +152,11 @@ pub fn truncate_sql(f: Family, qualified: &str) -> String {
     }
 }
 
+/// Statement dropping a whole table.
+pub fn drop_sql(qualified: &str) -> String {
+    format!("DROP TABLE {qualified}")
+}
+
 /// Query showing a view's definition (column 0 or the last column carries the text).
 pub fn view_definition_sql(
     f: Family,

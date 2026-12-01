@@ -433,6 +433,9 @@ pub struct DbView {
     cell_in: Entity<InputState>,
     sel: Option<(usize, usize)>,
     edit_note: Option<String>,
+    done_note: Option<String>,
+    /// 新增行弹窗：(列序号, 输入框)。
+    add_form: Option<Vec<(usize, Entity<InputState>)>>,
     // query mode
     editor: Entity<EditorState>,
     editor_h: f32,
@@ -602,6 +605,8 @@ impl DbView {
             cell_in,
             sel: None,
             edit_note: None,
+            done_note: None,
+            add_form: None,
             editor,
             editor_h: EDITOR_RATIO,
             comp,
@@ -881,6 +886,7 @@ impl DbView {
                             s.refresh(cx);
                         });
                         let loaded = v.grid.read(cx).delegate().rows.len();
+                        let done = v.done_note.take();
                         v.status = match v.total {
                             Some(n) => tf(
                                 "db.loaded_of",
@@ -888,6 +894,9 @@ impl DbView {
                             ),
                             None => tf("db.loaded", &[("n", &loaded), ("ms", &ms)]),
                         };
+                        if let Some(d) = done {
+                            v.status = format!("{d} · {}", v.status);
+                        }
                     }
                     Err(e) => {
                         v.grid.update(cx, |s, cx| {
@@ -1274,15 +1283,38 @@ impl DbView {
         cx.notify();
     }
 
-    fn add_row(&mut self, cx: &mut Context<Self>) {
+    /// 打开「新增行」弹窗：每列一个输入框，留空 = 用默认值。
+    fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(why) = self.edit_block(cx) {
             self.edit_note = Some(why);
             cx.notify();
             return;
         }
+        let n = self.grid.read(cx).delegate().cols.len();
+        let ph = t("db.default_value").to_string();
+        let form: Vec<_> = (0..n).map(|i| (i, input(window, cx, "", &ph))).collect();
+        if let Some((_, first)) = form.first() {
+            first.update(cx, |s, cx| s.focus(window, cx));
+        }
+        self.add_form = Some(form);
+        cx.notify();
+    }
+
+    /// 弹窗确认：把填写的值作为新行暂存；`commit` 时随即提交。
+    fn finish_add_row(&mut self, commit: bool, cx: &mut Context<Self>) {
+        let Some(form) = self.add_form.take() else {
+            return;
+        };
+        let mut row = HashMap::new();
+        for (i, inp) in &form {
+            let v = inp.read(cx).value().to_string();
+            if !v.is_empty() {
+                row.insert(*i, Some(v));
+            }
+        }
         let r = self.grid.update(cx, |s, cx| {
             let d = s.delegate_mut();
-            d.added.push(HashMap::new());
+            d.added.push(row);
             let r = d.rows.len() + d.added.len() - 1;
             s.refresh(cx);
             r
@@ -1292,7 +1324,97 @@ impl DbView {
             s.set_selected_cell(r, 0, cx);
         });
         self.sel = Some((r, 0));
+        if commit {
+            self.commit(cx);
+        }
         cx.notify();
+    }
+
+    fn add_el(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let form = self.add_form.as_ref()?;
+        let th = cur();
+        let d = self.grid.read(cx).delegate();
+        let mut body = ui::dialog_body("dbv-add-body").flex().flex_col().gap_2();
+        for (i, inp) in form {
+            let Some(col) = d.cols.get(*i) else { continue };
+            let info = self
+                .table_cols
+                .as_ref()
+                .and_then(|c| c.as_ref().ok())
+                .and_then(|c| c.iter().find(|x| x.name == col.name));
+            let mut hint = info.map(|c| c.type_name.clone()).unwrap_or_default();
+            if let Some(c) = info {
+                if c.primary {
+                    hint.push_str(" · PK");
+                }
+                if c.nullable == Some(false) {
+                    hint.push_str(" · NOT NULL");
+                }
+                if !c.extra.is_empty() {
+                    hint.push_str(&format!(" · {}", c.extra));
+                }
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(150.))
+                            .flex_shrink_0()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(ui::fs_body()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(th.text))
+                                    .child(col.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(ui::fs_small()))
+                                    .text_color(c(th.overlay1))
+                                    .child(hint),
+                            ),
+                    )
+                    .child(div().flex_1().min_w_0().child(ui::text_field(inp, false))),
+            );
+        }
+        Some(ui::modal(
+            ui::card(560.)
+                .child(ui::dialog_header(
+                    Some(IconName::Plus),
+                    c(th.accent),
+                    t("db.add_row"),
+                    Some(t("db.add_row_hint").into()),
+                    None,
+                ))
+                .child(body)
+                .child(ui::dialog_footer(
+                    None,
+                    vec![
+                        ui::button("dbv-add-no", t("ui.cancel"), 0)
+                            .on_click(cx.listener(|v, _, _w, cx| {
+                                v.add_form = None;
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        ui::button("dbv-add-stage", t("db.add_stage"), 0)
+                            .on_click(cx.listener(|v, _, _w, cx| v.finish_add_row(false, cx)))
+                            .into_any_element(),
+                        ui::button("dbv-add-commit", t("db.add_commit"), 1)
+                            .on_click(cx.listener(|v, _, _w, cx| v.finish_add_row(true, cx)))
+                            .into_any_element(),
+                    ],
+                )),
+        ))
     }
 
     /// Mark the selected row deleted (a new row is just dropped); again to unmark.
@@ -1392,7 +1514,7 @@ impl DbView {
                 cx.notify();
             }
             Ok(v) if v.is_empty() => {}
-            Ok(v) if self.production => {
+            Ok(v) if self.production || !self.grid.read(cx).delegate().deleted.is_empty() => {
                 self.ask = Some(Ask::Commit(v));
                 cx.notify();
             }
@@ -1431,7 +1553,8 @@ impl DbView {
                         );
                         v.grid.update(cx, |s, _| s.delegate_mut().clear_staged());
                         v.load_page(true, cx);
-                        v.status = tf("db.committed", &[("n", &n), ("rows", &rows)]);
+                        v.done_note = Some(tf("db.committed", &[("n", &n), ("rows", &rows)]));
+                        v.status = v.done_note.clone().unwrap_or_default();
                     }
                     Err(e) => {
                         log_push(&v.log, &v.conn_name, &summary, false, format!("{e:#}"));
@@ -2143,6 +2266,7 @@ impl DbView {
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let th = cur();
         let mut row = ui::toolbar();
+        let mut filter_row: Option<gpui::Div> = None;
         row = row.child(
             div()
                 .px_1()
@@ -2212,31 +2336,35 @@ impl DbView {
                         Self::toolbar_btn("dbv-refresh", IconName::RefreshCw, None, "")
                             .on_click(cx.listener(|v, _, _w, cx| v.guarded(Next::Reload, cx))),
                     )
-                    .child(
-                        div()
-                            .text_size(px(ui::fs_small()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(th.overlay1))
-                            .child("WHERE"),
-                    )
+                    .child(div().flex_1());
+                let mut f = ui::toolbar().child(
+                    div()
+                        .px_1()
+                        .text_size(px(ui::fs_small()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(th.overlay1))
+                        .child("WHERE"),
+                );
+                f = f
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(120.))
+                            .min_w(px(160.))
                             .child(ui::text_field(&self.where_in, false)),
                     )
                     .child(
-                        ui::button("dbv-apply", t("db.apply"), 0)
+                        ui::button("dbv-apply", t("db.apply"), 1)
                             .on_click(cx.listener(|v, _, _w, cx| v.guarded(Next::Where, cx))),
                     );
-                if !self.applied_where.is_empty() {
-                    row = row.child(ui::button("dbv-clear", t("db.clear_filter"), 3).on_click(
+                if !self.applied_where.is_empty() || !self.where_in.read(cx).value().is_empty() {
+                    f = f.child(ui::button("dbv-clear", t("db.clear_filter"), 3).on_click(
                         cx.listener(|v, _, window, cx| {
                             v.where_in.update(cx, |s, cx| s.set_value("", window, cx));
                             v.guarded(Next::Where, cx);
                         }),
                     ));
                 }
+                filter_row = Some(f);
                 row = row
                     .child(
                         Self::toolbar_btn(
@@ -2449,7 +2577,16 @@ impl DbView {
                         .child(t("db.run_hint")),
                 );
         }
-        row
+        match filter_row {
+            Some(f) => div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .child(row)
+                .child(f)
+                .into_any_element(),
+            None => row.into_any_element(),
+        }
     }
 
     /// Cell editor and staging actions under the table toolbar.
@@ -2507,7 +2644,7 @@ impl DbView {
                         Some(t("db.add_row").into()),
                         "",
                     )
-                    .on_click(cx.listener(|v, _, _w, cx| v.add_row(cx))),
+                    .on_click(cx.listener(|v, _, w, cx| v.add_row(w, cx))),
                 )
                 .child(
                     Self::toolbar_btn(
@@ -3448,7 +3585,14 @@ impl DbView {
                 t("db.confirm_run").to_string(),
             ),
             Ask::Commit(v) => (
-                tf("db.confirm_commit", &[("n", &v.len())]),
+                if self.grid.read(cx).delegate().deleted.is_empty() {
+                    tf("db.confirm_commit", &[("n", &v.len())])
+                } else {
+                    tf(
+                        "db.confirm_commit_del",
+                        &[("n", &v.len()), ("d", &self.grid.read(cx).delegate().deleted.len())],
+                    )
+                },
                 v.join(";\n"),
                 t("db.commit").to_string(),
             ),
@@ -3821,6 +3965,7 @@ impl Render for DbView {
             root = root.child(body);
         }
         root.children(self.pop_el(cx)).children(self.confirm_el(cx))
+            .children(self.add_el(cx))
     }
 }
 
