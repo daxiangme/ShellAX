@@ -12,6 +12,8 @@ use gpui::{
     KeyDownEvent, Point, Pixels, ScrollHandle, SharedString, WeakEntity, Window,
 };
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::switch::Switch;
+use gpui_component::Sizable;
 use ssh_term_proto::agent::{self, AgentState};
 use ssh_term_proto::agent_history::{
     self, BillingMode, ContextBreakdown, ContextCategoryKind, LocalUsageSummary, QuotaWindow,
@@ -52,6 +54,7 @@ pub(crate) struct NewTaskDialog {
     pub prompt_input: Entity<InputState>,
     pub use_worktree: bool,
     pub companion_shell: bool,
+    pub multi_select: bool,
     pub selected_agents: Vec<String>,
     pub available_agents: Vec<(String, String, String)>, // (id, label, command)
     pub error: Option<String>,
@@ -916,6 +919,32 @@ fn format_wait(secs: u64) -> String {
         format!("{}m", secs / 60)
     } else {
         format!("{}h", secs / 3600)
+    }
+}
+
+fn apply_agent_chip_click(selected: &mut Vec<String>, id: &str, multi_select: bool) {
+    if !multi_select {
+        selected.clear();
+        selected.push(id.to_string());
+        return;
+    }
+    if let Some(pos) = selected.iter().position(|x| x == id) {
+        if selected.len() > 1 {
+            selected.remove(pos);
+        }
+    } else {
+        selected.push(id.to_string());
+    }
+}
+
+fn set_agent_multi_select(
+    selected: &mut Vec<String>,
+    multi_select: &mut bool,
+    next_multi: bool,
+) {
+    *multi_select = next_multi;
+    if !next_multi && selected.len() > 1 {
+        selected.truncate(1);
     }
 }
 
@@ -2887,6 +2916,7 @@ impl Root {
             prompt_input,
             use_worktree: false,
             companion_shell: false,
+            multi_select: false,
             selected_agents: first_agent,
             available_agents: choices,
             error: None,
@@ -7206,6 +7236,7 @@ fn render_running_row_el(
         let prompt_inp = dlg.prompt_input.clone();
         let use_wt = dlg.use_worktree;
         let companion = dlg.companion_shell;
+        let multi_select = dlg.multi_select;
         let selected = dlg.selected_agents.clone();
         let choices = dlg.available_agents.clone();
         let err = dlg.error.clone();
@@ -7225,13 +7256,7 @@ fn render_running_row_el(
             agent_chips = agent_chips.child(ui::chip(("ag-nt-ag", i), label.clone(), on).on_click(
                 cx.listener(move |this, _, _, cx| {
                     if let Some(d) = this.agent_hub.new_task.as_mut() {
-                        if let Some(pos) = d.selected_agents.iter().position(|x| x == &id_c) {
-                            if d.selected_agents.len() > 1 {
-                                d.selected_agents.remove(pos);
-                            }
-                        } else {
-                            d.selected_agents.push(id_c.clone());
-                        }
+                        apply_agent_chip_click(&mut d.selected_agents, &id_c, d.multi_select);
                     }
                     cx.notify();
                 }),
@@ -7384,7 +7409,47 @@ fn render_running_row_el(
                                 .flex()
                                 .flex_col()
                                 .gap(px(ui::SP_1))
-                                .child(field_label(t("ag.task_agents")))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(ui::SP_2))
+                                        .child(field_label(t("ag.task_agents")))
+                                        .child(
+                                            div()
+                                                .id("ag-nt-multi-wrap")
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(ui::SP_2))
+                                                .tooltip(ui::tip(t("ag.task_agents_multi_tip")))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(ui::fs_small()))
+                                                        .text_color(c(th.subtext))
+                                                        .child(t("ag.task_agents_multi")),
+                                                )
+                                                .child(
+                                                    Switch::new("ag-nt-multi")
+                                                        .small()
+                                                        .checked(multi_select)
+                                                        .on_click(cx.listener(
+                                                            |this, on: &bool, _, cx| {
+                                                                if let Some(d) =
+                                                                    this.agent_hub.new_task.as_mut()
+                                                                {
+                                                                    set_agent_multi_select(
+                                                                        &mut d.selected_agents,
+                                                                        &mut d.multi_select,
+                                                                        *on,
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
                                 .child(agent_chips),
                         )
                         .child(
@@ -9027,4 +9092,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn new_task_agent_selection_defaults_to_single_and_toggles_multi_select() {
+        let mut selected = vec!["claude".to_string()];
+        let mut multi = false;
+
+        // Single-select switches directly and keeps the active choice if clicked again.
+        apply_agent_chip_click(&mut selected, "codex", multi);
+        assert_eq!(selected, vec!["codex"]);
+        apply_agent_chip_click(&mut selected, "codex", multi);
+        assert_eq!(selected, vec!["codex"]);
+
+        // Enabling multi-select preserves the current choice and allows adding/removing.
+        set_agent_multi_select(&mut selected, &mut multi, true);
+        assert!(multi);
+        assert_eq!(selected, vec!["codex"]);
+
+        apply_agent_chip_click(&mut selected, "grok", multi);
+        assert_eq!(selected, vec!["codex", "grok"]);
+        apply_agent_chip_click(&mut selected, "claude", multi);
+        assert_eq!(selected, vec!["codex", "grok", "claude"]);
+
+        // Removing one leaves remaining choices, but cannot clear the last item.
+        apply_agent_chip_click(&mut selected, "grok", multi);
+        assert_eq!(selected, vec!["codex", "claude"]);
+
+        // Turning off multi-select truncates back to a single primary selection.
+        set_agent_multi_select(&mut selected, &mut multi, false);
+        assert!(!multi);
+        assert_eq!(selected, vec!["codex"]);
+    }
 }
