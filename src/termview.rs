@@ -5166,8 +5166,9 @@ pub fn key_to_bytes(k: &gpui::Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         "down" => return arrow('B'),
         "right" => return arrow('C'),
         "left" => return arrow('D'),
-        "home" => return Some(b"\x1b[H".to_vec()),
-        "end" => return Some(b"\x1b[F".to_vec()),
+        // Home/End follow DECCKM like the arrows: vim (smkx, khome=\EOH) expects SS3 form.
+        "home" => return arrow('H'),
+        "end" => return arrow('F'),
         "pageup" => return Some(b"\x1b[5~".to_vec()),
         "pagedown" => return Some(b"\x1b[6~".to_vec()),
         "delete" => return Some(b"\x1b[3~".to_vec()),
