@@ -923,30 +923,208 @@ pub fn screen_quota_usage(screen: &str) -> Option<ScreenQuotaUsage> {
     None
 }
 
-/// Scrape the active model name from the bottom status footer of a terminal screen (fallback when
-/// no local transcript is bound, e.g. fresh session or remote SSH).
-pub fn screen_model_name(screen: &str) -> Option<String> {
-    static RE_MODEL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let re = RE_MODEL.get_or_init(|| {
-        Regex::new(
-            r"(?i)\b(?:(?:gemini[\s-][0-9]+(?:\.[0-9]+)?(?:[\s-][a-z]+){0,2}(?:\s*\((?:low|medium|high|xhigh|max)\))?)|(?:claude[\s-](?:opus|sonnet|haiku|fable)[\s-][0-9]+(?:[.\-][0-9]+)?(?:[\s-](?:low|medium|high))?(?:\s*\((?:low|medium|high)\))?)|(?:(?:opus|sonnet|haiku)[\s-][0-9]+(?:[.\-][0-9]+)?\b)|(?:gpt-[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+){0,2}\b)|(?:o[134](?:-mini|-pro)?\b))",
-        )
-        .unwrap()
-    });
-    for line in screen
-        .lines()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-        .take(8)
-    {
-        if let Some(m) = re.find(line) {
-            let s = m.as_str().trim();
-            if !s.is_empty() {
-                return Some(s.to_string());
+fn is_effort_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "low" | "medium" | "med" | "high" | "xhigh" | "max" | "thinking"
+    )
+}
+
+/// Whether `raw` already includes an explicit reasoning-effort / variant suffix.
+pub fn model_has_effort(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let clean = match trimmed.find('[') {
+        Some(i) => trimmed[..i].trim(),
+        None => trimmed,
+    };
+    let lower = clean.to_ascii_lowercase();
+    if let Some(open) = lower.rfind('(') {
+        if lower.ends_with(')') {
+            let inner = lower[open + 1..lower.len() - 1].trim();
+            if is_effort_token(inner) {
+                return true;
             }
         }
     }
-    None
+    lower
+        .rsplit(['-', ' '])
+        .next()
+        .is_some_and(is_effort_token)
+}
+
+/// Normalized base model key (stripping `[1M]`, date tags, and effort/variant suffixes) for
+/// comparing a truncated footer model label against a full settings or transcript model ID.
+pub fn model_base_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let clean = match trimmed.find('[') {
+        Some(i) => trimmed[..i].trim(),
+        None => trimmed,
+    };
+    let mut lower = clean.to_ascii_lowercase();
+    if let Some(open) = lower.rfind('(') {
+        if lower.ends_with(')') {
+            let inner = lower[open + 1..lower.len() - 1].trim();
+            if is_effort_token(inner) {
+                lower = lower[..open].trim().to_string();
+            }
+        }
+    }
+    let mut tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.len() > 2
+        && tokens
+            .last()
+            .is_some_and(|p| p.len() == 8 && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        tokens.pop();
+    }
+    if tokens.len() > 1 && tokens.last().is_some_and(|p| is_effort_token(p)) {
+        tokens.pop();
+    }
+    tokens.join(" ")
+}
+
+/// Whether two model identifiers refer to the same underlying model (ignoring effort level).
+pub fn same_model_base(a: &str, b: &str) -> bool {
+    let ka = model_base_key(a);
+    let kb = model_base_key(b);
+    !ka.is_empty() && ka == kb
+}
+
+fn format_effort_cap(tok: &str) -> &'static str {
+    match tok {
+        "low" => "Low",
+        "medium" => "Medium",
+        "med" => "Med",
+        "high" => "High",
+        "xhigh" => "XHigh",
+        "max" => "Max",
+        "thinking" => "Thinking",
+        _ => "",
+    }
+}
+
+fn is_model_cmd_line(lower: &str) -> bool {
+    lower.contains("model set to")
+        || lower.contains("model already set to")
+        || lower.contains("set model to")
+        || lower.contains("model changed to")
+        || lower.contains("switched model to")
+        || lower.contains("current model")
+}
+
+fn is_footer_status_line(line: &str, lower: &str, match_len: usize) -> bool {
+    if line.contains('·')
+        || line.contains('│')
+        || line.contains('|')
+        || line.contains('%')
+        || lower.contains("shortcuts")
+        || lower.contains("esc to cancel")
+        || lower.contains("esc to interrupt")
+        || lower.contains("context")
+        || lower.contains("ctx")
+        || lower.contains("left")
+        || lower.contains("remaining")
+        || lower.contains("accept-edits")
+        || lower.contains("bypass")
+        || lower.contains("auto-edit")
+        || lower.contains("plan")
+        || lower.contains("default")
+    {
+        return true;
+    }
+    let trimmed = line.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '─' | '│' | '┃' | '▎' | '▍' | '>' | '›' | '❯')
+    });
+    trimmed.len() <= match_len.saturating_add(4)
+}
+
+/// Scrape the active model name from the bottom status footer or `/model` confirmation of a
+/// terminal screen (used both when live screen updates ahead of transcript and for remote SSH).
+pub fn screen_model_name(screen: &str) -> Option<String> {
+    static RE_MODEL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static RE_TRAIL_EFFORT: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE_MODEL.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:(?:gemini[\s-][0-9]+(?:\.[0-9]+)?(?:[\s-][a-z]+){0,2}(?:\s*\((?:low|medium|med|high|xhigh|max)\))?)|(?:claude[\s-](?:opus|sonnet|haiku|fable)[\s-][0-9]+(?:[.\-][0-9]+)?(?:[\s-](?:low|medium|med|high|xhigh|max))?(?:\s*\((?:low|medium|med|high|xhigh|max|thinking)\))?)|(?:claude[\s-][0-9]+(?:\.[0-9]+)?[\s-]+(?:opus|sonnet|haiku)(?:\s*\((?:low|medium|med|high|xhigh|max|thinking)\))?)|(?:(?:opus|sonnet|haiku)[\s-][0-9]+(?:[.\-][0-9]+)?(?:\s*\((?:low|medium|med|high|xhigh|max|thinking)\))?\b)|(?:gpt-oss[\s-][0-9]+[a-z]*(?:\s*\((?:low|medium|med|high|xhigh|max)\))?)|(?:gpt-[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+){0,2}\b)|(?:o[134](?:-mini|-pro)?\b)|(?:orchestrator(?:\s*\([a-z]+\))?))",
+        )
+        .unwrap()
+    });
+    let re_trail = RE_TRAIL_EFFORT.get_or_init(|| {
+        Regex::new(r"(?i)^(?:\s*·\s*|\s+)(low|medium|med|high|xhigh|max)\b").unwrap()
+    });
+
+    let extract_from_line = |line: &str| -> Option<(String, usize)> {
+        let m = re.find(line)?;
+        let raw = m.as_str().trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let mut total_len = raw.len();
+        if !model_has_effort(raw) {
+            if let Some(cap) = re_trail.captures(&line[m.end()..]) {
+                let eff_lower = cap[1].to_ascii_lowercase();
+                total_len += cap[0].len();
+                let formatted = if raw.contains(' ') {
+                    format!("{raw} ({})", format_effort_cap(&eff_lower))
+                } else {
+                    format!("{raw}-{eff_lower}")
+                };
+                return Some((formatted, total_len));
+            }
+        }
+        Some((raw.to_string(), total_len))
+    };
+
+    let tail: Vec<&str> = screen
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(12)
+        .collect();
+
+    let mut footer_match: Option<String> = None;
+    let mut cmd_match: Option<String> = None;
+
+    for (idx, &line) in tail.iter().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if footer_match.is_none() && idx < 4 {
+            if let Some((model, mlen)) = extract_from_line(line) {
+                if is_footer_status_line(line, &lower, mlen) {
+                    footer_match = Some(model);
+                }
+            }
+        }
+        if cmd_match.is_none() && is_model_cmd_line(&lower) {
+            if let Some((model, _)) = extract_from_line(line) {
+                cmd_match = Some(model);
+            }
+        }
+        if footer_match.is_some() && cmd_match.is_some() {
+            break;
+        }
+    }
+
+    match (footer_match, cmd_match) {
+        (Some(f), Some(c)) => {
+            if same_model_base(&f, &c) && !model_has_effort(&f) && model_has_effort(&c) {
+                Some(c)
+            } else {
+                Some(f)
+            }
+        }
+        (Some(f), None) => Some(f),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
 }
 
 /// Identify which agent (manifest index) is running. Original shellax logic:
@@ -2134,6 +2312,32 @@ Completed
             screen_model_name("gpt-5.3-codex · 20% context left").as_deref(),
             Some("gpt-5.3-codex")
         );
+        assert_eq!(
+            screen_model_name("accept-edits · Gemini 4 Hydrogen · high").as_deref(),
+            Some("Gemini 4 Hydrogen (High)")
+        );
+        assert_eq!(
+            screen_model_name("gpt-5.3-codex high · 80% left").as_deref(),
+            Some("gpt-5.3-codex-high")
+        );
+        // Narrow footer (`· hi`) paired with `/model` output restores full `(High)` label.
+        let agy_narrow = "> /model\n  └ Model already set to Gemini 4 Hydrogen (High)\n───\n> 继续复验\n  Generating...\n───\nesc to cancel        accept-edits · Gemini 4 Hydrogen · hi\n";
+        assert_eq!(
+            screen_model_name(agy_narrow).as_deref(),
+            Some("Gemini 4 Hydrogen (High)")
+        );
+        // `/model` confirmation is picked up even when footer has no model (e.g. Claude default).
+        let claude_cmd = "Set model to sonnet (claude-sonnet-4-6)\n───\n❯ \n───\n? for shortcuts\n";
+        assert_eq!(
+            screen_model_name(claude_cmd).as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        // Ordinary prose mentioning another model must not hijack the model pill.
+        let prose_only = "You could also compare gpt-4o or claude-opus-4-5.\n───\n❯ \n───\n? for shortcuts\n";
+        assert_eq!(screen_model_name(prose_only), None);
+        assert!(same_model_base("Gemini 4 Hydrogen", "Gemini 4 Hydrogen (High)"));
+        assert!(same_model_base("Gemini 4 Hydrogen", "gemini-4-hydrogen-high"));
+        assert!(!same_model_base("Gemini 4 Hydrogen", "gemini-4-neon-high"));
 
         let q1 = screen_quota_usage("Quota: 75% remaining · resets in 2h 10m").expect("q1");
         assert_eq!(q1.label, "quota");

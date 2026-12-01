@@ -2345,7 +2345,11 @@ fn pick_antigravity_group_idx(groups: &[QuotaGroup], active_model: Option<&str>)
         return 0;
     }
     let ml = active_model.unwrap_or("").to_ascii_lowercase();
-    let want_3p = ml.contains("claude") || ml.contains("gpt") || ml.contains("opus") || ml.contains("sonnet");
+    let want_3p = ml.contains("claude")
+        || ml.contains("gpt")
+        || ml.contains("opus")
+        || ml.contains("sonnet")
+        || ml.contains("haiku");
     groups
         .iter()
         .position(|g| {

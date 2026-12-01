@@ -683,6 +683,57 @@ fn default_model_for_agent(aid: &str) -> Option<String> {
     }
 }
 
+/// Resolve the active model for a live agent pane.
+///
+/// Prefers the model currently displayed by the live terminal screen (footer / `/model` output)
+/// so switching models via `/model` reflects immediately before the next transcript turn lands.
+/// When a narrow terminal truncates the effort suffix (e.g. `Gemini 4 Hydrogen · hi`), enriches
+/// it from the agent's settings or bound transcript metadata when the base model matches.
+fn resolve_live_model(
+    bound_meta: Option<&SessionMeta>,
+    screen_model: Option<&str>,
+    cached_screen_model: Option<&str>,
+    default_model: Option<&str>,
+) -> Option<String> {
+    let bound_model = bound_meta.and_then(|m| m.model.as_deref());
+    if let Some(live) = screen_model.or(cached_screen_model) {
+        if !agent::model_has_effort(live) {
+            if let Some(dm) = default_model {
+                if agent::same_model_base(live, dm) && agent::model_has_effort(dm) {
+                    return Some(dm.to_string());
+                }
+            }
+            if let Some(bm) = bound_model {
+                if agent::same_model_base(live, bm) && agent::model_has_effort(bm) {
+                    return Some(bm.to_string());
+                }
+            }
+        }
+        return Some(live.to_string());
+    }
+    bound_model
+        .map(str::to_string)
+        .or_else(|| default_model.map(str::to_string))
+}
+
+fn resolve_pane_model_raw(
+    aid: Option<&str>,
+    bound_meta: Option<&SessionMeta>,
+    v: &TermView,
+    screen_txt: &str,
+) -> Option<String> {
+    let screen_model = (!screen_txt.is_empty())
+        .then(|| agent::screen_model_name(screen_txt))
+        .flatten();
+    let default_model = aid.and_then(default_model_for_agent);
+    resolve_live_model(
+        bound_meta,
+        screen_model.as_deref(),
+        v.last_screen_model.as_deref(),
+        default_model.as_deref(),
+    )
+}
+
 fn bar_sep() -> AnyElement {
     div()
         .w(px(1.))
@@ -1568,10 +1619,16 @@ impl Root {
         }
         let active_model = self.tabs.get(self.active).and_then(|tab| {
             let v = tab.focused.read(cx);
-            v.agent_session_id
+            let bound_meta = v
+                .agent_session_id
                 .as_deref()
-                .and_then(|sid| self.agent_hub.sessions.iter().find(|m| m.id == sid))
-                .and_then(|m| m.model.clone())
+                .and_then(|sid| self.agent_hub.sessions.iter().find(|m| m.id == sid));
+            let screen_txt = v
+                .session
+                .as_ref()
+                .map(|s| s.screen_text())
+                .unwrap_or_default();
+            resolve_pane_model_raw(Some(&aid), bound_meta, v, &screen_txt)
         });
         self.agent_hub.live_quota_fetching.insert(aid.clone());
         self.agent_hub
@@ -1637,15 +1694,7 @@ impl Root {
             .as_ref()
             .map(|s| s.screen_text())
             .unwrap_or_default();
-        let model_raw = bound_meta
-            .as_ref()
-            .and_then(|m| m.model.clone())
-            .or_else(|| agent::screen_model_name(&screen_txt))
-            .or_else(|| {
-                (aid == "agy")
-                    .then(agent_history::load_antigravity_settings_model)
-                    .flatten()
-            });
+        let model_raw = resolve_pane_model_raw(Some(&aid), bound_meta.as_ref(), v, &screen_txt);
         let model = model_raw
             .as_deref()
             .map(agent_history::format_model_short);
@@ -1762,14 +1811,7 @@ impl Root {
             .then(|| agent::screen_context_usage(&screen_txt))
             .flatten();
         let ctx_info = resolve_context(bound_meta, screen_ctx.as_ref());
-        let model_raw = bound_meta
-            .and_then(|m| m.model.clone())
-            .or_else(|| {
-                (!screen_txt.is_empty())
-                    .then(|| agent::screen_model_name(&screen_txt))
-                    .flatten()
-            })
-            .or_else(|| default_model_for_agent(&aid));
+        let model_raw = resolve_pane_model_raw(Some(&aid), bound_meta, v, &screen_txt);
         let billing = if bound_meta.and_then(|m| m.quota.as_ref()).is_some() {
             BillingMode::Subscription
         } else {
@@ -2186,6 +2228,9 @@ impl Root {
                             if let Some(tp) = new_tp {
                                 v.agent_transcript_path = Some(tp);
                             }
+                            if followed_chain {
+                                v.last_screen_model = None;
+                            }
                         });
                         if followed_chain {
                             rebound_count += 1;
@@ -2360,6 +2405,7 @@ impl Root {
             bound_entities[idx].update(cx, |v, _| {
                 v.agent_cleared_sids.insert(old_sid);
                 v.agent_session_id = Some(new_sid);
+                v.last_screen_model = None;
                 if let Some(tp) = matched_path {
                     v.agent_transcript_path = Some(tp);
                 }
@@ -2421,6 +2467,7 @@ impl Root {
             });
             pane.update(cx, |v, _| {
                 v.agent_session_id = Some(pending.session_id.clone());
+                v.last_screen_model = None;
                 if let Some(tp) = transcript {
                     v.agent_transcript_path = Some(tp);
                 }
@@ -7469,14 +7516,7 @@ fn render_running_row_el(
                     .flatten();
                 let ctx_info = resolve_context(bound_meta, screen_ctx.as_ref());
 
-                let model_raw = bound_meta
-                    .and_then(|m| m.model.clone())
-                    .or_else(|| {
-                        (!screen_txt.is_empty())
-                            .then(|| agent::screen_model_name(&screen_txt))
-                            .flatten()
-                    })
-                    .or_else(|| aid.as_deref().and_then(default_model_for_agent));
+                let model_raw = resolve_pane_model_raw(aid.as_deref(), bound_meta, v, &screen_txt);
                 let model_short = model_raw
                     .as_deref()
                     .map(agent_history::format_model_short)
@@ -8672,5 +8712,82 @@ mod tests {
         let pre_handoffs =
             plan_bound_clear_handoffs(&bound_pre_turn, &[empty_new_clear_cand], &mut bound_sids2);
         assert_eq!(pre_handoffs, vec![(0, new_sid, true)]);
+    }
+
+    #[test]
+    fn resolve_live_model_prefers_screen_switch_over_stale_transcript_and_enriches_effort() {
+        let mut meta = SessionMeta {
+            agent: "agy".into(),
+            id: "s1".into(),
+            path: PathBuf::from("/tmp/s1.jsonl"),
+            cwd: Some("/repo".into()),
+            project: "repo".into(),
+            branch: None,
+            title: None,
+            first_prompt: None,
+            last_prompt: None,
+            started: 1,
+            updated: 2,
+            messages: 4,
+            ctx_used: Some(268_000),
+            ctx_window: Some(1_000_000),
+            ctx_reset: false,
+            continued_in: None,
+            model: Some("gemini-4-neon-high".into()),
+            last_speed_tps_x10: None,
+            last_output_tokens: None,
+            last_turn_ms: None,
+            quota: None,
+        };
+
+        // 1. Live screen switched to `Gemini 4 Hydrogen` (narrow footer `· hi`) while transcript
+        // still records `gemini-4-neon-high`; settings has full `Gemini 4 Hydrogen (High)`.
+        assert_eq!(
+            resolve_live_model(
+                Some(&meta),
+                Some("Gemini 4 Hydrogen"),
+                None,
+                Some("Gemini 4 Hydrogen (High)"),
+            )
+            .as_deref(),
+            Some("Gemini 4 Hydrogen (High)")
+        );
+
+        // 2. Permission dialog hides footer (`screen_model = None`), cached live model keeps switch.
+        assert_eq!(
+            resolve_live_model(
+                Some(&meta),
+                None,
+                Some("Gemini 4 Hydrogen (High)"),
+                Some("Gemini 4 Hydrogen (High)"),
+            )
+            .as_deref(),
+            Some("Gemini 4 Hydrogen (High)")
+        );
+
+        // 3. Another pane still showing `Gemini 4 Neon` is NOT overwritten by global settings.
+        assert_eq!(
+            resolve_live_model(
+                Some(&meta),
+                Some("Gemini 4 Neon"),
+                None,
+                Some("Gemini 4 Hydrogen (High)"),
+            )
+            .as_deref(),
+            Some("gemini-4-neon-high")
+        );
+
+        // 4. Without live screen or cached screen model, falls back to transcript then default.
+        assert_eq!(
+            resolve_live_model(Some(&meta), None, None, Some("Gemini 4 Hydrogen (High)"))
+                .as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        meta.model = None;
+        assert_eq!(
+            resolve_live_model(Some(&meta), None, None, Some("Gemini 4 Hydrogen (High)"))
+                .as_deref(),
+            Some("Gemini 4 Hydrogen (High)")
+        );
     }
 }

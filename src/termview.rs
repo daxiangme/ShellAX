@@ -966,7 +966,8 @@ pub struct TermView {
     launched_agent_seen_live: bool,
     pub auto_title: bool,
     pub agent_started_unix: i64,
-    last_agent_sig: Option<(String, AgentState, String, Option<String>)>,
+    pub last_screen_model: Option<String>,
+    last_agent_sig: Option<(String, AgentState, String, Option<String>, Option<String>)>,
     manifests: Arc<Vec<Manifest>>,
     last_command: Option<String>,
     pub agent: Option<(usize, AgentState)>,
@@ -1459,6 +1460,7 @@ impl TermView {
             launched_agent_seen_live: false,
             auto_title: false,
             agent_started_unix: 0,
+            last_screen_model: None,
             last_agent_sig: None,
             manifests,
             last_command: None,
@@ -1961,6 +1963,7 @@ impl TermView {
                     self.agent_transcript_path = None;
                     self.agent_cleared_sids.clear();
                     self.agent_cleared_at = 0;
+                    self.last_screen_model = None;
                     self.last_agent_sig = None;
                     if ns != AgentState::Unknown {
                         cx.emit(TermEvent::Agent(
@@ -1994,6 +1997,7 @@ impl TermView {
                 self.agent_started_unix = 0;
                 self.agent_cleared_sids.clear();
                 self.agent_cleared_at = 0;
+                self.last_screen_model = None;
                 self.last_agent_sig = None;
             }
             (None, None) => {}
@@ -2013,7 +2017,12 @@ impl TermView {
                 .as_deref()
                 .and_then(agent::context_usage_info)
                 .map(|(_, l)| l);
-            (self.manifests[ni].id.clone(), ns, title, ctx_lbl)
+            let screen_model = screen.as_deref().and_then(agent::screen_model_name);
+            if let Some(ref m) = screen_model {
+                self.last_screen_model = Some(m.clone());
+            }
+            let model_sig = screen_model.or_else(|| self.last_screen_model.clone());
+            (self.manifests[ni].id.clone(), ns, title, ctx_lbl, model_sig)
         });
         if new_sig != self.last_agent_sig {
             self.last_agent_sig = new_sig;
@@ -2075,6 +2084,7 @@ impl TermView {
             self.agent_cleared_sids.insert(sid);
         }
         self.agent_transcript_path = None;
+        self.last_screen_model = None;
         let now = now_unix_secs();
         self.agent_started_unix = now;
         self.agent_cleared_at = now;
@@ -2089,6 +2099,9 @@ impl TermView {
         cx: &mut Context<Self>,
     ) {
         if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+            if self.agent_session_id.as_deref() != Some(sid.as_str()) {
+                self.last_screen_model = None;
+            }
             self.agent_cleared_sids.remove(&sid);
             self.agent_cleared_at = 0;
             self.agent_session_id = Some(sid);
@@ -2206,8 +2219,8 @@ impl TermView {
             .map(str::to_string)
     }
 
-/// Detect whether the user submitted a context-mutating slash command (`/clear`, `/new`, `/reset`,
-/// `/compact`) at an agent prompt line.
+/// Detect whether the user submitted a context- or model-mutating slash command (`/clear`,
+/// `/new`, `/reset`, `/compact`, `/model`) at an agent prompt line.
 fn detect_agent_context_slash_cmd(
     before_cursor: &str,
     tracked: Option<&str>,
@@ -2222,6 +2235,7 @@ fn detect_agent_context_slash_cmd(
         match first.to_ascii_lowercase().as_str() {
             "/clear" | "/new" | "/reset" => Some("clear"),
             "/compact" => Some("compact"),
+            "/model" => Some("model"),
             _ => None,
         }
     };
