@@ -116,6 +116,8 @@ pub struct DbPanel {
     pub(crate) selected: Option<String>,
     search: Option<Entity<InputState>>,
     pub(crate) menu: Option<(String, Point<Pixels>)>,
+    /// 树滚动句柄：用于连接行吸顶。
+    pub(crate) scroll: gpui::ScrollHandle,
 }
 
 pub(crate) fn key_parts(key: &str) -> (String, Option<String>, Option<String>) {
@@ -653,11 +655,14 @@ impl Root {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.dbp.scroll)
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
             .pb(px(ui::SP_2))
             .flex()
             .flex_col();
         use crate::db_tree::{chev as chevron, row as row_base};
-        for r in rows {
+        let mut blocks: Vec<(usize, usize, usize)> = vec![];
+        for (child_ix, r) in rows.into_iter().enumerate() {
             match r {
                 TreeRow::Group { path, depth, count } => {
                     let open = !self.dbp.collapsed_groups.contains(&path);
@@ -696,10 +701,54 @@ impl Root {
                 }
                 TreeRow::Item { index, depth } => {
                     let d = &dbs[index];
-                    list = self.db_conn_rows(list, d, depth, &q, cx);
+                    let blk = div()
+                        .id(SharedString::from(format!("dbblk:{}", d.id)))
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0();
+                    let blk = self.db_conn_rows(blk, d, depth, &q, cx);
+                    blocks.push((child_ix, index, depth));
+                    list = list.child(blk);
                 }
             }
         }
+        // 滚动时当前连接行吸顶：取已滚出视口顶部、但内容尚未滚完的连接块。
+        let sticky = {
+            let sc = &self.dbp.scroll;
+            let top = sc.bounds().origin.y;
+            let hh = px(ui::row_h());
+            blocks
+                .iter()
+                .rev()
+                .find_map(|&(ix, di, depth)| {
+                    let b = sc.bounds_for_item(ix)?;
+                    (b.origin.y < top - px(0.5) && b.bottom() > top).then(|| {
+                        let push = (b.bottom() - top - hh).min(px(0.));
+                        (di, depth, push)
+                    })
+                })
+        };
+        let sticky_el = sticky.map(|(di, depth, push)| {
+            let d = dbs[di].clone();
+            let (hdr, ..) = self.db_conn_header(&d, depth, &q, "-sticky", cx);
+            div()
+                .absolute()
+                .top(push)
+                .left_0()
+                .right_0()
+                .bg(crate::theme::solid_panel_bg())
+                .occlude()
+                .child(hdr)
+        });
+        let list = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(list)
+            .children(sticky_el);
         col = col.child(list);
         if let Some((k, pos)) = self.dbp.menu.clone() {
             col = col.child(self.db_menu_el(k, pos, cx));

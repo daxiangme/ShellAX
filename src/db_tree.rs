@@ -1317,7 +1317,17 @@ impl Root {
         d.name.to_lowercase().contains(&ql)
             || d.host.to_lowercase().contains(&ql)
             || d.database.to_lowercase().contains(&ql)
+            || self.db_name_hit(&d.id, &ql)
             || !self.table_hits(&d.id, q, cx).is_empty()
+    }
+
+    /// 这个连接下已加载的库 / 模式名是否对上查询。
+    fn db_name_hit(&self, conn_id: &str, ql: &str) -> bool {
+        let under = format!("{conn_id}{SEP}");
+        self.dbp.kids.iter().any(|(k, v)| {
+            (k == conn_id || k.starts_with(&under))
+                && matches!(v, Kids::Ready(v) if v.iter().any(|n| n.to_lowercase().contains(ql)))
+        })
     }
 
     /// 搜索时：库 / 模式节点本身对上，或其下已加载的子节点、表对上，才保留。
@@ -1422,14 +1432,15 @@ impl Root {
             .any(|n| n.eq_ignore_ascii_case(name))
     }
 
-    pub(crate) fn db_conn_rows(
+    /// 连接行本身（含图标、状态与悬停操作）；`sfx` 区分吸顶副本与树内原行的元素 id。
+    pub(crate) fn db_conn_header(
         &mut self,
-        mut list: gpui::Stateful<gpui::Div>,
         d: &DbConn,
         depth: usize,
         q: &str,
+        sfx: &str,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> (gpui::Stateful<gpui::Div>, u8, Option<String>, bool) {
         let th = cur();
         let id = d.id.clone();
         let (mark, fail) = match self.dbp.live.get(&id) {
@@ -1439,7 +1450,10 @@ impl Root {
             None => (0, None),
         };
         let ready = mark == 2;
-        let open = ready && self.dbp.open.contains(&id);
+        let ql = q.trim().to_lowercase();
+        // 搜索命中库名时自动展开连接，直接露出匹配的库。
+        let open = ready
+            && (self.dbp.open.contains(&id) || (!ql.is_empty() && self.db_name_hit(&id, &ql)));
         // 连接往往是表标签先打开的。展开时如果还没拉过模式/库，这里补上，避免一直停在「加载中」。
         if open && !self.dbp.kids.contains_key(&id) {
             self.db_load_kids(&id, cx);
@@ -1464,9 +1478,9 @@ impl Root {
             id.clone(),
             id.clone(),
         );
-        let gid = SharedString::from(format!("dbc-g:{id}"));
+        let gid = SharedString::from(format!("dbc-g{sfx}:{id}"));
         let chev_btn = div()
-            .id(SharedString::from(format!("dbc-ch:{id}")))
+            .id(SharedString::from(format!("dbc-ch{sfx}:{id}")))
             .w(px(ui::INDENT))
             .h_full()
             .flex()
@@ -1491,7 +1505,7 @@ impl Root {
                 ui::IC_XS,
                 c(cur().overlay1),
             ));
-        let mut r = row(SharedString::from(format!("dbc:{id}")), depth, sel)
+        let mut r = row(SharedString::from(format!("dbc{sfx}:{id}")), depth, sel)
             .group(gid.clone())
             .on_click(cx.listener(move |this, e: &ClickEvent, _w, cx| {
                 this.dbp.selected = Some(k.clone());
@@ -1537,7 +1551,7 @@ impl Root {
             ui::row_actions(gid)
                 .child(
                     ui::icon_button(
-                        SharedString::from(format!("dbc-act-q:{id}")),
+                        SharedString::from(format!("dbc-act-q{sfx}:{id}")),
                         IconName::SquareTerminal,
                         ui::IconBtn::Sm,
                         t("db.new_query"),
@@ -1549,7 +1563,7 @@ impl Root {
                 )
                 .child(
                     ui::icon_button(
-                        SharedString::from(format!("dbc-act-p:{id}")),
+                        SharedString::from(format!("dbc-act-p{sfx}:{id}")),
                         if ready {
                             IconName::Unplug
                         } else {
@@ -1573,7 +1587,7 @@ impl Root {
                 )
                 .child(
                     ui::icon_button(
-                        SharedString::from(format!("dbc-act-e:{id}")),
+                        SharedString::from(format!("dbc-act-e{sfx}:{id}")),
                         IconName::Pencil,
                         ui::IconBtn::Sm,
                         t("db.edit"),
@@ -1584,6 +1598,19 @@ impl Root {
                     })),
                 ),
         );
+        (r, mark, fail, open)
+    }
+
+    pub(crate) fn db_conn_rows(
+        &mut self,
+        mut list: gpui::Stateful<gpui::Div>,
+        d: &DbConn,
+        depth: usize,
+        q: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = d.id.clone();
+        let (r, mark, fail, open) = self.db_conn_header(d, depth, q, "", cx);
         list = list.child(r);
         if let Some(e) = fail {
             if self.dbp.open.contains(&id) {
