@@ -4960,16 +4960,6 @@ impl Render for SettingsView {
                     .when(active, |d| {
                         d.bg(crate::theme::selected_bg())
                             .font_weight(FontWeight::MEDIUM)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(0.))
-                                    .top(px(7.))
-                                    .bottom(px(7.))
-                                    .w(px(2.))
-                                    .rounded_full()
-                                    .bg(c(th.accent)),
-                            )
                     })
                     .when(!active, |d| d.hover(|d| d.bg(crate::theme::hover_bg())))
                     .on_click(cx.listener(move |this, _, window, cx| {

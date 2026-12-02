@@ -211,18 +211,7 @@ pub fn entry_checked(
         .text_color(c(th.text))
         .cursor_pointer()
         .when(hidden, |d| d.opacity(0.72))
-        .when(selected, |d| {
-            d.bg(crate::theme::selected_bg()).child(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(4.))
-                    .bottom(px(4.))
-                    .w(px(2.))
-                    .rounded_full()
-                    .bg(c(th.accent)),
-            )
-        })
+        .when(selected, |d| d.bg(crate::theme::selected_bg()))
         .when(!selected, |d| d.hover(|d| d.bg(crate::theme::hover_bg())));
     if let Some((cid, on, f)) = check {
         row = row.child(check_box(cid, on, f));

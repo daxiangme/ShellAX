@@ -1496,7 +1496,7 @@ impl Root {
         for (i, (a, label, ic)) in items.into_iter().enumerate() {
             let tip = action_tip(label, &a.binding());
             let active = self.dock_is(a);
-            let mut btn = self
+            let btn = self
                 .strip_btn(
                     ("rail", i),
                     ic,
@@ -1505,18 +1505,6 @@ impl Root {
                     (a == Action::OpenAi && n_agents > 0) || (a == Action::OpenMcp && mcp_live),
                 )
                 .on_click(cx.listener(move |this, _, w, cx| this.run(a, w, cx)));
-            if active {
-                btn = btn.child(
-                    div()
-                        .absolute()
-                        .right(px(-2.))
-                        .top(px(8.))
-                        .bottom(px(8.))
-                        .w(px(2.))
-                        .rounded_full()
-                        .bg(c(th.accent)),
-                );
-            }
             rail = rail.child(btn);
         }
         rail = rail.child(div().flex_1()).child(

@@ -4623,22 +4623,6 @@ fn render_grouped_session_row_el(
             !active_open && row.live_state != Some(AgentState::Blocked) && !kbd_sel,
             |d| d.hover(|s| s.bg(crate::theme::hover_bg())),
         )
-        .when(active_open || kbd_sel, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(6.))
-                    .bottom(px(6.))
-                    .w(px(2.))
-                    .rounded_full()
-                    .bg(if active_open {
-                        c(th.accent)
-                    } else {
-                        c(th.accent).opacity(0.55)
-                    }),
-            )
-        })
         .tooltip(ui::tip(row.tip_text.clone()))
         .on_click(window.listener_for(root, move |this, _, w, cx| {
             this.agent_hub.selected_session_idx = nav_idx;
@@ -5105,18 +5089,7 @@ fn render_running_row_el(
         .items_center()
         .gap(px(ui::SP_2))
         .cursor_pointer()
-        .when(row.selected, |d| {
-            d.bg(crate::theme::selected_bg()).child(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(6.))
-                    .bottom(px(6.))
-                    .w(px(2.))
-                    .rounded_full()
-                    .bg(c(th.accent)),
-            )
-        })
+        .when(row.selected, |d| d.bg(crate::theme::selected_bg()))
         .when(!row.selected && row.state == AgentState::Blocked, |d| {
             d.bg(c(th.error).opacity(0.07))
                 .hover(|s| s.bg(c(cur().error).opacity(0.11)))
@@ -6115,7 +6088,8 @@ fn render_running_row_el(
     fn render_quota_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let th = cur();
         let pop = self.agent_hub.quota_popover.clone().unwrap();
-        let card_w = 316.0_f32;
+        let ui_scale = (crate::theme::ui_size() / 13.0).clamp(1.0, 1.35);
+        let card_w = (360.0 * ui_scale).min(ui::POPOVER_MAX_W);
         let bar_w = card_w - 28.0;
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -6153,8 +6127,11 @@ fn render_running_row_el(
                         .gap(px(ui::SP_2))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
+                                .flex_wrap()
                                 .gap(px(ui::SP_1 + 2.))
                                 .child(
                                     div()
@@ -6178,6 +6155,8 @@ fn render_running_row_el(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_size(px(ui::fs_small()))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(tone)
@@ -6245,8 +6224,11 @@ fn render_running_row_el(
                         .flex()
                         .items_baseline()
                         .justify_between()
+                        .gap(px(ui::SP_2))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(ui::fs_small()))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(c(th.text))
@@ -6254,6 +6236,8 @@ fn render_running_row_el(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_size(px(ui::fs_small()))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c(th.accent))
@@ -6262,6 +6246,8 @@ fn render_running_row_el(
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(ui::fs_caption()))
                         .text_color(c(th.overlay1))
                         .child(detail),
@@ -6272,6 +6258,7 @@ fn render_running_row_el(
         let card = div()
             .id("ag-quota-pop-card")
             .w(px(card_w))
+            .overflow_hidden()
             .occlude()
             .p(px(14.))
             .rounded(px(ui::R_LG))
@@ -6294,58 +6281,93 @@ fn render_running_row_el(
                         div()
                             .w_full()
                             .flex()
-                            .items_center()
+                            .items_start()
+                            .justify_between()
                             .gap(px(ui::SP_2))
-                            .child(icon(IconName::Gauge, ui::IC_SM, c(th.accent)))
                             .child(
                                 div()
-                                    .text_size(px(ui::fs_body()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c(th.text))
-                                    .child(t("ag.quota_title")),
-                            )
-                            .child(
-                                div()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(ui::R_SM))
-                                    .bg(crate::theme::sub_bg())
-                                    .border_1()
-                                    .border_color(crate::theme::divider())
-                                    .text_size(px(ui::fs_caption()))
-                                    .text_color(c(th.overlay1))
-                                    .child(badge_lbl),
-                            )
-                            .child(div().flex_1())
-                            .when(pop.agent == "agy", |d| {
-                                d.child(
-                                    ui::icon_button(
-                                        "ag-quota-pop-ref",
-                                        IconName::RefreshCw,
-                                        ui::IconBtn::Sm,
-                                        t("ag.quota_refresh"),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .max_w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(ui::SP_2))
+                                            .child(icon(IconName::Gauge, ui::IC_SM, c(th.accent)))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .text_size(px(ui::fs_body()))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(c(th.text))
+                                                    .child(t("ag.quota_title")),
+                                            ),
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.maybe_refresh_live_quota(true, cx);
-                                    })),
-                                )
-                            })
+                                    .child(
+                                        div()
+                                            .max_w_full()
+                                            .min_w_0()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(ui::R_SM))
+                                            .bg(crate::theme::sub_bg())
+                                            .border_1()
+                                            .border_color(crate::theme::divider())
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .text_size(px(ui::fs_caption()))
+                                            .text_color(c(th.overlay1))
+                                            .child(badge_lbl),
+                                    ),
+                            )
                             .child(
-                                ui::icon_button(
-                                    "ag-quota-pop-x",
-                                    IconName::X,
-                                    ui::IconBtn::Sm,
-                                    t("ui.cancel"),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.agent_hub.quota_popover = None;
-                                    cx.notify();
-                                })),
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(ui::SP_1))
+                                    .when(pop.agent == "agy", |d| {
+                                        d.child(
+                                            ui::icon_button(
+                                                "ag-quota-pop-ref",
+                                                IconName::RefreshCw,
+                                                ui::IconBtn::Sm,
+                                                t("ag.quota_refresh"),
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.maybe_refresh_live_quota(true, cx);
+                                            })),
+                                        )
+                                    })
+                                    .child(
+                                        ui::icon_button(
+                                            "ag-quota-pop-x",
+                                            IconName::X,
+                                            ui::IconBtn::Sm,
+                                            t("ui.cancel"),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.agent_hub.quota_popover = None;
+                                            cx.notify();
+                                        })),
+                                    ),
                             ),
                     )
                     .when_some(pop.model.clone(), |d, m| {
                         d.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(px(ui::fs_caption()))
                                 .text_color(c(th.overlay1))
                                 .child(tf("ag.model_tip", &[("m", &m)])),

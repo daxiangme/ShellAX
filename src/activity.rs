@@ -332,18 +332,6 @@ impl Root {
                     false,
                 )
                 .on_click(cx.listener(move |this, _, _w, cx| this.select_tool(tool, _w, cx)));
-            if active {
-                btn = btn.child(
-                    div()
-                        .absolute()
-                        .left(px(-2.))
-                        .top(px(8.))
-                        .bottom(px(8.))
-                        .w(px(2.))
-                        .rounded_full()
-                        .bg(c(th.accent)),
-                );
-            }
             if tool == Tool::Agents && att_count > 0 {
                 let bhex = if att_urgent { th.error } else { th.success };
                 btn = btn.child(

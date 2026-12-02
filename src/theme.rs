@@ -1156,7 +1156,7 @@ pub fn hover_bg() -> gpui::Hsla {
         gpui::black().opacity(0.04)
     }
 }
-/// 选中行：克制的中性高亮层（Linear 风格，不用大面积蓝块淹没侧边栏，把强调色留给主按钮与 2px 指示条）。
+/// 选中行：克制的中性高亮层（Linear 风格，不用大面积蓝块或侧边竖线指示条淹没侧边栏，把强调色留给主按钮与图标）。
 pub fn selected_bg() -> gpui::Hsla {
     if cur().appearance == Appearance::Dark {
         gpui::white().opacity(0.085)

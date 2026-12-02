@@ -619,6 +619,7 @@
 "ui.line_height" = "行高"
 "ui.line_height_must_be_1" = "行高应在 1.0–2.0 之间"
 "ui.list_its_host_entries_in" = "把其中的 Host 列入侧栏"
+"ui.loading" = "加载中…"
 "ui.local_address" = "本地地址"
 "ui.local_history" = "本地历史"
 "ui.local_l" = "本地 -L"

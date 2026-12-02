@@ -619,6 +619,7 @@
 "ui.line_height" = "Line height"
 "ui.line_height_must_be_1" = "Line height must be 1.0–2.0"
 "ui.list_its_host_entries_in" = "List its Host entries in the sidebar"
+"ui.loading" = "Loading…"
 "ui.local_address" = "Local address"
 "ui.local_history" = "Local history"
 "ui.local_l" = "Local -L"

@@ -182,18 +182,6 @@ impl Render for Palette {
                                             });
                                         }
                                     })
-                                    .when(sel, |d| {
-                                        d.child(
-                                            div()
-                                                .absolute()
-                                                .left(px(0.))
-                                                .top(px(8.))
-                                                .bottom(px(8.))
-                                                .w(px(2.))
-                                                .rounded_full()
-                                                .bg(c(th.accent)),
-                                        )
-                                    })
                                     .child(
                                         div()
                                             .size(px(22.))
