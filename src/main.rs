@@ -1330,8 +1330,8 @@ impl Root {
                             {
                                 if tab.focused.entity_id() != pane.entity_id() {
                                     tab.focused = pane.clone();
-                                    cx.notify();
                                 }
+                                cx.notify();
                                 break;
                             }
                         }
@@ -4978,6 +4978,16 @@ impl Render for Root {
             let has_proj = tab_proj.is_some();
             let tab_w = if has_proj { AGENT_TAB_W } else { TAB_W };
             let tab_min_w = if has_proj { AGENT_TAB_MIN_W } else { TAB_MIN_W };
+            let tab_att = attention::tab_attention_state(t, cx);
+            let att_note = match tab_att {
+                Some(AgentState::Blocked) => {
+                    Some(ssh_term_proto::i18n::t("ag.needs_input").to_string())
+                }
+                Some(AgentState::Done) => {
+                    Some(ssh_term_proto::i18n::t("ag.done_unread").to_string())
+                }
+                _ => None,
+            };
             let ssh_tip: Option<String> = match &panes[0].read(cx).spec {
                 Spec::Ssh(st) => Some(st.label()),
                 _ => None,
@@ -4986,13 +4996,21 @@ impl Render for Root {
                 Standard(String),
                 FullPath(String),
             }
-            let tip: Option<TabTip> = match (&tab_proj, ssh_tip) {
-                (Some((_, full_dir)), Some(ssh)) => {
+            let tip: Option<TabTip> = match (&tab_proj, ssh_tip, att_note) {
+                (Some((_, full_dir)), Some(ssh), Some(att)) => {
+                    Some(TabTip::FullPath(format!("{att} · {ssh}\n{full_dir}")))
+                }
+                (Some((_, full_dir)), Some(ssh), None) => {
                     Some(TabTip::FullPath(format!("{ssh}\n{full_dir}")))
                 }
-                (Some((_, full_dir)), None) => Some(TabTip::FullPath(full_dir.clone())),
-                (None, Some(ssh)) => Some(TabTip::Standard(ssh)),
-                (None, None) => None,
+                (Some((_, full_dir)), None, Some(att)) => {
+                    Some(TabTip::FullPath(format!("{att}\n{full_dir}")))
+                }
+                (Some((_, full_dir)), None, None) => Some(TabTip::FullPath(full_dir.clone())),
+                (None, Some(ssh), Some(att)) => Some(TabTip::Standard(format!("{att} · {ssh}"))),
+                (None, Some(ssh), None) => Some(TabTip::Standard(ssh)),
+                (None, None, Some(att)) => Some(TabTip::Standard(att)),
+                (None, None, None) => None,
             };
             // hairline separator only between two inactive tabs
             if shown > 1 {
@@ -5055,36 +5073,36 @@ impl Render for Root {
                     }),
                 )
                 .child({
-                    // small monochrome kind icon: terminal / ssh / sftp
-                    let v = panes[0].read(cx);
-                    let ic = if matches!(v.embed, Some(termview::Embed::Kv(_))) {
-                        IconName::Database
-                    } else if matches!(v.embed, Some(termview::Embed::Tool(_))) {
-                        IconName::PencilRuler
-                    } else if matches!(v.embed, Some(termview::Embed::Brew(_))) {
-                        IconName::Beer
-                    } else if matches!(v.embed, Some(termview::Embed::Port(_))) {
-                        IconName::ArrowLeftRight
-                    } else if v.embed.is_some() {
-                        IconName::Container
-                    } else if v.db.is_some() {
-                        IconName::Database
-                    } else if v.sftp.is_some() {
-                        IconName::FolderSync
-                    } else if matches!(v.spec, Spec::Ssh(_)) {
-                        IconName::Server
-                    } else {
-                        IconName::SquareTerminal
+                    // small status/kind icon: attention status takes precedence over terminal / ssh / sftp
+                    let (ic, col) = match tab_att {
+                        Some(AgentState::Blocked) => (IconName::CircleAlert, c(th.error)),
+                        Some(AgentState::Done) => (IconName::CircleCheck, c(th.success)),
+                        _ => {
+                            let v = panes[0].read(cx);
+                            let ic = if matches!(v.embed, Some(termview::Embed::Kv(_))) {
+                                IconName::Database
+                            } else if matches!(v.embed, Some(termview::Embed::Tool(_))) {
+                                IconName::PencilRuler
+                            } else if matches!(v.embed, Some(termview::Embed::Brew(_))) {
+                                IconName::Beer
+                            } else if matches!(v.embed, Some(termview::Embed::Port(_))) {
+                                IconName::ArrowLeftRight
+                            } else if v.embed.is_some() {
+                                IconName::Container
+                            } else if v.db.is_some() {
+                                IconName::Database
+                            } else if v.sftp.is_some() {
+                                IconName::FolderSync
+                            } else if matches!(v.spec, Spec::Ssh(_)) {
+                                IconName::Server
+                            } else {
+                                IconName::SquareTerminal
+                            };
+                            let col = if active { c(th.accent) } else { c(th.subtext) };
+                            (ic, col)
+                        }
                     };
-                    icon(
-                        ic,
-                        ui::IC_SM,
-                        if active {
-                            c(th.accent)
-                        } else {
-                            c(th.subtext)
-                        },
-                    )
+                    icon(ic, ui::IC_SM, col)
                 })
                 .when(!renaming_this, |d| {
                     d.when_some(tab_proj.as_ref(), |d, (short_proj, _)| {
@@ -5122,8 +5140,12 @@ impl Render for Root {
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .text_size(px(ui::fs_body()))
-                        .text_color(if active { c(th.text) } else { c(th.subtext) })
-                        .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                        .text_color(if active || tab_att.is_some() {
+                            c(th.text)
+                        } else {
+                            c(th.subtext)
+                        })
+                        .when(active || tab_att.is_some(), |d| d.font_weight(FontWeight::MEDIUM))
                         .child(match &self.tab_rename {
                             Some((j, inp)) if *j == i => gpui_component::Sizable::with_size(
                                 gpui_component::input::Input::new(inp).appearance(false),
@@ -5182,28 +5204,37 @@ impl Render for Root {
                         this.reorder_tab_by_key(dd.key, dst, true, cx);
                     }
                 }));
-            // trailing slot: status dot (connecting / failed / disconnected) at rest, close × on hover or when active
+            // trailing slot: attention / SSH status dot at rest, close × on hover or when active
             let (_, scol) = panes[0].read(cx).status(&th);
-            let show_dot = !active
-                && !panes[0].read(cx).embedded()
-                && scol != c(th.success)
-                && matches!(panes[0].read(cx).spec, Spec::Ssh(_));
+            let att_dot_col = match tab_att {
+                Some(AgentState::Blocked) => Some(c(th.error)),
+                Some(AgentState::Done) => Some(c(th.success)),
+                _ => None,
+            };
+            let dot_col = att_dot_col.or_else(|| {
+                (!panes[0].read(cx).embedded()
+                    && scol != c(th.success)
+                    && matches!(panes[0].read(cx).spec, Spec::Ssh(_)))
+                .then_some(scol)
+            });
             tabel = tabel.child(
                 div()
                     .relative()
                     .size(px(18.))
                     .flex_shrink_0()
-                    .when(show_dot, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(6.))
-                                .left(px(6.))
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(scol)
-                                .group_hover(tg.clone(), |s| s.invisible()),
-                        )
+                    .when(!active, |d| {
+                        d.when_some(dot_col, |d, dcol| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(6.))
+                                    .left(px(6.))
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(dcol)
+                                    .group_hover(tg.clone(), |s| s.invisible()),
+                            )
+                        })
                     })
                     .child(
                         div()

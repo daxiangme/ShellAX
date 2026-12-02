@@ -117,6 +117,22 @@ mod config {
     }
 }
 
+/// Aggregate human-attention state across all panes in `tab`, prioritizing `Blocked` over `Done`.
+pub(crate) fn tab_attention_state(tab: &crate::Tab, cx: &App) -> Option<AgentState> {
+    let mut has_done = false;
+    for pane in tab.layout.leaves() {
+        let Some((_, st)) = pane.read(cx).agent_label() else {
+            continue;
+        };
+        match st {
+            AgentState::Blocked => return Some(AgentState::Blocked),
+            AgentState::Done => has_done = true,
+            _ => {}
+        }
+    }
+    has_done.then_some(AgentState::Done)
+}
+
 /// Returns `(attention_count, has_urgent_blocked_or_approval)` and updates the OS Dock badge.
 pub(crate) fn summary_and_sync_badge(root: &Root, cx: &App) -> (usize, bool) {
     let items = collect(root, cx);
