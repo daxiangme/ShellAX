@@ -101,6 +101,7 @@ impl EventListener for Listener {
 const BATCH_BYTES: usize = 256 * 1024;
 
 pub type FgProbe = Box<dyn Fn() -> Option<String> + Send + Sync>;
+pub type PidProbe = Box<dyn Fn() -> Option<u32> + Send + Sync>;
 
 /// A terminal session: the parsed grid plus the channel to its backend.
 pub struct Session {
@@ -125,6 +126,8 @@ pub struct Session {
     /// on Windows the process cwd stays at the spawn directory, and a foreground program can
     /// report a different directory than the shell.
     pub cwd_probe: Mutex<Option<FgProbe>>,
+    /// Local PTYs: returns the root shell PID (for descendant task inspection).
+    pub pid_probe: Mutex<Option<PidProbe>>,
     /// Shell cwd reported via OSC 7 (`file://host/path`), local or remote.
     pub osc7_cwd: Arc<Mutex<Option<String>>>,
     /// OSC 133;D exit status of the last command and a counter bumped on each report.
@@ -230,6 +233,7 @@ impl Session {
             history_seed: Mutex::new(None),
             fg_probe: Mutex::new(None),
             cwd_probe: Mutex::new(None),
+            pid_probe: Mutex::new(None),
             osc7_cwd: Arc::new(Mutex::new(None)),
             last_exit: Mutex::new(None),
             exit_seq: AtomicU64::new(0),
@@ -408,6 +412,9 @@ impl Session {
     }
     pub fn foreground_process(&self) -> Option<String> {
         self.fg_probe.lock().unwrap().as_ref().and_then(|f| f())
+    }
+    pub fn shell_pid(&self) -> Option<u32> {
+        self.pid_probe.lock().unwrap().as_ref().and_then(|f| f())
     }
 
     /// True once shell integration emitted OSC 133;B or OSC 7/9;9 (prompt is ready for input).

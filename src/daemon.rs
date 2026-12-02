@@ -395,6 +395,7 @@ pub fn attach_with_pane(
         }
     };
     let l2 = lookup.clone();
+    let l3 = lookup.clone();
     *session.fg_probe.lock().unwrap() = Some(Box::new(move || {
         let shell_pid = lookup()?;
         let pgid = crate::proc_info::fg_pgid_of_shell(shell_pid)?;
@@ -403,6 +404,7 @@ pub fn attach_with_pane(
     *session.cwd_probe.lock().unwrap() = Some(Box::new(move || {
         crate::proc_info::process_cwd(l2()?).map(|p| p.display().to_string())
     }));
+    *session.pid_probe.lock().unwrap() = Some(Box::new(move || l3()));
     let mut rd = c.try_clone()?;
     let s2 = session.clone();
     std::thread::spawn(move || {

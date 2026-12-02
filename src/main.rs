@@ -1341,6 +1341,7 @@ impl Root {
                         this.sync_live_agent_sessions(cx);
                         this.refresh_active_pane_sessions(cx);
                         this.maybe_auto_refresh_agent_history(false, cx);
+                        this.refresh_focused_pane_tasks(false, cx);
                         cx.notify();
                         return;
                     }
@@ -5855,6 +5856,7 @@ impl Render for Root {
                         || this.agent_hub.quota_popover.take().is_some()
                         || this.agent_hub.model_popover.take().is_some()
                         || this.agent_hub.git_popover.take().is_some()
+                        || this.agent_hub.tasks_popover.take().is_some()
                         || this.agent_hub.menu.take().is_some()
                         || closed_agent_menu
                         || this.agent_hub.finish_task.take().is_some()

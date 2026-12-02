@@ -184,6 +184,22 @@ pub(crate) struct GitLogPopover {
     pub snapshot: Option<worktree::GitLogSnapshot>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PaneTaskSnapshot {
+    pub shell_pid: u32,
+    pub tasks: Vec<ssh_term_proto::proc_info::ChildTaskProc>,
+    pub updated_at: std::time::Instant,
+}
+
+#[derive(Clone)]
+pub(crate) struct TasksPopover {
+    pub pos: Point<Pixels>,
+    pub pane_id: String,
+    pub agent_label: String,
+    pub agent_working: bool,
+    pub tasks: Vec<ssh_term_proto::proc_info::ChildTaskProc>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum SessionGroupStatus {
     NeedsAttention,
@@ -252,6 +268,10 @@ pub(crate) struct AgentHub {
     pub quota_popover: Option<QuotaPopover>,
     pub model_popover: Option<ModelPopover>,
     pub git_popover: Option<GitLogPopover>,
+    pub tasks_popover: Option<TasksPopover>,
+    pub pane_tasks: HashMap<String, PaneTaskSnapshot>,
+    pub pane_tasks_fetching: HashSet<String>,
+    pub pane_tasks_poll_running: bool,
     pub local_usage: HashMap<String, LocalUsageSummary>,
     pub local_usage_at: HashMap<String, std::time::Instant>,
     pub live_quota: HashMap<String, SubscriptionQuota>,
@@ -330,6 +350,10 @@ impl Default for AgentHub {
             quota_popover: None,
             model_popover: None,
             git_popover: None,
+            tasks_popover: None,
+            pane_tasks: HashMap::new(),
+            pane_tasks_fetching: HashSet::new(),
+            pane_tasks_poll_running: false,
             local_usage: HashMap::new(),
             local_usage_at: HashMap::new(),
             live_quota: HashMap::new(),
@@ -1560,6 +1584,7 @@ impl Root {
         self.agent_hub.quota_popover = None;
         self.agent_hub.model_popover = None;
         self.agent_hub.git_popover = None;
+        self.agent_hub.tasks_popover = None;
         let has_path = path.is_some();
         self.agent_hub.ctx_popover = Some(ContextPopover {
             pos,
@@ -1857,6 +1882,7 @@ impl Root {
         self.agent_hub.ctx_popover = None;
         self.agent_hub.model_popover = None;
         self.agent_hub.git_popover = None;
+        self.agent_hub.tasks_popover = None;
         self.agent_hub.quota_popover = Some(QuotaPopover {
             pos: gpui::point(pos.x, pos.y - px(12.)),
             agent: aid.clone(),
@@ -1967,6 +1993,7 @@ impl Root {
         self.agent_hub.ctx_popover = None;
         self.agent_hub.quota_popover = None;
         self.agent_hub.git_popover = None;
+        self.agent_hub.tasks_popover = None;
         self.agent_hub.model_popover = Some(pop);
         cx.notify();
     }
@@ -2006,6 +2033,7 @@ impl Root {
         self.agent_hub.ctx_popover = None;
         self.agent_hub.quota_popover = None;
         self.agent_hub.model_popover = None;
+        self.agent_hub.tasks_popover = None;
         self.agent_hub.git_popover = Some(GitLogPopover {
             pos: gpui::point(pos.x, pos.y - px(12.)),
             dir: dir.clone(),
@@ -2015,6 +2043,350 @@ impl Root {
         });
         cx.notify();
         self.load_git_popover_commits(dir, cx);
+    }
+
+    pub(crate) fn refresh_focused_pane_tasks(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let v = tab.focused.read(cx);
+        let pane_id = v.pane_id.clone();
+        let shell_pid = v
+            .session
+            .as_ref()
+            .filter(|s| !s.exited.load(std::sync::atomic::Ordering::Acquire))
+            .and_then(|s| s.shell_pid());
+        let Some(shell_pid) = shell_pid else {
+            self.agent_hub.pane_tasks.remove(&pane_id);
+            if let Some(ref mut tp) = self.agent_hub.tasks_popover {
+                if tp.pane_id == pane_id {
+                    tp.tasks.clear();
+                }
+            }
+            return;
+        };
+        let aid = v.resolved_agent_id().map(|a| agent::normalize_id(&a));
+        let sid_opt = v.agent_session_id.clone();
+        let bound_meta = sid_opt
+            .as_deref()
+            .and_then(|sid| self.agent_hub.sessions.iter().find(|m| m.id == sid));
+        let is_jsonl = |p: &Path| p.extension().and_then(|e| e.to_str()) == Some("jsonl");
+        let transcript_path = v
+            .agent_transcript_path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| is_jsonl(p) && p.is_file())
+            .or_else(|| {
+                bound_meta
+                    .map(|m| m.path.clone())
+                    .filter(|p| is_jsonl(p) && p.is_file())
+            })
+            .or_else(|| {
+                if aid.as_deref() == Some("agy") {
+                    sid_opt
+                        .as_deref()
+                        .and_then(agent_history::agy_transcript_path_for_session)
+                } else {
+                    None
+                }
+            });
+        let pane_cwd = v
+            .shell_cwd()
+            .or_else(|| bound_meta.and_then(|m| m.cwd.clone()));
+        if self.agent_hub.pane_tasks_fetching.contains(&pane_id) {
+            return;
+        }
+        let min_gap = if self.agent_hub.tasks_popover.is_some() {
+            Duration::from_millis(800)
+        } else {
+            Duration::from_millis(1500)
+        };
+        if !force {
+            if let Some(snap) = self.agent_hub.pane_tasks.get(&pane_id) {
+                if snap.shell_pid == shell_pid && snap.updated_at.elapsed() < min_gap {
+                    return;
+                }
+            }
+        }
+        self.agent_hub.pane_tasks_fetching.insert(pane_id.clone());
+        cx.spawn(async move |this, cx| {
+            let aid_bg = aid.clone();
+            let tasks = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut tasks = ssh_term_proto::proc_info::list_shell_tasks(
+                        shell_pid,
+                        aid_bg.as_deref(),
+                    );
+                    if aid_bg.as_deref() == Some("agy") {
+                        let resolved_tp = transcript_path.or_else(|| {
+                            ssh_term_proto::proc_info::agy_conversation_arg_for_shell(shell_pid)
+                                .as_deref()
+                                .and_then(agent_history::agy_transcript_path_for_session)
+                        });
+                        if let Some(ref tp) = resolved_tp {
+                            let agy_tasks = agent_history::parse_agy_background_tasks(tp);
+                            let active_hints: Vec<ssh_term_proto::proc_info::DetachedTaskHint> =
+                                agy_tasks
+                                    .into_iter()
+                                    .filter(|t| {
+                                        t.running
+                                            && (t.pid_hint.is_some() || t.started_secs.is_some())
+                                    })
+                                    .map(|t| ssh_term_proto::proc_info::DetachedTaskHint {
+                                        command: t.command,
+                                        cwd: pane_cwd.clone(),
+                                        started_secs: t.started_secs,
+                                        pid_hint: t.pid_hint,
+                                    })
+                                    .collect();
+                            if !active_hints.is_empty() {
+                                let existing_pids: Vec<u32> = tasks
+                                    .iter()
+                                    .flat_map(|t| {
+                                        std::iter::once(t.pid)
+                                            .chain(t.subtree_pids.iter().copied())
+                                    })
+                                    .collect();
+                                let matched =
+                                    ssh_term_proto::proc_info::match_detached_agent_tasks(
+                                        &active_hints,
+                                        &existing_pids,
+                                    );
+                                for (hi, mut proc_task) in matched {
+                                    if !active_hints[hi].command.is_empty() {
+                                        proc_task.command = active_hints[hi].command.clone();
+                                    }
+                                    tasks.push(proc_task);
+                                }
+                                tasks.sort_by_key(|t| {
+                                    (t.started_secs.unwrap_or(u64::MAX), t.pid)
+                                });
+                            }
+                        }
+                    }
+                    tasks
+                })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.agent_hub.pane_tasks_fetching.remove(&pane_id);
+                let changed = r
+                    .agent_hub
+                    .pane_tasks
+                    .get(&pane_id)
+                    .is_none_or(|prev| prev.shell_pid != shell_pid || prev.tasks != tasks);
+                r.agent_hub.pane_tasks.insert(
+                    pane_id.clone(),
+                    PaneTaskSnapshot {
+                        shell_pid,
+                        tasks: tasks.clone(),
+                        updated_at: std::time::Instant::now(),
+                    },
+                );
+                let mut pop_changed = false;
+                if let Some(ref mut tp) = r.agent_hub.tasks_popover {
+                    if tp.pane_id == pane_id {
+                        if tp.tasks != tasks {
+                            tp.tasks = tasks;
+                            pop_changed = true;
+                        }
+                    }
+                }
+                if changed || pop_changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_pane_tasks_poller(&mut self, cx: &mut Context<Self>) {
+        if self.agent_hub.pane_tasks_poll_running || self.tool != crate::activity::Tool::Agents {
+            return;
+        }
+        let has_local = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.focused.read(cx).session.as_ref())
+            .is_some_and(|s| s.shell_pid().is_some());
+        if !has_local {
+            return;
+        }
+        self.agent_hub.pane_tasks_poll_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let delay = this
+                    .update(cx, |r, _| {
+                        if r.tool != crate::activity::Tool::Agents {
+                            None
+                        } else if r.agent_hub.tasks_popover.is_some() {
+                            Some(Duration::from_millis(1000))
+                        } else {
+                            Some(Duration::from_millis(2000))
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                let Some(delay) = delay else {
+                    let _ = this.update(cx, |r, _| {
+                        r.agent_hub.pane_tasks_poll_running = false;
+                    });
+                    return;
+                };
+                cx.background_executor().timer(delay).await;
+                let keep_going = this
+                    .update(cx, |r, cx| {
+                        if r.tool != crate::activity::Tool::Agents {
+                            r.agent_hub.pane_tasks_poll_running = false;
+                            return false;
+                        }
+                        let has_local = r
+                            .tabs
+                            .get(r.active)
+                            .and_then(|t| t.focused.read(cx).session.as_ref())
+                            .is_some_and(|s| {
+                                !s.exited.load(std::sync::atomic::Ordering::Acquire)
+                                    && s.shell_pid().is_some()
+                            });
+                        if !has_local {
+                            r.agent_hub.pane_tasks_poll_running = false;
+                            return false;
+                        }
+                        r.refresh_focused_pane_tasks(false, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_tasks_popover_from_bar(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.agent_hub.tasks_popover.is_some() {
+            self.agent_hub.tasks_popover = None;
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let v = tab.focused.read(cx);
+        let pane_id = v.pane_id.clone();
+        let Some(_shell_pid) = v
+            .session
+            .as_ref()
+            .filter(|s| !s.exited.load(std::sync::atomic::Ordering::Acquire))
+            .and_then(|s| s.shell_pid())
+        else {
+            return;
+        };
+        let (agent_label, agent_working) = v
+            .agent_label()
+            .map(|(n, st)| (n, st == AgentState::Working))
+            .unwrap_or_else(|| (String::new(), false));
+        let tasks = self
+            .agent_hub
+            .pane_tasks
+            .get(&pane_id)
+            .map(|s| s.tasks.clone())
+            .unwrap_or_default();
+
+        self.agent_hub.menu = None;
+        self.agent_hub.agent_menu = false;
+        self.agent_hub.ctx_popover = None;
+        self.agent_hub.quota_popover = None;
+        self.agent_hub.model_popover = None;
+        self.agent_hub.git_popover = None;
+        self.agent_hub.tasks_popover = Some(TasksPopover {
+            pos: gpui::point(pos.x, pos.y - px(12.)),
+            pane_id,
+            agent_label,
+            agent_working,
+            tasks,
+        });
+        cx.notify();
+        self.refresh_focused_pane_tasks(true, cx);
+    }
+
+    fn terminate_pane_task(
+        &mut self,
+        pane_id: String,
+        pid: u32,
+        name: String,
+        subtree_pids: Vec<u32>,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let ok = cx
+                .background_executor()
+                .spawn(async move { ssh_term_proto::proc_info::terminate_task_pids(&subtree_pids, force) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                let pid_s = pid.to_string();
+                if ok {
+                    let key = if force {
+                        "ag.task_killed"
+                    } else {
+                        "ag.task_stopped"
+                    };
+                    r.toast_kind(
+                        ToastKind::Success,
+                        tf(key, &[("name", &name), ("pid", &pid_s)]),
+                        cx,
+                    );
+                } else {
+                    r.toast_kind(
+                        ToastKind::Warn,
+                        tf("ag.task_stop_fail", &[("name", &name), ("pid", &pid_s)]),
+                        cx,
+                    );
+                }
+                if let Some(snap) = r.agent_hub.pane_tasks.get_mut(&pane_id) {
+                    snap.tasks.retain(|t| t.pid != pid);
+                }
+                if let Some(ref mut tp) = r.agent_hub.tasks_popover {
+                    if tp.pane_id == pane_id {
+                        tp.tasks.retain(|t| t.pid != pid);
+                    }
+                }
+                cx.notify();
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.refresh_focused_pane_tasks(true, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn interrupt_pane_by_id(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            for leaf in tab.layout.leaves() {
+                let v = leaf.read(cx);
+                if v.pane_id == pane_id {
+                    if let Some(ref s) = v.session {
+                        s.write(vec![0x03]);
+                    }
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(220))
+                            .await;
+                        let _ = this.update(cx, |r, cx| {
+                            r.refresh_focused_pane_tasks(true, cx);
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+            }
+        }
     }
 
     fn load_git_popover_commits(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
@@ -2347,7 +2719,12 @@ impl Root {
                     let matched_meta = self.agent_hub.sessions.iter().find(|m| m.id == final_sid);
                     let matched_path = matched_meta.map(|m| m.path.display().to_string());
                     let followed_chain = final_sid != sid;
-                    if followed_chain || (cur_tp.is_none() && matched_path.is_some()) {
+                    let upgrade_tp = matched_path.as_deref().is_some_and(|mp| {
+                        cur_tp.is_none()
+                            || (mp.ends_with(".jsonl")
+                                && !cur_tp.as_deref().is_some_and(|cp| cp.ends_with(".jsonl")))
+                    });
+                    if followed_chain || upgrade_tp {
                         let new_sid = final_sid.clone();
                         let new_tp = matched_path;
                         pane.update(cx, |v, _| {
@@ -5489,7 +5866,355 @@ fn render_running_row_el(
         if self.agent_hub.git_popover.is_some() {
             out.push(self.render_git_popover(cx));
         }
+        if self.agent_hub.tasks_popover.is_some() {
+            out.push(self.render_tasks_popover(cx));
+        }
         out
+    }
+
+    fn render_tasks_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let th = cur();
+        let pop = self.agent_hub.tasks_popover.clone().unwrap();
+        let ui_scale = (crate::theme::ui_size() / 13.0).clamp(1.0, 1.35);
+        let card_w = (376.0 * ui_scale).min(ui::POPOVER_MAX_W);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let pane_id_int = pop.pane_id.clone();
+        let can_interrupt = pop.agent_working || !pop.tasks.is_empty();
+
+        let body_el: AnyElement = if pop.tasks.is_empty() {
+            div()
+                .py(px(12.))
+                .text_size(px(ui::fs_small()))
+                .text_color(c(th.overlay1))
+                .child(t("ag.tasks_empty"))
+                .into_any_element()
+        } else {
+            let mut list = div()
+                .id("ag-tasks-pop-list")
+                .w_full()
+                .max_h(px(280.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(6.));
+            for (idx, task) in pop.tasks.iter().enumerate() {
+                let elapsed = task
+                    .started_secs
+                    .filter(|&st| now_secs >= st)
+                    .map(|st| format_wait(now_secs - st));
+                let pid_label = format!("PID {}", task.pid);
+                let show_cmd = !task.command.is_empty() && task.command != task.name;
+                let pid = task.pid;
+                let name_stop = task.name.clone();
+                let pids_stop = task.subtree_pids.clone();
+                let pane_stop = pop.pane_id.clone();
+                let name_kill = task.name.clone();
+                let pids_kill = task.subtree_pids.clone();
+                let pane_kill = pop.pane_id.clone();
+                let cmd_tip = task.command.clone();
+
+                list = list.child(
+                    div()
+                        .id(("ag-task-row", idx))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(ui::R_MD))
+                        .bg(crate::theme::sub_bg())
+                        .border_1()
+                        .border_color(crate::theme::divider())
+                        .flex()
+                        .items_center()
+                        .gap(px(ui::SP_2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .text_size(px(ui::fs_small()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c(th.text))
+                                                .child(task.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(ui::R_SM))
+                                                .bg(crate::theme::hover_bg())
+                                                .text_size(px(ui::fs_caption()))
+                                                .font_family(ui::mono_family())
+                                                .text_color(c(th.overlay1))
+                                                .child(pid_label),
+                                        )
+                                        .when_some(elapsed, |d, el| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.))
+                                                    .text_size(px(ui::fs_caption()))
+                                                    .text_color(c(th.overlay0))
+                                                    .child(icon(
+                                                        IconName::Clock,
+                                                        ui::IC_XS,
+                                                        c(th.overlay0),
+                                                    ))
+                                                    .child(el),
+                                            )
+                                        }),
+                                )
+                                .when(show_cmd, |d| {
+                                    d.child(
+                                        div()
+                                            .id(("ag-task-cmd", idx))
+                                            .w_full()
+                                            .min_w_0()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .text_size(px(ui::fs_caption()))
+                                            .font_family(ui::mono_family())
+                                            .text_color(c(th.overlay1))
+                                            .tooltip(ui::tip(cmd_tip))
+                                            .child(task.command.clone()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(ui::SP_1))
+                                .child(
+                                    ui::icon_button_state(
+                                        ("ag-task-stop", idx),
+                                        IconName::Square,
+                                        ui::IconBtn::Sm,
+                                        t("ag.task_stop"),
+                                        false,
+                                        true,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.terminate_pane_task(
+                                            pane_stop.clone(),
+                                            pid,
+                                            name_stop.clone(),
+                                            pids_stop.clone(),
+                                            false,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                                .child(
+                                    ui::icon_button_state(
+                                        ("ag-task-kill", idx),
+                                        IconName::Zap,
+                                        ui::IconBtn::Sm,
+                                        t("ag.task_kill"),
+                                        false,
+                                        true,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.terminate_pane_task(
+                                            pane_kill.clone(),
+                                            pid,
+                                            name_kill.clone(),
+                                            pids_kill.clone(),
+                                            true,
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                        ),
+                );
+            }
+            list.into_any_element()
+        };
+
+        let count_str = pop.tasks.len().to_string();
+        let card = div()
+            .id("ag-tasks-pop-card")
+            .w(px(card_w))
+            .overflow_hidden()
+            .occlude()
+            .p(px(14.))
+            .rounded(px(ui::R_LG))
+            .bg(crate::theme::overlay_card_bg(1.0))
+            .border_1()
+            .border_color(crate::theme::overlay_border())
+            .shadow(crate::chrome::soft_shadow(true))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(ui::SP_2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(ui::SP_2))
+                                    .child(icon(IconName::Workflow, ui::IC_SM, c(th.accent)))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .text_size(px(ui::fs_body()))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(th.text))
+                                            .child(t("ag.tasks_title")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(ui::R_SM))
+                                    .bg(crate::theme::sub_bg())
+                                    .border_1()
+                                    .border_color(crate::theme::divider())
+                                    .text_size(px(ui::fs_caption()))
+                                    .text_color(c(th.overlay1))
+                                    .child(count_str),
+                            )
+                            .when(!pop.agent_label.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .max_w_full()
+                                        .min_w_0()
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .text_size(px(ui::fs_caption()))
+                                        .text_color(c(th.overlay0))
+                                        .child(pop.agent_label.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(ui::SP_1))
+                            .when(can_interrupt, |d| {
+                                d.child(
+                                    ui::icon_button_state(
+                                        "ag-tasks-pop-int",
+                                        IconName::CircleStop,
+                                        ui::IconBtn::Sm,
+                                        t("ag.tasks_interrupt"),
+                                        false,
+                                        true,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.interrupt_pane_by_id(&pane_id_int, cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                ui::icon_button(
+                                    "ag-tasks-pop-ref",
+                                    IconName::RefreshCw,
+                                    ui::IconBtn::Sm,
+                                    t("ag.tasks_refresh"),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.refresh_focused_pane_tasks(true, cx);
+                                })),
+                            )
+                            .child(
+                                ui::icon_button(
+                                    "ag-tasks-pop-x",
+                                    IconName::X,
+                                    ui::IconBtn::Sm,
+                                    t("ui.cancel"),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.agent_hub.tasks_popover = None;
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            )
+            .child(body_el);
+
+        div()
+            .id("ag-tasks-pop-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.agent_hub.tasks_popover = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.agent_hub.tasks_popover = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                gpui::deferred(
+                    gpui::anchored()
+                        .anchor(gpui::Anchor::BottomRight)
+                        .position(pop.pos)
+                        .snap_to_window_with_margin(px(ui::EDGE_MARGIN))
+                        .child(crate::chrome::pop_in("ag-tasks-pop-anim", card)),
+                )
+                .with_priority(4),
+            )
+            .into_any_element()
     }
 
     fn render_git_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -7696,6 +8421,8 @@ fn render_running_row_el(
     /// Bottom bar inside the center editor card when `self.tool == Tool::Agents`.
     pub(crate) fn agent_center_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let th = cur();
+        self.refresh_focused_pane_tasks(false, cx);
+        self.ensure_pane_tasks_poller(cx);
         let (att_count, att_urgent) = attention::summary_and_sync_badge(self, cx);
         let run_count = self.count_running_agent_panes(cx);
         let total_hist = self.agent_hub.sessions.len();
@@ -7712,6 +8439,7 @@ fn render_running_row_el(
             local_5h_label: Option<String>,
             speed_tps: Option<f32>,
             working_secs: Option<u64>,
+            task_count: usize,
             has_wt_tab: bool,
             active_tab_idx: usize,
         }
@@ -7721,6 +8449,13 @@ fn render_running_row_el(
             .get(self.active)
             .map(|tab| {
                 let v = tab.focused.read(cx);
+                let pane_id = v.pane_id.clone();
+                let task_count = self
+                    .agent_hub
+                    .pane_tasks
+                    .get(&pane_id)
+                    .map(|s| s.tasks.len())
+                    .unwrap_or(0);
                 let ag_lbl = v.agent_label();
                 let focus_state = ag_lbl.as_ref().map(|(_, st)| *st);
                 let working = focus_state == Some(AgentState::Working);
@@ -7865,6 +8600,7 @@ fn render_running_row_el(
                     local_5h_label,
                     speed_tps,
                     working_secs,
+                    task_count,
                     has_wt_tab: wt,
                     active_tab_idx: self.active,
                 }
@@ -7881,12 +8617,14 @@ fn render_running_row_el(
                 local_5h_label: None,
                 speed_tps: None,
                 working_secs: None,
+                task_count: 0,
                 has_wt_tab: false,
                 active_tab_idx: 0,
             });
 
         let has_quota_item = bar.quota_pct.is_some() || bar.local_5h_label.is_some();
         let has_model_pill = bar.model_short.is_some() || !bar.focus_label.is_empty();
+        let has_tasks_pill = bar.task_count > 0;
         let active_tab_idx = bar.active_tab_idx;
 
         div()
@@ -8132,6 +8870,37 @@ fn render_running_row_el(
                         }),
                 )
             })
+            .when(has_tasks_pill, |d| {
+                let has_prev = has_model_pill
+                    || has_quota_item
+                    || bar.ctx_info.is_some()
+                    || !bar.branch_label.is_empty();
+                d.when(has_prev, |el| el.child(bar_sep())).child(
+                    div()
+                        .id("ag-bar-tasks")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(ui::SP_1 + 2.))
+                        .py(px(2.))
+                        .rounded(px(ui::R_SM))
+                        .hover(|s| s.bg(crate::theme::hover_bg()))
+                        .tooltip(ui::tip(t("ag.tasks_view")))
+                        .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
+                            this.toggle_tasks_popover_from_bar(ev.position(), cx);
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(icon(IconName::Workflow, ui::IC_XS, c(th.accent)))
+                        .child(
+                            div()
+                                .text_size(px(ui::fs_caption()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c(th.text))
+                                .child(tf("ag.tasks_badge", &[("n", &bar.task_count)])),
+                        ),
+                )
+            })
             .when(bar.has_wt_tab, |d| {
                 d.child(
                     ui::button_sm("ag-bar-finish", t("ag.finish_short"), 0)
@@ -8140,10 +8909,6 @@ fn render_running_row_el(
                         })),
                 )
             })
-            .child(
-                ui::button_sm("ag-bar-new", t("ag.new_task"), 3)
-                    .on_click(cx.listener(|this, _, w, cx| this.open_new_task_dialog(w, cx))),
-            )
             .into_any_element()
     }
 }

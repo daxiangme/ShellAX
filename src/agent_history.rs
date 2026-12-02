@@ -2686,6 +2686,527 @@ fn parse_antigravity_transcript_telemetry(path: &Path) -> AgyTranscriptTelemetry
     out
 }
 
+pub fn agy_transcript_path_for_session(session_id: &str) -> Option<PathBuf> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let home = std::env::var_os("ANTIGRAVITY_CLI_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".gemini").join("antigravity-cli")))?;
+    let p = agy_transcript_path(&home, sid);
+    p.is_file().then_some(p)
+}
+
+/// Background task record parsed from an Antigravity CLI `transcript.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyTranscriptTask {
+    pub task_id: String,
+    pub command: String,
+    pub log_path: Option<PathBuf>,
+    pub started_secs: Option<u64>,
+    pub running: bool,
+    pub pid_hint: Option<u32>,
+}
+
+fn unwrap_agy_cmd_arg(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        if let Ok(unwrapped) = serde_json::from_str::<String>(trimmed) {
+            return unwrapped;
+        }
+    }
+    trimmed.to_string()
+}
+
+fn split_shell_clauses(cmd: &str) -> Vec<&str> {
+    let bytes = cmd.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if b == b';' {
+                out.push(&cmd[start..i]);
+                start = i + 1;
+            } else if i + 1 < bytes.len()
+                && ((b == b'&' && bytes[i + 1] == b'&') || (b == b'|' && bytes[i + 1] == b'|'))
+            {
+                out.push(&cmd[start..i]);
+                i += 2;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if start <= cmd.len() {
+        out.push(&cmd[start..]);
+    }
+    out
+}
+
+/// Find the byte index of an unquoted background `&` operator (not `&&`, `>&`, `<&`, `&>`).
+fn find_bg_ampersand(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'&' {
+            let prev = i.checked_sub(1).map(|p| bytes[p]);
+            let next = bytes.get(i + 1).copied();
+            if prev != Some(b'&')
+                && next != Some(b'&')
+                && prev != Some(b'>')
+                && prev != Some(b'<')
+                && next != Some(b'>')
+            {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_shell_redirections(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escaped = true;
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            // Optional fd prefix (`0`/`1`/`2`) immediately followed by `>` or `<` (only at token boundary).
+            let at_tok_start = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            let fd_redir = at_tok_start
+                && b.is_ascii_digit()
+                && bytes.get(i + 1).is_some_and(|&n| n == b'>' || n == b'<');
+            let amp_redir = at_tok_start && b == b'&' && bytes.get(i + 1) == Some(&b'>');
+            let is_redir = fd_redir || amp_redir || b == b'>' || b == b'<';
+            if is_redir {
+                if fd_redir || amp_redir {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                if i < bytes.len() && (bytes[i] == b'>' || bytes[i] == b'&') {
+                    i += 1;
+                }
+                // Handle `2>&1` vs `> /path/to/file`
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let mut t_single = false;
+                let mut t_double = false;
+                let mut t_esc = false;
+                while i < bytes.len() {
+                    let tb = bytes[i];
+                    if t_esc {
+                        t_esc = false;
+                        i += 1;
+                        continue;
+                    }
+                    if tb == b'\\' && !t_single {
+                        t_esc = true;
+                        i += 1;
+                        continue;
+                    }
+                    if tb == b'\'' && !t_double {
+                        t_single = !t_single;
+                        i += 1;
+                        continue;
+                    }
+                    if tb == b'"' && !t_single {
+                        t_double = !t_double;
+                        i += 1;
+                        continue;
+                    }
+                    if !t_single && !t_double && tb.is_ascii_whitespace() {
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        // Preserve multi-byte UTF-8 safely via char slicing.
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_detached_bg_command(cmd: &str) -> Option<String> {
+    for clause in split_shell_clauses(cmd) {
+        let trimmed = clause.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let bg_pos = find_bg_ampersand(trimmed);
+        let lower = trimmed.to_ascii_lowercase();
+        let has_bg_launcher = lower.starts_with("nohup ")
+            || lower.contains(" nohup ")
+            || lower.starts_with("setsid ")
+            || lower.contains(" setsid ");
+        if bg_pos.is_none() && !has_bg_launcher {
+            continue;
+        }
+        let before_amp = bg_pos.map_or(trimmed, |p| &trimmed[..p]).trim();
+        let mut inner = before_amp
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(before_amp)
+            .trim();
+        for prefix in ["nohup ", "setsid "] {
+            if let Some(rest) = inner.strip_prefix(prefix) {
+                inner = rest.trim();
+            }
+        }
+        let cleaned = strip_shell_redirections(inner);
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn parse_agy_pid_hint(content: &str) -> Option<u32> {
+    for line in content.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("PID=").or_else(|| t.strip_prefix("pid=")) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(pid) = digits.parse::<u32>() {
+                if pid > 1 {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_agy_exited_nonzero(content: &str) -> bool {
+    if let Some(pos) = content.find("Command exited with code ") {
+        let after = &content[pos + "Command exited with code ".len()..];
+        let digits: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        if let Ok(code) = digits.parse::<i32>() {
+            return code != 0;
+        }
+    }
+    false
+}
+
+fn parse_agy_bg_start(content: &str) -> Option<(String, String, Option<PathBuf>)> {
+    let id_marker = "Tool is running as a background task with task id: ";
+    let id_pos = content.find(id_marker)?;
+    let after_id = &content[id_pos + id_marker.len()..];
+    let raw_id = after_id.lines().next()?.trim();
+    let task_id = raw_id.rsplit('/').next().unwrap_or(raw_id).trim();
+    if task_id.is_empty() {
+        return None;
+    }
+
+    let desc_marker = "\nTask Description: ";
+    let command = if let Some(dp) = content.find(desc_marker) {
+        let after_desc = &content[dp + desc_marker.len()..];
+        let end = after_desc
+            .find("\nTask logs are available at:")
+            .or_else(|| after_desc.find("\nYOU MUST TAKE ONE OF"))
+            .unwrap_or(after_desc.len());
+        after_desc[..end].trim().to_string()
+    } else {
+        task_id.to_string()
+    };
+
+    let log_marker = "Task logs are available at: file://";
+    let log_path = content.find(log_marker).and_then(|lp| {
+        let after_log = &content[lp + log_marker.len()..];
+        let p = after_log.lines().next()?.trim();
+        (!p.is_empty()).then(|| PathBuf::from(p))
+    });
+
+    Some((task_id.to_string(), command, log_path))
+}
+
+fn parse_agy_bg_finish_id(content: &str) -> Option<String> {
+    let lower = content.to_ascii_lowercase();
+    let is_still_running = lower.contains("still running");
+    let is_terminal = lower.contains("finished with")
+        || lower.contains("was canceled")
+        || lower.contains("was cancelled")
+        || lower.contains("failed with")
+        || lower.contains("completed with")
+        || lower.contains("exited with");
+    if is_still_running && !is_terminal {
+        return None;
+    }
+    if let Some(sp) = content.find("sender=") {
+        let after = &content[sp + "sender=".len()..];
+        let sender = after.split_whitespace().next()?;
+        let tid = sender.rsplit('/').next().unwrap_or(sender).trim();
+        if tid.starts_with("task-") {
+            return Some(tid.to_string());
+        }
+    }
+    if let Some(tp) = content.find("Task id \"") {
+        let after = &content[tp + "Task id \"".len()..];
+        if let Some(end) = after.find('"') {
+            let full = &after[..end];
+            let tid = full.rsplit('/').next().unwrap_or(full).trim();
+            if tid.starts_with("task-") {
+                return Some(tid.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse active and finished background tasks from an Antigravity CLI `transcript.jsonl`.
+/// Cached by `(mtime_ms, size)` so repeated polling incurs zero redundant disk reads.
+pub fn parse_agy_background_tasks(path: &Path) -> Vec<AgyTranscriptTask> {
+    use std::sync::{Mutex, OnceLock};
+    type CacheEntry = (i64, u64, Vec<AgyTranscriptTask>);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
+
+    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        return Vec::new();
+    }
+    let Ok(md) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    let size = md.len();
+    if size == 0 {
+        return Vec::new();
+    }
+    let mtime_ms = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some((cm, cs, cached)) = g.get(path) {
+            if *cm == mtime_ms && *cs == size {
+                return cached.clone();
+            }
+        }
+    }
+
+    let max_scan = 4 * 1024 * 1024_u64;
+    let lines = read_tail_lines(path, size, max_scan).unwrap_or_default();
+    let mut tasks: Vec<AgyTranscriptTask> = Vec::new();
+    let mut idx_by_id: HashMap<String, usize> = HashMap::new();
+    let mut pending_tool_slots: Vec<Option<usize>> = Vec::new();
+
+    for line in &lines {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(kind) = v.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let step_ts = v
+            .get("created_at")
+            .or_else(|| v.get("timestamp"))
+            .and_then(Value::as_str)
+            .and_then(parse_iso_secs)
+            .and_then(|s| u64::try_from(s).ok());
+
+        if kind == "PLANNER_RESPONSE" {
+            pending_tool_slots.clear();
+            let Some(tool_calls) = v.get("tool_calls").and_then(Value::as_array) else {
+                continue;
+            };
+            let step_idx = v.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+            for (tc_idx, tc) in tool_calls.iter().enumerate() {
+                let name = tc
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !matches!(
+                    name.as_str(),
+                    "run_command"
+                        | "run_shell_command"
+                        | "execute_command"
+                        | "shell_command"
+                        | "bash"
+                ) {
+                    pending_tool_slots.push(None);
+                    continue;
+                }
+                let Some(args) = tc.get("args") else {
+                    pending_tool_slots.push(None);
+                    continue;
+                };
+                let Some(raw_cmd) = args
+                    .get("CommandLine")
+                    .or_else(|| args.get("command"))
+                    .or_else(|| args.get("cmd"))
+                    .and_then(Value::as_str)
+                else {
+                    pending_tool_slots.push(None);
+                    continue;
+                };
+                let cmd_unwrapped = unwrap_agy_cmd_arg(raw_cmd);
+                let Some(bg_cmd) = extract_detached_bg_command(&cmd_unwrapped) else {
+                    pending_tool_slots.push(None);
+                    continue;
+                };
+                let tid = format!("detached-{step_idx}-{tc_idx}");
+                let i = tasks.len();
+                idx_by_id.insert(tid.clone(), i);
+                tasks.push(AgyTranscriptTask {
+                    task_id: tid,
+                    command: bg_cmd,
+                    log_path: None,
+                    started_secs: step_ts,
+                    running: true,
+                    pid_hint: None,
+                });
+                pending_tool_slots.push(Some(i));
+            }
+            continue;
+        }
+
+        let Some(content) = v.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        if kind == "GENERIC" {
+            let slot = if pending_tool_slots.is_empty() {
+                None
+            } else {
+                pending_tool_slots.remove(0)
+            };
+            if let Some((task_id, command, log_path)) = parse_agy_bg_start(content) {
+                if let Some(di) = slot {
+                    if tasks[di].command == command {
+                        tasks[di].running = false;
+                    }
+                }
+                if let Some(&existing_i) = idx_by_id.get(&task_id) {
+                    tasks[existing_i].command = command;
+                    tasks[existing_i].log_path = log_path;
+                    tasks[existing_i].started_secs = step_ts;
+                    tasks[existing_i].running = true;
+                } else {
+                    let i = tasks.len();
+                    idx_by_id.insert(task_id.clone(), i);
+                    tasks.push(AgyTranscriptTask {
+                        task_id,
+                        command,
+                        log_path,
+                        started_secs: step_ts,
+                        running: true,
+                        pid_hint: None,
+                    });
+                }
+            } else if let Some(di) = slot {
+                if parse_agy_exited_nonzero(content) {
+                    tasks[di].running = false;
+                } else if let Some(pid) = parse_agy_pid_hint(content) {
+                    tasks[di].pid_hint = Some(pid);
+                }
+            }
+        } else if kind == "SYSTEM_MESSAGE" {
+            if let Some(tid) = parse_agy_bg_finish_id(content) {
+                if let Some(&i) = idx_by_id.get(&tid) {
+                    tasks[i].running = false;
+                }
+            }
+        }
+    }
+
+    if let Ok(mut g) = cache.lock() {
+        if g.len() > 512 {
+            g.clear();
+        }
+        g.insert(path.to_path_buf(), (mtime_ms, size, tasks.clone()));
+    }
+    tasks
+}
+
 fn build_antigravity_meta(
     home: &Path,
     fallback_path: &Path,
@@ -4830,6 +5351,70 @@ mod tests {
         assert_eq!(tel.last_turn_ms, Some(600));
         // 300 / 0.6 = 500.0 tok/s -> 5000 tenths
         assert_eq!(tel.last_speed_tps_x10, Some(5000));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_agy_background_tasks_running_and_finished() {
+        let tmp = std::env::temp_dir().join(format!(
+            "shellax_agy_bg_tasks_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tr = tmp.join("transcript.jsonl");
+        let body = concat!(
+            r#"{"step_index":10,"type":"GENERIC","status":"RUNNING","created_at":"2026-12-02T14:00:00Z","content":"Created At: 2026-12-02T22:00:00+08:00\nTool is running as a background task with task id: conv-1/task-10\nTask Description: pnpm dev\nTask logs are available at: file:///tmp/task-10.log\nYOU MUST TAKE ONE"}"#,
+            "\n",
+            r#"{"step_index":11,"type":"GENERIC","status":"RUNNING","created_at":"2026-12-02T14:01:00Z","content":"Created At: 2026-12-02T22:01:00+08:00\nTool is running as a background task with task id: conv-1/task-11\nTask Description: cargo test\nTask logs are available at: file:///tmp/task-11.log\nYOU MUST TAKE ONE"}"#,
+            "\n",
+            r#"{"step_index":12,"type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:01:30Z","content":"[Message] timestamp=2026-12-02T14:01:30Z sender=conv-1/task-11 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv-1/task-11\" finished with result:\nCommand exited with code 0."}"#,
+            "\n"
+        );
+        std::fs::write(&tr, body).unwrap();
+
+        let parsed = parse_agy_background_tasks(&tr);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].task_id, "task-10");
+        assert_eq!(parsed[0].command, "pnpm dev");
+        assert_eq!(parsed[0].log_path, Some(PathBuf::from("/tmp/task-10.log")));
+        assert!(parsed[0].running);
+        assert_eq!(parsed[1].task_id, "task-11");
+        assert_eq!(parsed[1].command, "cargo test");
+        assert!(!parsed[1].running);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_agy_still_running_and_nohup_detached_tasks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "shellax_agy_bg_nohup_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tr = tmp.join("transcript.jsonl");
+        let body = concat!(
+            r#"{"step_index":10,"type":"GENERIC","status":"RUNNING","created_at":"2026-12-02T14:00:00Z","content":"Tool is running as a background task with task id: conv-1/task-10\nTask Description: mvn verify\nTask logs are available at: file:///tmp/task-10.log"}"#,
+            "\n",
+            r#"{"step_index":11,"type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-02T14:02:00Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T14:02:00Z sender=conv-1/task-10 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 120s: mvn verify\n</SYSTEM_MESSAGE>"}"#,
+            "\n",
+            r#"{"step_index":12,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T14:07:51Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"mkdir -p /tmp/x && nohup pnpm dev > \\\"/tmp/x/dev.log\\\" 2>&1 < /dev/null & echo \\\"PID=$!\\\"\""}}]}"#,
+            "\n",
+            r#"{"step_index":13,"type":"GENERIC","status":"DONE","created_at":"2026-12-02T14:07:54Z","content":"Command exited with code 0.\n\nCommand output:\nPID=55963\r\n"}"#,
+            "\n"
+        );
+        std::fs::write(&tr, body).unwrap();
+
+        let parsed = parse_agy_background_tasks(&tr);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].task_id, "task-10");
+        assert!(parsed[0].running, "still running notice must not finish task");
+        assert_eq!(parsed[1].command, "pnpm dev");
+        assert!(parsed[1].running);
+        assert_eq!(parsed[1].pid_hint, Some(55963));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

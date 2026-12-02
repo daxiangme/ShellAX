@@ -318,6 +318,7 @@ pub fn spawn_local_with_pane(
     let mut child = pair.slave.spawn_command(cmd)?;
     if let Some(pid) = child.process_id() {
         *session.cwd_probe.lock().unwrap() = Some(process_cwd_probe(pid));
+        *session.pid_probe.lock().unwrap() = Some(Box::new(move || Some(pid)));
     }
     if let Some(h) = home() {
         if let Ok(body) = std::fs::read(h.join(hist_file)) {
