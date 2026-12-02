@@ -1132,6 +1132,7 @@ pub fn skeleton_rows(n: usize) -> Div {
                 ("skel-row", i),
                 gpui::Animation::new(crate::motion::ms(crate::motion::BREATHE_MS))
                     .repeat()
+                    .with_max_fps(30.0)
                     .with_easing(gpui::pulsating_between(0.45, 0.95)),
                 |d, t| d.opacity(t),
             ));

@@ -416,8 +416,8 @@ fn dir_exists_cached(path: &str) -> bool {
     ok
 }
 
-fn abbreviate_home(path: &str) -> String {
-    if let Some(h) = cached_home_dir() {
+fn abbreviate_home_in(path: &str, home: Option<&str>, windows: bool) -> String {
+    if let Some(h) = home {
         if path == h {
             return "~".into();
         }
@@ -426,21 +426,28 @@ fn abbreviate_home(path: &str) -> String {
                 return format!("~{rest}");
             }
         }
-        if cfg!(windows) && path.len() >= h.len() {
+        if windows {
             let norm_h = h.replace('\\', "/");
             let norm_p = path.replace('\\', "/");
             if norm_p.eq_ignore_ascii_case(&norm_h) {
                 return "~".into();
             }
-            if norm_p.len() > norm_h.len()
-                && norm_p[..norm_h.len()].eq_ignore_ascii_case(&norm_h)
-                && norm_p.as_bytes()[norm_h.len()] == b'/'
+            if norm_p
+                .get(..norm_h.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(&norm_h))
+                && norm_p.as_bytes().get(norm_h.len()) == Some(&b'/')
             {
-                return format!("~{}", &path[h.len()..]);
+                if let Some(rest) = path.get(h.len()..) {
+                    return format!("~{rest}");
+                }
             }
         }
     }
     path.to_string()
+}
+
+fn abbreviate_home(path: &str) -> String {
+    abbreviate_home_in(path, cached_home_dir(), cfg!(windows))
 }
 
 fn agent_badge_color(agent_id: &str) -> Hsla {
@@ -1294,7 +1301,8 @@ impl Root {
         // Fast <10ms synchronous load from cache for instant first paint.
         self.agent_hub.sessions = agent_history::load_cached(&cache_file_path());
         self.agent_hub.invalidate_sessions();
-        self.refresh_agent_history(cx);
+        // Avoid calling `cx.notify()` synchronously if started from inside `render()`.
+        self.start_agent_history_scan(false, cx);
 
         // Periodic background refresh (every 15s while open) + manifest auto-update.
         cx.spawn(async move |this, cx| {
@@ -1373,11 +1381,17 @@ impl Root {
     }
 
     pub(crate) fn refresh_agent_history(&mut self, cx: &mut Context<Self>) {
+        self.start_agent_history_scan(true, cx);
+    }
+
+    fn start_agent_history_scan(&mut self, notify_now: bool, cx: &mut Context<Self>) {
         if self.agent_hub.scanning {
             return;
         }
         self.agent_hub.scanning = true;
-        cx.notify();
+        if notify_now {
+            cx.notify();
+        }
         let cache = cache_file_path();
         cx.spawn(async move |this, cx| {
             let list = cx
@@ -8692,6 +8706,23 @@ mod tests {
 
         hub.scroll_to_top_reset();
         assert!(hub.reset_scroll_pending);
+    }
+
+    #[test]
+    fn abbreviate_home_handles_unicode_windows_paths_without_panicking() {
+        // Multi-byte home prefix vs another multi-byte user path whose byte boundary splits a char
+        assert_eq!(
+            abbreviate_home_in(r"C:\Users\张三\proj", Some(r"C:\Users\李四五"), true),
+            r"C:\Users\张三\proj"
+        );
+        assert_eq!(
+            abbreviate_home_in(r"c:\users\张三\proj", Some(r"C:\Users\张三"), true),
+            r"~\proj"
+        );
+        assert_eq!(
+            abbreviate_home_in(r"C:\Users\张三", Some(r"c:\users\张三"), true),
+            "~"
+        );
     }
 
     #[test]

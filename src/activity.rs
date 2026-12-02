@@ -174,7 +174,19 @@ impl Root {
             if !self.sidebar_visible {
                 self.toggle_sidebar(cx);
             }
-            let _ = config::update(|s| s.sidebar.tool = tool.id().into());
+            if tool == Tool::Agents {
+                self.ensure_agent_hub_started(cx);
+            }
+            // Persist active tool only after the switched module completes its first frame,
+            // so a first-render failure never locks `config.toml` into a startup crash loop.
+            let weak = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |r, _| {
+                    if r.tool == tool {
+                        let _ = config::update(|s| s.sidebar.tool = tool.id().into());
+                    }
+                });
+            });
             self.show_module(window, cx);
             if tool == Tool::Brew && !self.active_in_ws(cx) {
                 self.open_brew(window, cx);

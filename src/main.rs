@@ -6824,6 +6824,13 @@ const AGENT_TAB_MIN_W: f32 = 120.;
 fn main() {
     ssh_term_proto::platform::init_env();
     ssh_term_proto::platform::init_log_file(&data_dir());
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let _ = std::io::stderr().flush();
+        prev_hook(info);
+        let _ = std::io::stderr().flush();
+    }));
     // RUST_LOG (e.g. dm_rust=trace) → stderr, which on Windows is the log file above
     if let Ok(f) = tracing_subscriber::EnvFilter::try_from_default_env() {
         let _ = tracing_subscriber::fmt()
