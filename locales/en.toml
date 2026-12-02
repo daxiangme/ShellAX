@@ -2847,5 +2847,7 @@
 "dbt.drop_confirm" = "Click again to drop"
 "dbt.dropped" = "Dropped {name}"
 "db.add_row_hint" = "Empty columns use their default value"
+"db.run_stmt" = "Run this statement"
 "db.add_stage" = "Stage"
 "db.add_commit" = "Add & commit"
+"db.copy_markdown" = "Copy Markdown"

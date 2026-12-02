@@ -100,6 +100,43 @@ pub fn to_json(cols: &[ColumnInfo], rows: &[Row]) -> String {
     serde_json::to_string_pretty(&arr).unwrap_or_default()
 }
 
+fn md_cell(s: &str) -> String {
+    s.replace('|', "\\|")
+        .replace("\r\n", "<br>")
+        .replace(['\n', '\r'], "<br>")
+}
+
+/// GitHub-flavored Markdown table; NULL renders as `NULL`.
+pub fn to_markdown(cols: &[ColumnInfo], rows: &[Row]) -> String {
+    if cols.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str("| ");
+    out.push_str(
+        &cols
+            .iter()
+            .map(|c| md_cell(&c.name))
+            .collect::<Vec<_>>()
+            .join(" | "),
+    );
+    out.push_str(" |\n| ");
+    out.push_str(&vec!["---"; cols.len()].join(" | "));
+    out.push_str(" |\n");
+    for r in rows {
+        out.push_str("| ");
+        let cells: Vec<String> = (0..cols.len())
+            .map(|i| match r.get(i).and_then(|v| v.as_deref()) {
+                Some(s) => md_cell(s),
+                None => "NULL".to_string(),
+            })
+            .collect();
+        out.push_str(&cells.join(" | "));
+        out.push_str(" |\n");
+    }
+    out
+}
+
 /// Multi-row INSERT statements, `batch` rows each.
 pub fn insert_statements(
     f: Family,
@@ -548,5 +585,18 @@ mod tests {
             vec!["INSERT INTO t (\"Id\") VALUES\n  ('1'::integer),\n  (NULL)"]
         );
         assert!(import_statements(Family::Postgres, "t", &[], &["x".into()], &[], 10).is_err());
+    }
+
+    #[test]
+    fn markdown_table() {
+        let rows = vec![
+            vec![Some("1".into()), None],
+            vec![Some("a|b".into()), Some("line1\nline2".into())],
+        ];
+        assert_eq!(
+            to_markdown(&cols(), &rows),
+            "| id | note |\n| --- | --- |\n| 1 | NULL |\n| a\\|b | line1<br>line2 |\n"
+        );
+        assert_eq!(to_markdown(&[], &rows), "");
     }
 }

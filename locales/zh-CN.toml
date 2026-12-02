@@ -2847,5 +2847,7 @@
 "dbt.drop_confirm" = "再次点击确认删除"
 "dbt.dropped" = "已删除 {name}"
 "db.add_row_hint" = "留空的列使用默认值"
+"db.run_stmt" = "运行此语句"
 "db.add_stage" = "加入暂存"
 "db.add_commit" = "添加并提交"
+"db.copy_markdown" = "复制 Markdown"

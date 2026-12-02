@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     div, prelude::*, px, App, Context, Entity, FontWeight, SharedString, WeakEntity, Window,
 };
+use gpui_component::date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateTime};
+use gpui_component::time_field::{TimeField, TimeFieldEvent, TimeFieldState, TimePrecision};
 use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState};
 use ssh_term_proto::db::{
@@ -111,6 +113,17 @@ impl Grid {
 }
 
 /// Width per column from the header and the first rows: ~7px per char, 72..360.
+/// 日期/时间列类型 → (格式, 是否含时间)；TIME 类型无日期，不适用。
+fn date_kind(ty: &str) -> Option<(&'static str, bool)> {
+    if ty.contains("timestamp") || ty.contains("datetime") {
+        Some(("%Y-%m-%d %H:%M:%S", true))
+    } else if ty.starts_with("date") {
+        Some(("%Y-%m-%d", false))
+    } else {
+        None
+    }
+}
+
 fn col_widths(cols: &[ColumnInfo], rows: &[Vec<Option<String>>]) -> Vec<f32> {
     cols.iter()
         .enumerate()
@@ -342,8 +355,8 @@ impl Render for EditorResize {
     }
 }
 
-/// Default editor share of the query area's height (editor / results 50:50).
-pub const EDITOR_RATIO: f32 = 0.5;
+/// Default editor share of the query area's height (editor above, a shorter results pane below).
+pub const EDITOR_RATIO: f32 = 0.72;
 /// Smallest height either card may be dragged to.
 const SPLIT_MIN_PX: f32 = 60.;
 
@@ -420,7 +433,9 @@ pub struct DbView {
     log: ExecLog,
     grid: Entity<TableState<Grid>>,
     // table mode
-    where_in: Entity<InputState>,
+    where_in: Entity<EditorState>,
+    /// WHERE 补全用的列名（名称, 类型）。
+    where_cols: crate::db_editor::SharedCols,
     applied_where: String,
     total: Option<u64>,
     sub: Sub,
@@ -436,9 +451,17 @@ pub struct DbView {
     done_note: Option<String>,
     /// 新增行弹窗：(列序号, 输入框)。
     add_form: Option<Vec<(usize, Entity<InputState>)>>,
+    /// 新增行弹窗中日期/时间列的选择器；选择后回写对应输入框。
+    add_pickers: HashMap<usize, (Entity<DatePickerState>, gpui::Subscription)>,
+    /// 纯 TIME 列的时间选择器。
+    add_times: HashMap<usize, (Entity<TimeFieldState>, gpui::Subscription)>,
     // query mode
     editor: Entity<EditorState>,
     editor_h: f32,
+    /// 用户手动拖过分割条后为 true；此时查询完成不再自动改回 50%。
+    editor_h_manual: bool,
+    /// 平滑过渡分割比例的动画标识（用于取消被新动画或手动拖拽打断的旧动画）。
+    editor_anim: Option<Instant>,
     comp: crate::db_editor::SharedComp,
     hist: history::Store,
     hist_in: Entity<InputState>,
@@ -508,8 +531,17 @@ impl DbView {
                 .col_movable(false)
                 .cell_selectable(table_mode)
         });
-        let where_in =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t("db.where_placeholder")));
+        let where_cols: crate::db_editor::SharedCols = Default::default();
+        let where_in = cx.new(|cx| {
+            let mut e = EditorState::new(window, cx)
+                .line_number(false)
+                .submit_on_enter(true)
+                .placeholder(t("db.where_placeholder"));
+            e.lsp_mut().completion_provider = Some(Rc::new(crate::db_editor::WhereCompletion(
+                where_cols.clone(),
+            )));
+            e
+        });
         let comp: crate::db_editor::SharedComp = Default::default();
         let editor = cx.new(|cx| {
             let mut e = EditorState::new(window, cx)
@@ -533,6 +565,8 @@ impl DbView {
         let hist_in = cx.new(|cx| InputState::new(window, cx).placeholder(t("db.history_search")));
         let save_in = cx.new(|cx| InputState::new(window, cx).placeholder(t("db.saved_name")));
         let mut subs = vec![];
+        // 编辑、滚动后重画，让每条语句的运行图标跟上行位置。
+        subs.push(cx.observe(&editor, |_, _, cx| cx.notify()));
         subs.push(cx.subscribe_in(
             &where_in,
             window,
@@ -595,6 +629,7 @@ impl DbView {
             log,
             grid,
             where_in,
+            where_cols,
             applied_where: String::new(),
             total: None,
             sub: Sub::Data,
@@ -607,8 +642,12 @@ impl DbView {
             edit_note: None,
             done_note: None,
             add_form: None,
+            add_pickers: HashMap::new(),
+            add_times: HashMap::new(),
             editor,
             editor_h: EDITOR_RATIO,
+            editor_h_manual: false,
+            editor_anim: None,
             comp,
             hist: history::Store::load(),
             hist_in,
@@ -690,13 +729,57 @@ impl DbView {
                 .then_some(self.editor_h),
         }
     }
-    /// Restore the saved editor share (a ratio; older pixel values are ignored → 50:50).
+    /// Restore the saved editor share (a ratio; older pixel values are ignored → default).
     pub fn set_editor_h(&mut self, r: f32) {
         self.editor_h = if r > 0. && r < 1. {
             r.clamp(0.05, 0.95)
         } else {
             EDITOR_RATIO
         };
+        self.editor_h_manual = (self.editor_h - EDITOR_RATIO).abs() >= 0.01
+            && (self.editor_h - 0.5).abs() >= 0.01;
+    }
+
+    /// 平滑动画调整编辑器与结果区的高度比例；减少动效开启或差值极小时直接到位。
+    fn animate_editor_h(&mut self, to: f32, cx: &mut Context<Self>) {
+        let to = to.clamp(0.05, 0.95);
+        if (self.editor_h - to).abs() < 0.002 || crate::motion::reduced() {
+            self.editor_h = to;
+            self.editor_anim = None;
+            cx.notify();
+            return;
+        }
+        let from = self.editor_h;
+        let t0 = Instant::now();
+        self.editor_anim = Some(t0);
+        let dur = crate::motion::ms(crate::motion::REVEAL_CLOSE_MS);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let done = this
+                    .update(cx, |v, cx| {
+                        if v.editor_anim != Some(t0) {
+                            return true;
+                        }
+                        let p = (t0.elapsed().as_secs_f32() / dur.as_secs_f32()).clamp(0., 1.);
+                        let e = crate::motion::ease_in_out(p);
+                        v.editor_h = from + (to - from) * e;
+                        if p >= 1. {
+                            v.editor_h = to;
+                            v.editor_anim = None;
+                        }
+                        cx.notify();
+                        p >= 1.
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
     fn reset_completion(&mut self, cx: &mut Context<Self>) {
         {
@@ -945,6 +1028,11 @@ impl DbView {
         if sql.trim().is_empty() {
             return;
         }
+        self.run_text(sql, cx);
+    }
+
+    /// 运行给定文本（可含多条语句），按只读 / 生产 / 危险语句规则确认。
+    fn run_text(&mut self, sql: String, cx: &mut Context<Self>) {
         let stmts = split::split(&sql);
         let danger = stmts
             .iter()
@@ -963,6 +1051,54 @@ impl DbView {
             return;
         }
         self.execute(sql, cx);
+    }
+
+    /// 每条语句首行左侧的「运行」图标：点击只运行这一条。
+    fn run_marks(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let ed = self.editor.read(cx);
+        let bounds = ed.input_bounds();
+        let height = f32::from(bounds.size.height);
+        if height <= 0. {
+            return vec![];
+        }
+        let text = ed.value().to_string();
+        let origin = bounds.origin;
+        let lh = f32::from(ed.line_height().unwrap_or(px(20.)));
+        let sz = 14.0_f32;
+        let th = cur();
+        let mut out = vec![];
+        for (n, st) in split::split(&text).into_iter().enumerate() {
+            let lead = st.text.len() - st.text.trim_start().len();
+            let at = (st.start + lead).min(text.len());
+            let Some(b) = ed.range_to_bounds(&(at..at)) else { continue };
+            let y = f32::from(b.top() - origin.y) + (lh - sz) / 2.;
+            if y < 0. || y + sz > height {
+                continue;
+            }
+            let sql = st.text.clone();
+            out.push(
+                div()
+                    .id(SharedString::from(format!("dbv-run-{n}")))
+                    .absolute()
+                    .left(px(4.))
+                    .top(px(y))
+                    .size(px(sz))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(c(th.accent).opacity(0.25)))
+                    .tooltip(ui::tip(t("db.run_stmt")))
+                    .on_click(cx.listener(move |v, _, _w, cx| {
+                        cx.stop_propagation();
+                        v.run_text(sql.clone(), cx);
+                    }))
+                    .child(icon(IconName::Play, 10., c(th.accent)))
+                    .into_any_element(),
+            );
+        }
+        out
     }
 
     fn execute(&mut self, sql: String, cx: &mut Context<Self>) {
@@ -1039,6 +1175,13 @@ impl DbView {
                             .position(|r| r.error.is_some())
                             .or_else(|| sets.iter().rposition(|r| r.returns_rows))
                             .unwrap_or(sets.len().saturating_sub(1));
+                        // 查询出数据且未手动锁定比例时，平滑过渡到 50:50 高度方便查看结果。
+                        if !v.editor_h_manual
+                            && v.editor_h > 0.5
+                            && sets.iter().any(|r| r.returns_rows && !r.rows.is_empty())
+                        {
+                            v.animate_editor_h(0.5, cx);
+                        }
                         v.results = sets;
                         v.show_result(cx);
                     }
@@ -1296,6 +1439,55 @@ impl DbView {
         if let Some((_, first)) = form.first() {
             first.update(cx, |s, cx| s.focus(window, cx));
         }
+        self.add_pickers.clear();
+        self.add_times.clear();
+        let now = chrono::Local::now().naive_local();
+        for (i, inp) in &form {
+            let Some(name) = self.grid.read(cx).delegate().cols.get(*i).map(|c| c.name.clone())
+            else {
+                continue;
+            };
+            let ty = self
+                .table_cols
+                .as_ref()
+                .and_then(|c| c.as_ref().ok())
+                .and_then(|c| c.iter().find(|x| x.name == name))
+                .map(|c| c.type_name.to_lowercase())
+                .unwrap_or_default();
+            if ty.starts_with("time") && !ty.contains("stamp") {
+                let st = cx.new(|cx| {
+                    let mut s = TimeFieldState::new(window, cx).precision(TimePrecision::Second);
+                    s.set_time(now.time(), window, cx);
+                    s
+                });
+                let inp = inp.clone();
+                let sub = cx.subscribe_in(&st, window, move |_, _, ev: &TimeFieldEvent, w, cx| {
+                    let TimeFieldEvent::Change(t) = ev else { return };
+                    let v = t.format("%H:%M:%S").to_string();
+                    inp.update(cx, |s, cx| s.set_value(v, w, cx));
+                });
+                self.add_times.insert(*i, (st, sub));
+                continue;
+            }
+            let Some((fmt, with_time)) = date_kind(&ty) else { continue };
+            let st = cx.new(|cx| {
+                let s = DatePickerState::new(window, cx)
+                    .date_format(fmt)
+                    .default_time(now.time());
+                if with_time {
+                    s.time_precision(TimePrecision::Second)
+                } else {
+                    s
+                }
+            });
+            let inp = inp.clone();
+            let sub = cx.subscribe_in(&st, window, move |_, _, ev: &DatePickerEvent, w, cx| {
+                let DatePickerEvent::Change(DateTime::Single(Some(dt))) = ev else { return };
+                let v = dt.format(fmt).to_string();
+                inp.update(cx, |s, cx| s.set_value(v, w, cx));
+            });
+            self.add_pickers.insert(*i, (st, sub));
+        }
         self.add_form = Some(form);
         cx.notify();
     }
@@ -1384,7 +1576,13 @@ impl DbView {
                                     .child(hint),
                             ),
                     )
-                    .child(div().flex_1().min_w_0().child(ui::text_field(inp, false))),
+                    .child(div().flex_1().min_w_0().child(ui::text_field(inp, false)))
+                    .children(self.add_times.get(i).map(|(st, _)| {
+                        div().w(px(190.)).flex_shrink_0().child(TimeField::new(st))
+                    }))
+                    .children(self.add_pickers.get(i).map(|(st, _)| {
+                        div().w(px(190.)).flex_shrink_0().child(DatePicker::new(st).cleanable(false))
+                    })),
             );
         }
         Some(ui::modal(
@@ -1570,6 +1768,22 @@ impl DbView {
     }
 
     // ---- export / import
+    fn copy_markdown(&mut self, cx: &mut Context<Self>) {
+        self.pop = None;
+        let (cols, rows) = {
+            let d = self.grid.read(cx).delegate();
+            (d.cols.clone(), d.rows.clone())
+        };
+        if cols.is_empty() {
+            self.status = t("db.export_empty").into();
+            cx.notify();
+            return;
+        }
+        let md = export::to_markdown(&cols, &rows);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(md));
+        self.flash_status(t("db.copied").into(), cx);
+    }
+
     fn export(&mut self, fmt: export::Format, cx: &mut Context<Self>) {
         self.pop = None;
         let f = self
@@ -2345,12 +2559,20 @@ impl DbView {
                         .text_color(c(th.overlay1))
                         .child("WHERE"),
                 );
+                if let Some(Ok(cols)) = &self.table_cols {
+                    *self.where_cols.borrow_mut() = cols
+                        .iter()
+                        .map(|c| (c.name.clone(), c.type_name.clone()))
+                        .collect();
+                }
                 f = f
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(160.))
-                            .child(ui::text_field(&self.where_in, false)),
+                        div().flex_1().min_w(px(160.)).child(
+                            Editor::new(&self.where_in)
+                                .w_full()
+                                .h(px(ui::H_DEFAULT))
+                                .px(px(ui::INPUT_PX)),
+                        ),
                     )
                     .child(
                         ui::button("dbv-apply", t("db.apply"), 1)
@@ -3203,6 +3425,10 @@ impl DbView {
                     );
                 }
                 card = card.child(
+                    ui::menu_item("dbv-exp-md", Some(IconName::Copy), t("db.copy_markdown"), !self.grid.read(cx).delegate().cols.is_empty(), false)
+                        .on_click(cx.listener(|v, _, _w, cx| v.copy_markdown(cx))),
+                );
+                card = card.child(
                     div()
                         .px_2()
                         .pb_1()
@@ -3466,7 +3692,32 @@ impl DbView {
                     .child(label),
             );
         }
-        row = row.child(div().flex_1()).child(
+        let has_table = self
+            .results
+            .get(self.result_ix)
+            .is_some_and(|rs| rs.error.is_none() && rs.returns_rows && !rs.columns.is_empty());
+        row = row.child(div().flex_1());
+        if has_table {
+            row = row.child(
+                div()
+                    .id("dbv-copy-md")
+                    .h(px(22.))
+                    .px_2()
+                    .rounded(px(ui::R_MD))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .text_size(px(ui::fs_small()))
+                    .flex_shrink_0()
+                    .text_color(c(th.overlay1))
+                    .hover(|d| d.bg(crate::theme::hover_bg()))
+                    .on_click(cx.listener(|v, _, _w, cx| v.copy_markdown(cx)))
+                    .child(icon(IconName::Copy, ui::IC_XS, c(th.overlay1)))
+                    .child(t("db.copy_markdown")),
+            );
+        }
+        row = row.child(
             div()
                 .id("dbv-rclear")
                 .h(px(22.))
@@ -3485,6 +3736,9 @@ impl DbView {
                     v.result_ix = 0;
                     v.error = None;
                     v.show_result(cx);
+                    if !v.editor_h_manual {
+                        v.animate_editor_h(EDITOR_RATIO, cx);
+                    }
                     cx.notify();
                 }))
                 .child(icon(IconName::Delete, ui::IC_XS, c(th.overlay1)))
@@ -3900,7 +4154,14 @@ impl Render for DbView {
                         cx.stop_propagation();
                     }
                 }))
-                .child(Editor::new(&self.editor).h_full().bordered(false));
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(Editor::new(&self.editor).h_full().bordered(false))
+                        .children(self.run_marks(cx)),
+                );
             let handle = div()
                 .id("dbv-split")
                 .h(px(crate::card_layout::CARD_PAD))
@@ -3924,8 +4185,8 @@ impl Render for DbView {
                 })
                 .on_click(cx.listener(|v, ev: &gpui::ClickEvent, _w, cx| {
                     if ev.click_count() >= 2 {
-                        v.editor_h = EDITOR_RATIO;
-                        cx.notify();
+                        v.editor_h_manual = false;
+                        v.animate_editor_h(EDITOR_RATIO, cx);
                     }
                 }));
             let body = div()
@@ -3944,6 +4205,8 @@ impl Render for DbView {
                             f32::from(ev.event.position.y - ev.bounds.top()) - pad,
                             total,
                         );
+                        v.editor_anim = None;
+                        v.editor_h_manual = true;
                         if (r - v.editor_h).abs() >= 0.002 {
                             v.editor_h = r;
                             cx.notify();

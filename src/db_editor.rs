@@ -217,3 +217,63 @@ impl CompletionProvider for SqlCompletion {
             .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
     }
 }
+
+/// WHERE 输入框的补全：当前表的列名（带类型说明）与常用条件关键字。
+pub type SharedCols = Rc<RefCell<Vec<(String, String)>>>;
+
+pub struct WhereCompletion(pub SharedCols);
+
+const WHERE_KW: &[&str] = &[
+    "AND", "OR", "NOT", "LIKE", "IN", "IS NULL", "IS NOT NULL", "BETWEEN", "ORDER BY", "LIMIT",
+];
+
+impl CompletionProvider for WhereCompletion {
+    fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _trigger: CompletionContext,
+        _w: &mut Window,
+        _cx: &mut App,
+    ) -> Task<anyhow::Result<CompletionResponse>> {
+        let text = text.to_string();
+        let offset = offset.min(text.len());
+        let head = &text[..offset];
+        let start = head
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .map(|i| i + head[i..].chars().next().map_or(1, char::len_utf8))
+            .unwrap_or(0);
+        let prefix = head[start..].to_lowercase();
+        let lower = !prefix.is_empty() && !head[start..].chars().any(|c| c.is_ascii_uppercase());
+        let mut items: Vec<CompletionItem> = vec![];
+        for (name, ty) in self.0.borrow().iter() {
+            if prefix.is_empty() || name.to_lowercase().contains(&prefix) {
+                items.push(CompletionItem {
+                    label: name.clone(),
+                    kind: Some(CompletionItemKind::FIELD),
+                    detail: (!ty.is_empty()).then(|| ty.clone()),
+                    ..Default::default()
+                });
+            }
+        }
+        if !prefix.is_empty() {
+            for kw in WHERE_KW {
+                if kw.to_lowercase().starts_with(&prefix) {
+                    items.push(CompletionItem {
+                        label: if lower { kw.to_lowercase() } else { kw.to_string() },
+                        kind: Some(CompletionItemKind::KEYWORD),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        Task::ready(Ok(CompletionResponse::Array(items)))
+    }
+
+    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
+        new_text
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    }
+}
