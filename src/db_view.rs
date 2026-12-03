@@ -535,6 +535,9 @@ impl DbView {
         let where_in = cx.new(|cx| {
             let mut e = EditorState::new(window, cx)
                 .line_number(false)
+                .folding(false)
+                .soft_wrap(false)
+                .searchable(false)
                 .submit_on_enter(true)
                 .placeholder(t("db.where_placeholder"));
             e.lsp_mut().completion_provider = Some(Rc::new(crate::db_editor::WhereCompletion(
@@ -570,10 +573,9 @@ impl DbView {
         subs.push(cx.subscribe_in(
             &where_in,
             window,
-            |this: &mut Self, _, ev: &InputEvent, _w, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    this.guarded(Next::Where, cx);
-                }
+            |this: &mut Self, _, ev: &InputEvent, _w, cx| match ev {
+                InputEvent::PressEnter { .. } => this.guarded(Next::Where, cx),
+                InputEvent::Focus | InputEvent::Blur | InputEvent::Change => cx.notify(),
             },
         ));
         subs.push(cx.subscribe_in(
@@ -2477,7 +2479,7 @@ impl DbView {
             .children(label)
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let th = cur();
         let mut row = ui::toolbar();
         let mut filter_row: Option<gpui::Div> = None;
@@ -2565,14 +2567,41 @@ impl DbView {
                         .map(|c| (c.name.clone(), c.type_name.clone()))
                         .collect();
                 }
+                // `Editor` unconditionally applies Size::Medium paddings (top=8, left=6) and a 6px
+                // code-editor gutter margin even with line_number/folding off; wrap it to match `text_field`.
+                let where_focused = self.where_in.read(cx).has_selection_focus(window, cx);
+                let where_fs = ui::fs_body();
+                let where_lh = ui::lh(where_fs);
+                let where_pad_top = ((ui::H_DEFAULT - 2. - where_lh) * 0.5).floor();
+                let where_cth = gpui_component::Theme::global(cx);
+                let where_border = if where_focused {
+                    where_cth.ring
+                } else {
+                    where_cth.input
+                };
+                let where_bg = where_cth.input_background();
                 f = f
                     .child(
-                        div().flex_1().min_w(px(160.)).child(
-                            Editor::new(&self.where_in)
-                                .w_full()
-                                .h(px(ui::H_DEFAULT))
-                                .px(px(ui::INPUT_PX)),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w(px(160.))
+                            .h(px(ui::H_DEFAULT))
+                            .rounded(px(ui::R_MD))
+                            .bg(where_bg)
+                            .border_1()
+                            .border_color(where_border)
+                            .child(
+                                div().size_full().overflow_hidden().child(
+                                    Editor::new(&self.where_in)
+                                        .appearance(false)
+                                        .w_full()
+                                        .mt(px(where_pad_top - 8.))
+                                        .ml(px(ui::INPUT_PX - 12.))
+                                        .font_family(ui::mono_family())
+                                        .text_size(px(where_fs))
+                                        .line_height(px(where_lh)),
+                                ),
+                            ),
                     )
                     .child(
                         ui::button("dbv-apply", t("db.apply"), 1)
@@ -4088,7 +4117,7 @@ impl Render for DbView {
             .flex()
             .flex_col()
             .text_color(c(th.text));
-        root = root.child(self.header(cx));
+        root = root.child(self.header(window, cx));
         if self.table_mode() || self.creating {
             let body: gpui::AnyElement = match self.sub {
                 Sub::Structure if self.design.is_some() => self.design_el(cx),
