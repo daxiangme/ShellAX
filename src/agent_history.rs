@@ -16,7 +16,7 @@ use serde_json::Value;
 const HEAD_BYTES: u64 = 64 * 1024;
 const TAIL_BYTES: u64 = 128 * 1024;
 const TAIL_EXPAND_BYTES: [u64; 2] = [512 * 1024, 2 * 1024 * 1024];
-const CACHE_VERSION: u32 = 5;
+const CACHE_VERSION: u32 = 6;
 
 /// One subscription quota window (e.g. 5-hour rolling window or 7-day weekly window).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -978,12 +978,20 @@ fn parse_iso_ms(ts: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
+/// Whether an RFC3339 timestamp string includes sub-second precision (e.g. `.123Z`).
+fn ts_has_subsec(ts: &str) -> bool {
+    ts.split_once('T')
+        .or_else(|| ts.split_once('t'))
+        .is_some_and(|(_, time_part)| time_part.contains('.'))
+}
+
 fn compute_tps_x10(output_tokens: u64, elapsed_ms: u64) -> Option<u32> {
     if output_tokens == 0 || !(200..=600_000).contains(&elapsed_ms) {
         return None;
     }
     let tps_x10 = ((output_tokens as f64) * 10_000.0 / (elapsed_ms as f64)).round();
-    if !tps_x10.is_finite() || tps_x10 < 1.0 || tps_x10 > 50_000.0 {
+    // Cap at 1,000.0 tok/s (10_000 tenths) to reject sub-second timestamp artifacts.
+    if !tps_x10.is_finite() || tps_x10 < 1.0 || tps_x10 > 10_000.0 {
         return None;
     }
     Some(tps_x10 as u32)
@@ -1110,8 +1118,27 @@ struct CtxParseState {
     last_speed_tps_x10: Option<u32>,
     last_output_tokens: Option<u64>,
     last_turn_ms: Option<u64>,
-    prev_ts_ms: Option<i64>,
+    /// Start timestamp (ms) of the current in-flight LLM API request, anchored strictly on
+    /// request-initiating events (`api-request`/`user` for Claude, `user_message`/`task_started`/
+    /// `function_call_output` for Codex) so intervening noise/streaming lines never distort `dt_ms`.
+    req_start_ms: Option<i64>,
+    /// Claude: `message.id` of the multi-block assistant turn currently being accumulated.
+    claude_msg_id: Option<String>,
+    /// Claude: request-start timestamp (ms) captured when the first block of `claude_msg_id` arrived.
+    claude_msg_start_ms: Option<i64>,
+    /// Codex: last observed cumulative `total_token_usage.output_tokens` to skip duplicate `token_count` events.
+    codex_last_total_out: Option<u64>,
     quota: Option<SubscriptionQuota>,
+}
+
+impl CtxParseState {
+    /// Clear transient per-turn timing anchors when jumping across a non-contiguous slice boundary (`head` -> `tail`).
+    fn reset_timing(&mut self) {
+        self.req_start_ms = None;
+        self.claude_msg_id = None;
+        self.claude_msg_start_ms = None;
+        self.codex_last_total_out = None;
+    }
 }
 
 struct ClaudeContextMarkdown {
@@ -1166,6 +1193,10 @@ fn parse_claude_context_usage_markdown(raw: &str) -> Option<ClaudeContextMarkdow
 }
 
 fn inspect_claude_ctx(v: &Value, st: &mut CtxParseState) {
+    let cur_ts_ms = v
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_ms);
     match v.get("type").and_then(Value::as_str) {
         Some("continued-in") => {
             if let Some(next_id) = v
@@ -1176,6 +1207,14 @@ fn inspect_claude_ctx(v: &Value, st: &mut CtxParseState) {
                 .filter(|s| !s.is_empty())
             {
                 st.continued_in = Some(next_id.to_string());
+            }
+        }
+        Some("api-request") => {
+            // Exact API dispatch timestamp: anchor for the upcoming assistant response.
+            if cur_ts_ms.is_some() {
+                st.req_start_ms = cur_ts_ms;
+                st.claude_msg_id = None;
+                st.claude_msg_start_ms = None;
             }
         }
         Some("system") => {
@@ -1193,6 +1232,7 @@ fn inspect_claude_ctx(v: &Value, st: &mut CtxParseState) {
                     st.used = post;
                     st.reset = true;
                     st.saw_event = true;
+                    st.reset_timing();
                 }
                 Some("local_command") => {
                     let cmd = v
@@ -1206,13 +1246,18 @@ fn inspect_claude_ctx(v: &Value, st: &mut CtxParseState) {
                         st.used = Some(0);
                         st.reset = true;
                         st.saw_event = true;
+                        st.reset_timing();
                     } else if cmd == Some("compact")
                         || content.contains("<command-name>/compact</command-name>")
                     {
                         st.used = None;
                         st.reset = true;
                         st.saw_event = true;
+                        st.reset_timing();
                     }
+                }
+                Some("turn_duration") => {
+                    st.reset_timing();
                 }
                 _ => {}
             }
@@ -1222,29 +1267,46 @@ fn inspect_claude_ctx(v: &Value, st: &mut CtxParseState) {
                 st.used = None;
                 st.reset = true;
                 st.saw_event = true;
-            } else if let Some(raw) = extract_claude_message_text(v) {
-                if raw.contains("<command-name>/clear</command-name>") {
-                    st.used = Some(0);
-                    st.reset = true;
-                    st.saw_event = true;
-                } else if raw.contains("<command-name>/compact</command-name>") {
-                    st.used = None;
-                    st.reset = true;
-                    st.saw_event = true;
-                } else if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
-                    if let Some(cm) = parse_claude_context_usage_markdown(&raw) {
-                        if let Some(u) = cm.used {
-                            st.used = Some(u);
-                            st.saw_event = true;
+                st.reset_timing();
+            } else {
+                let is_meta = v.get("isMeta").and_then(Value::as_bool) == Some(true);
+                let mut is_local_cmd = false;
+                if let Some(raw) = extract_claude_message_text(v) {
+                    if raw.contains("<command-name>/clear</command-name>") {
+                        st.used = Some(0);
+                        st.reset = true;
+                        st.saw_event = true;
+                        st.reset_timing();
+                        is_local_cmd = true;
+                    } else if raw.contains("<command-name>/compact</command-name>") {
+                        st.used = None;
+                        st.reset = true;
+                        st.saw_event = true;
+                        st.reset_timing();
+                        is_local_cmd = true;
+                    } else if is_meta {
+                        if let Some(cm) = parse_claude_context_usage_markdown(&raw) {
+                            if let Some(u) = cm.used {
+                                st.used = Some(u);
+                                st.saw_event = true;
+                            }
+                            if let Some(pw) = cm.parsed_win.filter(|&w| w > 0) {
+                                st.window = Some(pw);
+                                st.explicit_window =
+                                    Some((cm.model_name.map(|s| s.to_ascii_lowercase()), pw));
+                            } else if let Some(mw) = cm.model_win {
+                                st.window = Some(mw);
+                            }
                         }
-                        if let Some(pw) = cm.parsed_win.filter(|&w| w > 0) {
-                            st.window = Some(pw);
-                            st.explicit_window =
-                                Some((cm.model_name.map(|s| s.to_ascii_lowercase()), pw));
-                        } else if let Some(mw) = cm.model_win {
-                            st.window = Some(mw);
-                        }
+                    } else if is_claude_local_cmd_wrapper(&raw) {
+                        is_local_cmd = true;
                     }
+                }
+                // Fallback request-start anchor (older Claude logs without `api-request`, or tool_result turns).
+                if !is_meta && !is_local_cmd && cur_ts_ms.is_some() {
+                    st.req_start_ms = cur_ts_ms;
+                    st.claude_msg_id = None;
+                    st.claude_msg_start_ms = None;
                 }
             }
         }
@@ -1270,6 +1332,22 @@ fn inspect_claude_ctx(v: &Value, st: &mut CtxParseState) {
                         st.window = Some(inferred);
                     }
                 }
+                // Claude splits a single API response into multiple JSONL `assistant` rows
+                // (`thinking`, `text`, `tool_use`) sharing `message.id` and repeating the full
+                // `output_tokens`. Keep the original request start across all blocks of the same
+                // `message.id` so the final block measures the true full-response elapsed time.
+                let msg_id = msg
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let start_ms = if msg_id.is_some() && st.claude_msg_id.as_deref() == msg_id {
+                    st.claude_msg_start_ms
+                } else {
+                    let s = st.req_start_ms.take();
+                    st.claude_msg_id = msg_id.map(str::to_string);
+                    st.claude_msg_start_ms = s;
+                    s
+                };
                 if let Some(u) = msg.get("usage").or_else(|| v.get("usage")) {
                     let input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let create = u
@@ -1288,12 +1366,9 @@ fn inspect_claude_ctx(v: &Value, st: &mut CtxParseState) {
                     }
                     let out_tok = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
                     if out_tok > 0 {
-                        if let (Some(cur_ms), Some(prev_ms)) = (
-                            v.get("timestamp").and_then(Value::as_str).and_then(parse_iso_ms),
-                            st.prev_ts_ms,
-                        ) {
-                            if cur_ms > prev_ms {
-                                let dt_ms = (cur_ms - prev_ms) as u64;
+                        if let (Some(cur_ms), Some(req_ms)) = (cur_ts_ms, start_ms) {
+                            if cur_ms > req_ms {
+                                let dt_ms = (cur_ms - req_ms) as u64;
                                 if let Some(tps_x10) = compute_tps_x10(out_tok, dt_ms) {
                                     st.last_speed_tps_x10 = Some(tps_x10);
                                     st.last_output_tokens = Some(out_tok);
@@ -1306,13 +1381,6 @@ fn inspect_claude_ctx(v: &Value, st: &mut CtxParseState) {
             }
         }
         _ => {}
-    }
-    if let Some(ts_ms) = v
-        .get("timestamp")
-        .and_then(Value::as_str)
-        .and_then(parse_iso_ms)
-    {
-        st.prev_ts_ms = Some(ts_ms);
     }
 }
 
@@ -1351,6 +1419,7 @@ fn inspect_codex_ctx(v: &Value, st: &mut CtxParseState) {
             st.used = None;
             st.reset = true;
             st.saw_event = true;
+            st.reset_timing();
         }
         Some("turn_context") => {
             if let Some(m) = v
@@ -1362,6 +1431,22 @@ fn inspect_codex_ctx(v: &Value, st: &mut CtxParseState) {
                 st.model = Some(m.to_string());
             }
         }
+        Some("response_item") => {
+            if let Some(p) = v.get("payload") {
+                let ptype = p.get("type").and_then(Value::as_str);
+                let role = p.get("role").and_then(Value::as_str);
+                // Tool outputs returned to the model initiate the next LLM call; user response items
+                // act as fallback anchors when no `event_msg(user_message)` preceded them.
+                // Never update `req_start_ms` on assistant reasoning/message/function_call items.
+                if matches!(ptype, Some("function_call_output" | "custom_tool_call_output")) {
+                    if cur_ts_ms.is_some() {
+                        st.req_start_ms = cur_ts_ms;
+                    }
+                } else if role == Some("user") && st.req_start_ms.is_none() && cur_ts_ms.is_some() {
+                    st.req_start_ms = cur_ts_ms;
+                }
+            }
+        }
         Some("event_msg") => {
             if let Some(p) = v.get("payload") {
                 match p.get("type").and_then(Value::as_str) {
@@ -1369,6 +1454,15 @@ fn inspect_codex_ctx(v: &Value, st: &mut CtxParseState) {
                         st.used = None;
                         st.reset = true;
                         st.saw_event = true;
+                        st.reset_timing();
+                    }
+                    Some("user_message" | "task_started") => {
+                        if cur_ts_ms.is_some() {
+                            st.req_start_ms = cur_ts_ms;
+                        }
+                    }
+                    Some("task_complete" | "turn_aborted") => {
+                        st.req_start_ms = None;
                     }
                     Some("token_count") => {
                         if let Some(info) = p.get("info").filter(|x| !x.is_null()) {
@@ -1378,6 +1472,15 @@ fn inspect_codex_ctx(v: &Value, st: &mut CtxParseState) {
                                 .filter(|&w| w > 0)
                             {
                                 st.window = Some(win);
+                            }
+                            let total_out = info
+                                .get("total_token_usage")
+                                .and_then(|t| t.get("output_tokens"))
+                                .and_then(Value::as_u64);
+                            let is_dup =
+                                total_out.is_some() && st.codex_last_total_out == total_out;
+                            if total_out.is_some() {
+                                st.codex_last_total_out = total_out;
                             }
                             if let Some(last_u) = info.get("last_token_usage") {
                                 if let Some(u) = last_u
@@ -1394,10 +1497,12 @@ fn inspect_codex_ctx(v: &Value, st: &mut CtxParseState) {
                                     .get("output_tokens")
                                     .and_then(Value::as_u64)
                                     .unwrap_or(0);
-                                if out_tok > 0 {
-                                    if let (Some(c_ms), Some(p_ms)) = (cur_ts_ms, st.prev_ts_ms) {
-                                        if c_ms > p_ms {
-                                            let dt_ms = (c_ms - p_ms) as u64;
+                                if !is_dup && out_tok > 0 {
+                                    if let (Some(c_ms), Some(req_ms)) =
+                                        (cur_ts_ms, st.req_start_ms.take())
+                                    {
+                                        if c_ms > req_ms {
+                                            let dt_ms = (c_ms - req_ms) as u64;
                                             if let Some(tps_x10) = compute_tps_x10(out_tok, dt_ms) {
                                                 st.last_speed_tps_x10 = Some(tps_x10);
                                                 st.last_output_tokens = Some(out_tok);
@@ -1426,7 +1531,9 @@ fn inspect_codex_ctx(v: &Value, st: &mut CtxParseState) {
                                     primary: prim,
                                     secondary,
                                     groups: Vec::new(),
-                                    updated_at: cur_ts_ms.map(|ms| ms / 1000).unwrap_or_else(now_unix_secs),
+                                    updated_at: cur_ts_ms
+                                        .map(|ms| ms / 1000)
+                                        .unwrap_or_else(now_unix_secs),
                                 });
                             }
                         }
@@ -1436,9 +1543,6 @@ fn inspect_codex_ctx(v: &Value, st: &mut CtxParseState) {
             }
         }
         _ => {}
-    }
-    if let Some(ts_ms) = cur_ts_ms {
-        st.prev_ts_ms = Some(ts_ms);
     }
 }
 
@@ -1623,6 +1727,7 @@ impl HistoryProvider for ClaudeProvider {
             }
         }
         ctx_st.saw_event = false;
+        ctx_st.reset_timing();
         {
             let mut inspect = |line: &str| -> bool {
                 let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -2061,6 +2166,7 @@ impl HistoryProvider for CodexProvider {
             &mut ctx_st,
         );
         ctx_st.saw_event = false;
+        ctx_st.reset_timing();
         inspect_slice(
             &tail,
             &mut session_id,
@@ -2578,33 +2684,48 @@ fn parse_antigravity_transcript_telemetry(path: &Path) -> AgyTranscriptTelemetry
         let mut r_cur = false;
         let mut m_cur: Option<String> = None;
 
-        // Track latest PLANNER_RESPONSE with output_tokens > 0 and its following step timestamp.
-        let mut pending_pr: Option<(i64, u64, bool)> = None; // (created_ms, out_tok, is_done)
+        // Track latest PLANNER_RESPONSE with output_tokens > 0 and its immediately following GENERIC step.
+        // `(created_ms, out_tok, is_done, has_subsec)`
+        let mut pending_pr: Option<(i64, u64, bool, bool)> = None;
         let mut best_speed: Option<(u32, u64, u64)> = None; // (tps_x10, out_tok, elapsed_ms)
 
         for line in &lines {
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            let step_ts_ms = v
+            let step_type = v.get("type").and_then(Value::as_str);
+            let step_ts_str = v
                 .get("created_at")
                 .or_else(|| v.get("timestamp"))
-                .and_then(Value::as_str)
-                .and_then(parse_iso_ms);
+                .and_then(Value::as_str);
+            let step_ts_ms = step_ts_str.and_then(parse_iso_ms);
+            let step_has_subsec = step_ts_str.is_some_and(ts_has_subsec);
 
-            // If we have a pending PLANNER_RESPONSE and this subsequent step has a later timestamp,
-            // compute throughput for that planner step.
-            if let (Some((pr_ms, pr_out, _)), Some(next_ms)) = (pending_pr, step_ts_ms) {
-                if next_ms > pr_ms {
-                    let dt_ms = (next_ms - pr_ms) as u64;
-                    if let Some(tps_x10) = compute_tps_x10(pr_out, dt_ms) {
-                        best_speed = Some((tps_x10, pr_out, dt_ms));
+            // Only a `GENERIC` (tool-execution) step immediately following a `PLANNER_RESPONSE`
+            // marks completion of that model step. Never measure across `USER_INPUT` (user reading
+            // time), `SYSTEM_MESSAGE` (async task wait), `ERROR_MESSAGE`, or `CHECKPOINT`.
+            if let Some((pr_ms, pr_out, _, pr_subsec)) = pending_pr.take() {
+                if step_type == Some("GENERIC") {
+                    if let Some(next_ms) = step_ts_ms {
+                        if next_ms > pr_ms {
+                            let dt_ms = (next_ms - pr_ms) as u64;
+                            // Whole-second timestamps have up to ±1s quantization error; require >=2s.
+                            let min_dt = if pr_subsec && step_has_subsec {
+                                200
+                            } else {
+                                2_000
+                            };
+                            if dt_ms >= min_dt {
+                                if let Some(tps_x10) = compute_tps_x10(pr_out, dt_ms) {
+                                    best_speed = Some((tps_x10, pr_out, dt_ms));
+                                }
+                            }
+                        }
                     }
-                    pending_pr = None;
                 }
             }
 
-            match v.get("type").and_then(Value::as_str) {
+            match step_type {
                 Some("PLANNER_RESPONSE") => {
                     if let Some(m) = v
                         .get("model")
@@ -2632,7 +2753,7 @@ fn parse_antigravity_transcript_telemetry(path: &Path) -> AgyTranscriptTelemetry
                                 .get("status")
                                 .and_then(Value::as_str)
                                 .is_none_or(|s| s.eq_ignore_ascii_case("DONE"));
-                            pending_pr = Some((ts_ms, out_tok, is_done));
+                            pending_pr = Some((ts_ms, out_tok, is_done, step_has_subsec));
                         }
                     }
                 }
@@ -2653,12 +2774,17 @@ fn parse_antigravity_transcript_telemetry(path: &Path) -> AgyTranscriptTelemetry
         }
 
         // Fallback for the final PLANNER_RESPONSE at the end of a turn (no subsequent GENERIC step):
-        // use transcript file mtime when the step is marked DONE.
-        if let Some((pr_ms, pr_out, true)) = pending_pr {
+        // Antigravity flushes transcript.jsonl when the final DONE response finishes, so `mtime_ms - pr_ms`
+        // tracks the real turn duration. Guard with >=2s for integer-second `created_at` and <=180s to
+        // reject sub-second rounding spikes or files touched later by external tools.
+        if let Some((pr_ms, pr_out, true, pr_subsec)) = pending_pr {
             if mtime_ms > pr_ms {
                 let dt_ms = (mtime_ms - pr_ms) as u64;
-                if let Some(tps_x10) = compute_tps_x10(pr_out, dt_ms) {
-                    best_speed = Some((tps_x10, pr_out, dt_ms));
+                let min_dt = if pr_subsec { 200 } else { 2_000 };
+                if (min_dt..=180_000).contains(&dt_ms) {
+                    if let Some(tps_x10) = compute_tps_x10(pr_out, dt_ms) {
+                        best_speed = Some((tps_x10, pr_out, dt_ms));
+                    }
                 }
             }
         }
@@ -3613,12 +3739,37 @@ fn summarize_usage_files(agent: &str, files: &[PathBuf], now_secs: i64) -> Local
         };
         let mut hit_5h = false;
         let mut hit_24h = false;
+        // Claude splits a single API response (`thinking`, `text`, `tool_use`) across multiple
+        // `assistant` lines sharing `message.id` and repeating the full `usage`; deduplicate by id.
+        let mut claude_by_id: HashMap<String, (i64, u64, u64, u64)> = HashMap::new();
+        // Codex may emit repeated `token_count` events with identical cumulative `total_token_usage`.
+        let mut codex_last_total: Option<(u64, u64)> = None;
+
+        let mut record = |ts: i64, inp: u64, cache_r: u64, out: u64| {
+            if inp == 0 && cache_r == 0 && out == 0 {
+                return;
+            }
+            if ts >= cutoff_24h {
+                sum.win_24h.input_tokens = sum.win_24h.input_tokens.saturating_add(inp);
+                sum.win_24h.cache_read_tokens = sum.win_24h.cache_read_tokens.saturating_add(cache_r);
+                sum.win_24h.output_tokens = sum.win_24h.output_tokens.saturating_add(out);
+                sum.win_24h.turns = sum.win_24h.turns.saturating_add(1);
+                hit_24h = true;
+            }
+            if ts >= cutoff_5h {
+                sum.win_5h.input_tokens = sum.win_5h.input_tokens.saturating_add(inp);
+                sum.win_5h.cache_read_tokens = sum.win_5h.cache_read_tokens.saturating_add(cache_r);
+                sum.win_5h.output_tokens = sum.win_5h.output_tokens.saturating_add(out);
+                sum.win_5h.turns = sum.win_5h.turns.saturating_add(1);
+                hit_5h = true;
+            }
+        };
 
         for line in &lines {
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            let (ts_opt, inp, cache_r, out) = match agent {
+            match agent {
                 "agy" => {
                     if v.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
                         continue;
@@ -3627,14 +3778,15 @@ fn summarize_usage_files(agent: &str, files: &[PathBuf], now_secs: i64) -> Local
                         .get("created_at")
                         .or_else(|| v.get("timestamp"))
                         .and_then(Value::as_str)
-                        .and_then(parse_iso_secs);
+                        .and_then(parse_iso_secs)
+                        .unwrap_or(mtime);
                     let i = v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let c = v
                         .get("cache_read_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
                     let o = v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    (ts, i, c, o)
+                    record(ts, i, c, o);
                 }
                 "claude" => {
                     if v.get("type").and_then(Value::as_str) != Some("assistant") {
@@ -3652,7 +3804,8 @@ fn summarize_usage_files(agent: &str, files: &[PathBuf], now_secs: i64) -> Local
                     let ts = v
                         .get("timestamp")
                         .and_then(Value::as_str)
-                        .and_then(parse_iso_secs);
+                        .and_then(parse_iso_secs)
+                        .unwrap_or(mtime);
                     let i = u
                         .get("input_tokens")
                         .and_then(Value::as_u64)
@@ -3667,7 +3820,25 @@ fn summarize_usage_files(agent: &str, files: &[PathBuf], now_secs: i64) -> Local
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
                     let o = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    (ts, i, c, o)
+                    if i == 0 && c == 0 && o == 0 {
+                        continue;
+                    }
+                    if let Some(mid) = msg
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        claude_by_id
+                            .entry(mid.to_string())
+                            .and_modify(|e| {
+                                if o >= e.3 {
+                                    *e = (ts.max(e.0), i, c, o);
+                                }
+                            })
+                            .or_insert((ts, i, c, o));
+                    } else {
+                        record(ts, i, c, o);
+                    }
                 }
                 "codex" => {
                     if v.get("type").and_then(Value::as_str) != Some("event_msg") {
@@ -3679,44 +3850,46 @@ fn summarize_usage_files(agent: &str, files: &[PathBuf], now_secs: i64) -> Local
                     if p.get("type").and_then(Value::as_str) != Some("token_count") {
                         continue;
                     }
-                    let Some(u) = p
-                        .get("info")
-                        .and_then(|inf| inf.get("last_token_usage"))
-                    else {
+                    let Some(inf) = p.get("info").filter(|x| !x.is_null()) else {
+                        continue;
+                    };
+                    if let Some(tot) = inf.get("total_token_usage") {
+                        let pair = (
+                            tot.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                            tot.get("output_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                        );
+                        if codex_last_total == Some(pair) {
+                            continue;
+                        }
+                        codex_last_total = Some(pair);
+                    }
+                    let Some(u) = inf.get("last_token_usage") else {
                         continue;
                     };
                     let ts = v
                         .get("timestamp")
                         .and_then(Value::as_str)
-                        .and_then(parse_iso_secs);
-                    let i = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        .and_then(parse_iso_secs)
+                        .unwrap_or(mtime);
+                    // OpenAI `input_tokens` already includes `cached_input_tokens`; store non-cached
+                    // input in `input_tokens` so `total_tokens() = input + cache_read + output`
+                    // does not double-count cached prompt tokens.
+                    let raw_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let c = u
                         .get("cached_input_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
+                    let i = raw_in.saturating_sub(c);
                     let o = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    (ts, i, c, o)
+                    record(ts, i, c, o);
                 }
                 _ => continue,
-            };
-            if inp == 0 && cache_r == 0 && out == 0 {
-                continue;
             }
-            let ts = ts_opt.unwrap_or(mtime);
-            if ts >= cutoff_24h {
-                sum.win_24h.input_tokens = sum.win_24h.input_tokens.saturating_add(inp);
-                sum.win_24h.cache_read_tokens = sum.win_24h.cache_read_tokens.saturating_add(cache_r);
-                sum.win_24h.output_tokens = sum.win_24h.output_tokens.saturating_add(out);
-                sum.win_24h.turns = sum.win_24h.turns.saturating_add(1);
-                hit_24h = true;
-            }
-            if ts >= cutoff_5h {
-                sum.win_5h.input_tokens = sum.win_5h.input_tokens.saturating_add(inp);
-                sum.win_5h.cache_read_tokens = sum.win_5h.cache_read_tokens.saturating_add(cache_r);
-                sum.win_5h.output_tokens = sum.win_5h.output_tokens.saturating_add(out);
-                sum.win_5h.turns = sum.win_5h.turns.saturating_add(1);
-                hit_5h = true;
-            }
+        }
+        for (ts, inp, cache_r, out) in claude_by_id.into_values() {
+            record(ts, inp, cache_r, out);
         }
         if hit_5h {
             sum.win_5h.sessions = sum.win_5h.sessions.saturating_add(1);
@@ -5351,6 +5524,139 @@ mod tests {
         assert_eq!(tel.last_turn_ms, Some(600));
         // 300 / 0.6 = 500.0 tok/s -> 5000 tenths
         assert_eq!(tel.last_speed_tps_x10, Some(5000));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tps_accuracy_and_usage_dedup_across_claude_codex_and_agy() {
+        let tmp = std::env::temp_dir().join(format!(
+            "shellax_tps_accuracy_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let now_secs = parse_iso_secs("2026-11-27T10:10:00Z").unwrap();
+
+        // 1. Claude: multi-block response sharing `message.id` + intervening `attachment` rows.
+        // True elapsed for msg_1 is `09:41:49.982Z - 09:41:33.571Z = 16_411ms` (44.0 tok/s, NOT 210 tok/s).
+        // msg_2 is preceded by an `attachment` 1ms AFTER its own timestamp and must still measure 13_781ms.
+        let claude_root = tmp.join("claude_proj");
+        std::fs::create_dir_all(&claude_root).unwrap();
+        let claude_file = claude_root.join("sess-1.jsonl");
+        std::fs::write(
+            &claude_file,
+            concat!(
+                r#"{"sessionId":"sess-1","cwd":"/repo","timestamp":"2026-11-27T09:41:33.483Z","type":"user","message":{"role":"user","content":"go"}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-27T09:41:33.571Z","type":"api-request"}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-27T09:41:46.534Z","type":"attachment"}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-27T09:41:46.532Z","type":"assistant","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"cache_read_input_tokens":5000,"output_tokens":722},"content":[{"type":"thinking"}]}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-27T09:41:46.548Z","type":"assistant","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"cache_read_input_tokens":5000,"output_tokens":722},"content":[{"type":"text","text":"ok"}]}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-27T09:41:49.982Z","type":"assistant","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"cache_read_input_tokens":5000,"output_tokens":722},"content":[{"type":"tool_use"}]}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let cp = ClaudeProvider::with_root(claude_root.clone());
+        let md = std::fs::metadata(&claude_file).unwrap();
+        let m1 = cp.parse_file(&claude_file, now_secs, md.len()).unwrap();
+        assert_eq!(m1.last_output_tokens, Some(722));
+        assert_eq!(m1.last_turn_ms, Some(16_411));
+        assert_eq!(m1.last_speed_tps_x10, Some(440)); // 722 / 16.411 = 44.0 tok/s
+
+        // Append turn 2 with out-of-order `attachment` right before single-block assistant.
+        let mut content2 = std::fs::read_to_string(&claude_file).unwrap();
+        content2.push_str(concat!(
+            r#"{"timestamp":"2026-11-27T09:42:00.000Z","type":"user","message":{"role":"user","content":"next"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-11-27T09:42:00.100Z","type":"api-request"}"#,
+            "\n",
+            r#"{"timestamp":"2026-11-27T09:42:13.882Z","type":"attachment"}"#,
+            "\n",
+            r#"{"timestamp":"2026-11-27T09:42:13.881Z","type":"assistant","message":{"id":"msg_2","model":"claude-sonnet-4-6","usage":{"input_tokens":500,"cache_read_input_tokens":6000,"output_tokens":633},"content":[{"type":"text","text":"done"}]}}"#,
+            "\n"
+        ));
+        std::fs::write(&claude_file, &content2).unwrap();
+        let md2 = std::fs::metadata(&claude_file).unwrap();
+        let m2 = cp.parse_file(&claude_file, now_secs, md2.len()).unwrap();
+        assert_eq!(m2.last_output_tokens, Some(633));
+        assert_eq!(m2.last_turn_ms, Some(13_781));
+        assert_eq!(m2.last_speed_tps_x10, Some(459)); // 633 / 13.781 = 45.9 tok/s
+
+        // Claude 5h/24h usage must deduplicate msg_1's 3 blocks (2 turns total, not 4).
+        let claude_sum = summarize_usage_files("claude", std::slice::from_ref(&claude_file), now_secs);
+        assert_eq!(claude_sum.win_5h.turns, 2);
+        assert_eq!(claude_sum.win_5h.output_tokens, 722 + 633);
+        assert_eq!(claude_sum.win_5h.input_tokens, 1000 + 500);
+        assert_eq!(claude_sum.win_5h.cache_read_tokens, 5000 + 6000);
+
+        // 2. Codex: intervening `response_item` output rows + duplicate `token_count` + cached input dedup.
+        let codex_home = tmp.join("codex_acc");
+        let codex_file = codex_home.join("sessions/2026/11/27/rollout-acc.jsonl");
+        std::fs::create_dir_all(codex_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_file,
+            concat!(
+                r#"{"timestamp":"2026-11-27T09:59:00.000Z","type":"session_meta","payload":{"id":"cx-acc","cwd":"/repo"}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-27T09:59:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"analyze"}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-27T09:59:09.500Z","type":"response_item","payload":{"type":"reasoning","summary":[]}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-27T09:59:10.800Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[]}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-27T09:59:11.000Z","type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":256000,"total_token_usage":{"input_tokens":30000,"output_tokens":500},"last_token_usage":{"input_tokens":30000,"cached_input_tokens":20000,"output_tokens":500}}}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-27T09:59:11.500Z","type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":256000,"total_token_usage":{"input_tokens":30000,"output_tokens":500},"last_token_usage":{"input_tokens":30000,"cached_input_tokens":20000,"output_tokens":500}}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let cxp = CodexProvider::with_home(codex_home);
+        let cmd = std::fs::metadata(&codex_file).unwrap();
+        let cm = cxp.parse_file(&codex_file, now_secs, cmd.len()).unwrap();
+        assert_eq!(cm.last_output_tokens, Some(500));
+        assert_eq!(cm.last_turn_ms, Some(10_000)); // 09:59:11 - 09:59:01, NOT 200ms from response_item!
+        assert_eq!(cm.last_speed_tps_x10, Some(500)); // 50.0 tok/s
+
+        let cx_sum = summarize_usage_files("codex", std::slice::from_ref(&codex_file), now_secs);
+        assert_eq!(cx_sum.win_5h.turns, 1); // duplicate token_count skipped
+        assert_eq!(cx_sum.win_5h.input_tokens, 10_000); // 30000 - 20000 cached
+        assert_eq!(cx_sum.win_5h.cache_read_tokens, 20_000);
+        assert_eq!(cx_sum.win_5h.output_tokens, 500);
+        assert_eq!(cx_sum.win_5h.total_tokens(), 30_500); // no double-counting of cached_input_tokens
+
+        // 3. Antigravity: ignore USER_INPUT / SYSTEM_MESSAGE waits and 1s whole-second quantization noise.
+        let agy_tr = tmp.join("agy_acc_transcript.jsonl");
+        std::fs::write(
+            &agy_tr,
+            concat!(
+                r#"{"step_index":0,"type":"PLANNER_RESPONSE","created_at":"2026-11-27T09:50:00Z","model":"gemini-4-neon-high","input_tokens":5000,"output_tokens":426,"status":"DONE"}"#,
+                "\n",
+                r#"{"step_index":1,"type":"GENERIC","created_at":"2026-11-27T09:50:11Z","status":"DONE"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-11-27T09:50:12Z","model":"gemini-4-neon-high","input_tokens":5500,"output_tokens":300,"status":"DONE"}"#,
+                "\n",
+                r#"{"step_index":3,"type":"GENERIC","created_at":"2026-11-27T09:50:13Z","status":"DONE"}"#,
+                "\n",
+                r#"{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-11-27T09:50:15Z","model":"gemini-4-neon-high","input_tokens":6000,"output_tokens":740,"status":"DONE"}"#,
+                "\n",
+                r#"{"step_index":5,"type":"USER_INPUT","created_at":"2026-11-27T09:54:54Z","status":"DONE"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let agy_tel = parse_antigravity_transcript_telemetry(&agy_tr);
+        // Step 2->3 (1s whole-second) rejected (<2s), step 4->5 (USER_INPUT +279s) discarded;
+        // step 0->1 (GENERIC +11s) preserved: 426 / 11.0 = 38.7 tok/s.
+        assert_eq!(agy_tel.last_output_tokens, Some(426));
+        assert_eq!(agy_tel.last_turn_ms, Some(11_000));
+        assert_eq!(agy_tel.last_speed_tps_x10, Some(387));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
