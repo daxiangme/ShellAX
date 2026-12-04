@@ -18,6 +18,7 @@ pub const CARD_RADIUS: f32 = crate::ui::R_LG;
 pub const SUB_RADIUS: f32 = crate::ui::R_SUB;
 
 /// 辅助面板岛（左工具岛、右侧停靠卡、底部面板）：采用过渡色阶 `panel_bg`（`mantle`）与极细发丝边，衔接外层框架与中间主卡片。
+/// 不在停靠岛上叠加外阴影，避免紧贴容器 `overflow_hidden` 裁切顶部圆角或在底栏上方形成暗带。
 pub fn island(id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
     div()
         .id(id)
@@ -28,7 +29,6 @@ pub fn island(id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
         .bg(crate::theme::panel_bg())
         .border_1()
         .border_color(crate::theme::island_border())
-        .shadow(crate::theme::island_shadow())
 }
 
 /// The content card: sits one gentle tonal step (`card_bg` / `base`) above sidebars without inner padding,

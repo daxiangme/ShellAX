@@ -4534,8 +4534,8 @@ impl Root {
             .bg(theme::bar_bg())
             .border_t_1()
             .border_color(crate::theme::divider())
-            .rounded_bl(px(card_layout::CARD_RADIUS))
-            .rounded_br(px(card_layout::CARD_RADIUS));
+            .rounded_bl(px(card_layout::CARD_RADIUS - 1.))
+            .rounded_br(px(card_layout::CARD_RADIUS - 1.));
         // 每一段用共用的 ui::crumb / ui::crumb_sep（与 SFTP 路径栏同一套）：固定高度、图标与文字同行居中，
         // 文字按真实字体度量上提，避免 GPUI 行盒把字形压低（见 ui::text_lift）。根目录只画磁盘图标，不再显示「/」。
         let mut crumb_row = div()
