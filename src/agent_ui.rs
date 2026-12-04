@@ -4411,30 +4411,6 @@ impl Root {
         self.ensure_agent_list_snapshot(cx).nav_sessions.clone()
     }
 
-    /// Right-hand dock card for Agent historical sessions (expanded in `agent_history_dock.rs`).
-    pub(crate) fn agent_history_dock(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.ensure_agent_hub_started(cx);
-        let n = self.agent_hub.sessions.len();
-        let body = div()
-            .flex_1()
-            .min_h_0()
-            .p(px(ui::PANEL_PX))
-            .child(ui::row_meta(tf("ag.history_footer", &[("n", &n)])));
-        self.dock_frame(
-            "agent-hist-dock",
-            t("ag.history_dock_title").into(),
-            (n > 0).then(|| SharedString::from(n.to_string())),
-            IconName::Clock,
-            vec![],
-            body,
-            cx,
-        )
-    }
-
     /// Count live Agent panes by agent id for the left sidebar filter dropdown.
     fn live_agent_filter_summary(&self, running: &[RunningRow]) -> (usize, Vec<(String, usize)>) {
         let mut counts: HashMap<String, usize> = HashMap::new();

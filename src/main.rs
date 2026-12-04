@@ -9,6 +9,7 @@ mod chrome;
 mod motion;
 use gpui::AnimationExt as _;
 mod activity;
+mod agent_history_dock;
 mod agent_ui;
 mod ai_mention;
 mod attention;
