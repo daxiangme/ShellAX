@@ -4884,34 +4884,42 @@ impl Render for Root {
             });
         });
 
-        // Modern pill tab strip: bar blends with the title bar (crust), active tab is one soft
-        // elevated pill (no border / accent bar), inactive tabs are bare text with a faint hover fill.
+        // Modern lifted pill tabs: clean elevated fill + subtle 1px hairline border.
+        // Never draw a dark drop shadow behind translucent dark pills (GPUI paints shadows behind
+        // the full interior, which makes translucent pills look dark and sunken).
         let dark_ui = th.appearance == theme::Appearance::Dark;
         let glass_on = theme::glass_enabled();
         let pill_bg = if dark_ui {
             if glass_on {
-                gpui::white().opacity(0.10)
+                gpui::white().opacity(0.11)
             } else {
-                c(th.surface0)
+                theme::elevated_surface()
             }
         } else if glass_on {
-            gpui::white().opacity(0.76)
+            gpui::white().opacity(0.84)
         } else {
             gpui::white()
         };
+        let pill_border = if dark_ui {
+            gpui::white().opacity(if glass_on { 0.11 } else { 0.09 })
+        } else {
+            gpui::black().opacity(0.085)
+        };
+        let pill_shadow: Option<Vec<gpui::BoxShadow>> = (!dark_ui && !glass_on).then(|| {
+            vec![gpui::BoxShadow {
+                color: gpui::black().opacity(0.045),
+                offset: gpui::point(px(0.), px(1.)),
+                blur_radius: px(2.),
+                spread_radius: px(0.),
+                inset: false,
+            }]
+        });
         let hover_bg = theme::hover_bg();
-        let pill_shadow = vec![gpui::BoxShadow {
-            color: gpui::black().opacity(if dark_ui { 0.22 } else { 0.05 }),
-            offset: gpui::point(px(0.), px(1.)),
-            blur_radius: px(2.),
-            spread_radius: px(0.),
-            inset: false,
-        }];
         // Hairline separator between inactive tabs (must stay non-draggable for window move).
         let gap = |sep: bool| {
             div()
-                .w(px(4.))
-                .h(px(28.))
+                .w(px(6.))
+                .h(px(26.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -4977,6 +4985,7 @@ impl Render for Root {
                 ui::IconBtn::Lg,
                 t("ui.show_hide_sidebar"),
             )
+            .mr(px(4.))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _w, cx| {
                 this.toggle_sidebar(cx);
@@ -5089,26 +5098,38 @@ impl Render for Root {
                 .id(("tab", tab_key_id))
                 .relative()
                 .group(tg.clone())
-                .h(px(card_layout::TAB_PILL_H))
-                .w(px(tab_w))
-                .flex_shrink(1.)
+                .h(px(26.))
                 .min_w(px(tab_min_w))
-                .pl(px(10.))
-                .pr(px(4.))
+                .max_w(px(tab_w))
+                .when(renaming_this, |d| d.w(px(tab_w)))
+                .flex_shrink(1.)
+                .pl(px(9.))
+                .pr(px(5.))
                 .rounded(px(ui::R_MD))
+                .border_1()
+                .border_color(if active {
+                    pill_border
+                } else {
+                    gpui::transparent_black()
+                })
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .cursor_pointer()
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .when(active, |d| d.bg(pill_bg).shadow(pill_shadow.clone()))
+                .when(active, |d| {
+                    d.bg(pill_bg)
+                        .when_some(pill_shadow.clone(), |d, sh| d.shadow(sh))
+                })
                 .when(!renaming_this, |d| {
                     d.when_some(tip, |d, tip| match tip {
                         TabTip::FullPath(p) => d.tooltip(crate::ui::tip_full(p)),
                         TabTip::Standard(s) => d.tooltip(crate::ui::tip(s)),
                     })
                 })
-                .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+                .when(!active, |d| {
+                    d.hover(move |s| s.bg(hover_bg).text_color(c(cur().text)))
+                })
                 .on_click(cx.listener({
                     let title = title.to_string();
                     move |this, ev: &gpui::ClickEvent, w, cx| {
@@ -5202,8 +5223,8 @@ impl Render for Root {
                 })
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
+                        .when(renaming_this, |d| d.flex_1())
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -5311,7 +5332,7 @@ impl Render for Root {
                             .top_0()
                             .left_0()
                             .size(px(18.))
-                            .rounded_full()
+                            .rounded(px(ui::R_SM))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -5354,20 +5375,31 @@ impl Render for Root {
                 div()
                     .id("settings-tab")
                     .group(tg.clone())
-                    .h(px(card_layout::TAB_PILL_H))
-                    .w(px(TAB_W))
-                    .flex_shrink(1.)
+                    .h(px(26.))
                     .min_w(px(TAB_MIN_W))
-                    .pl(px(10.))
-                    .pr(px(4.))
+                    .max_w(px(TAB_W))
+                    .flex_shrink(1.)
+                    .pl(px(9.))
+                    .pr(px(5.))
                     .rounded(px(ui::R_MD))
+                    .border_1()
+                    .border_color(if settings_on {
+                        pill_border
+                    } else {
+                        gpui::transparent_black()
+                    })
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .cursor_pointer()
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when(settings_on, |d| d.bg(pill_bg).shadow(pill_shadow.clone()))
-                    .when(!settings_on, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .when(settings_on, |d| {
+                        d.bg(pill_bg)
+                            .when_some(pill_shadow.clone(), |d, sh| d.shadow(sh))
+                    })
+                    .when(!settings_on, |d| {
+                        d.hover(move |s| s.bg(hover_bg).text_color(c(cur().text)))
+                    })
                     .on_click(cx.listener(|this, _, w, cx| this.open_settings(Cat::General, w, cx)))
                     .child(icon(
                         IconName::Settings,
@@ -5380,7 +5412,6 @@ impl Render for Root {
                     ))
                     .child(
                         div()
-                            .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -5398,7 +5429,7 @@ impl Render for Root {
                         div()
                             .id("settings-tab-close")
                             .size(px(18.))
-                            .rounded_full()
+                            .rounded(px(ui::R_SM))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -5410,7 +5441,7 @@ impl Render for Root {
                                 cx.stop_propagation();
                                 this.close_settings(w, cx);
                             }))
-                            .child(icon(IconName::X, ui::IC_XS, c(th.overlay0))),
+                            .child(icon(IconName::X, ui::IC_XS, c(th.overlay1))),
                     ),
             );
         }
@@ -7084,13 +7115,13 @@ impl Render for Root {
     }
 }
 
-/// 标签宽度：先在 TAB_W 与 TAB_MIN_W 之间压缩，再放不下就横向滚动。
+/// 标签宽度：按内容自适应在 TAB_MIN_W 与 TAB_W 之间伸展，放不下时先压缩再横向滚动。
 /// 终端卡片与外层之间的间距。
 const CARD_GAP: f32 = card_layout::CARD_GAP;
-const TAB_W: f32 = 176.;
-const TAB_MIN_W: f32 = 96.;
-const AGENT_TAB_W: f32 = 212.;
-const AGENT_TAB_MIN_W: f32 = 120.;
+const TAB_W: f32 = 196.;
+const TAB_MIN_W: f32 = 84.;
+const AGENT_TAB_W: f32 = 224.;
+const AGENT_TAB_MIN_W: f32 = 112.;
 
 fn main() {
     ssh_term_proto::platform::init_env();
