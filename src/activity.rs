@@ -1175,4 +1175,18 @@ mod tests {
             assert_eq!(Tool::from_id("brew"), Tool::Hosts);
         }
     }
+
+    #[test]
+    fn layout_profiles_separate_document_and_navigator_modules() {
+        for doc_tool in [Tool::Hosts, Tool::Sftp, Tool::Database, Tool::Redis, Tool::Docker] {
+            assert_eq!(doc_tool.profile().tabs, TabMode::Always);
+        }
+        for nav_tool in [Tool::Agents, Tool::Brew, Tool::Ports, Tool::Tools] {
+            assert_eq!(nav_tool.profile().tabs, TabMode::HiddenWhenSidebarOpen);
+        }
+        let ag = Tool::Agents.profile();
+        assert_eq!(ag.default_dock, Some("agent-hist-dock"));
+        assert!(ag.rail.contains(&DockCard::AgentHistory));
+        assert!(!ag.rail.contains(&DockCard::History));
+    }
 }

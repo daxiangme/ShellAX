@@ -590,7 +590,7 @@ impl Root {
             }
         }
         if meta.messages > 0 {
-            meta_parts.push(tf("ag.msgs_n", &[("n", &meta.messages)]));
+            meta_parts.push(tf("ag.msgs", &[("n", &meta.messages)]));
         }
         if meta_parts.is_empty() {
             meta_parts.push(agent::display_name(&meta.agent).to_string());

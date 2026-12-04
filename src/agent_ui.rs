@@ -252,6 +252,7 @@ pub(crate) struct AgentHub {
     pub archive: ArchiveState,
     pub kbd_active: bool,
     pub scroll: ScrollHandle,
+    #[allow(dead_code)]
     pub(crate) list_view: Option<Entity<AgentListView>>,
     pub(crate) cached_list: Option<Arc<AgentListSnapshot>>,
     pub(crate) sessions_rev: u64,
@@ -3831,6 +3832,7 @@ impl Root {
     }
 
     /// Collect `(total_count, [(agent_id, count)])` across disk history and unbound live panes.
+    #[allow(dead_code)]
     fn agent_filter_summary(&self, cx: &App) -> (usize, Vec<(String, usize)>) {
         if let Some(ref snap) = self.agent_hub.cached_list {
             return (snap.filter_total, snap.filter_counts.clone());
@@ -3839,6 +3841,7 @@ impl Root {
         self.agent_filter_summary_from(&running)
     }
 
+    #[allow(dead_code)]
     fn agent_filter_summary_from(&self, running: &[RunningRow]) -> (usize, Vec<(String, usize)>) {
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut total = self.agent_hub.sessions.len();
@@ -3875,6 +3878,7 @@ impl Root {
         (total, out)
     }
 
+    #[allow(dead_code)]
     fn status_group_from_state(st: AgentState) -> SessionGroupStatus {
         match st {
             AgentState::Blocked => SessionGroupStatus::NeedsAttention,
@@ -3907,6 +3911,7 @@ impl Root {
         }
     }
 
+    #[allow(dead_code)]
     fn build_project_buckets_from(
         &self,
         running: &[RunningRow],
@@ -4129,6 +4134,7 @@ impl Root {
             .unwrap_or_default()
     }
 
+    #[allow(dead_code)]
     fn ensure_agent_list_snapshot(&mut self, cx: &App) -> Arc<AgentListSnapshot> {
         let running = self.collect_running_agent_rows(cx);
         let query = self.search_query_lower(cx);
@@ -4407,6 +4413,7 @@ impl Root {
         snap
     }
 
+    #[allow(dead_code)]
     fn visible_nav_sessions(&mut self, cx: &App) -> Vec<SessionMeta> {
         self.ensure_agent_list_snapshot(cx).nav_sessions.clone()
     }
@@ -4929,7 +4936,7 @@ impl Root {
                                         ("ag-rec-add", i),
                                         IconName::Plus,
                                         ui::IconBtn::Sm,
-                                        t("ag.new_in_project"),
+                                        t("ag.start_in_project"),
                                     )
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
@@ -8812,13 +8819,13 @@ fn render_running_row_el(
         self.ensure_pane_tasks_poller(cx);
         let (att_count, att_urgent) = attention::summary_and_sync_badge(self, cx);
         let run_count = self.count_running_agent_panes(cx);
-        let total_hist = self.agent_hub.sessions.len();
 
         struct BarTelemetry {
             agent_id: Option<String>,
             focus_label: String,
             focus_state: Option<AgentState>,
             focus_working: bool,
+            cwd_short: String,
             branch_label: String,
             ctx_info: Option<ResolvedContext>,
             model_short: Option<String>,
@@ -8834,9 +8841,21 @@ fn render_running_row_el(
         let bar = self
             .tabs
             .get(self.active)
+            .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
             .map(|tab| {
                 let v = tab.focused.read(cx);
                 let pane_id = v.pane_id.clone();
+                let cwd_short = v
+                    .shell_cwd()
+                    .or_else(|| {
+                        tab.task
+                            .as_ref()
+                            .map(|t| t.repo.display().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| v.initial_cwd.clone())
+                    .map(|d| abbreviate_home(&d))
+                    .unwrap_or_default();
                 let task_count = self
                     .agent_hub
                     .pane_tasks
@@ -8980,6 +8999,7 @@ fn render_running_row_el(
                     focus_label: ag,
                     focus_state,
                     focus_working: working,
+                    cwd_short,
                     branch_label: br,
                     ctx_info,
                     model_short,
@@ -8997,6 +9017,7 @@ fn render_running_row_el(
                 focus_label: String::new(),
                 focus_state: None,
                 focus_working: false,
+                cwd_short: String::new(),
                 branch_label: String::new(),
                 ctx_info: None,
                 model_short: None,
@@ -9030,39 +9051,87 @@ fn render_running_row_el(
             .gap(px(ui::SP_2))
             .text_size(px(ui::fs_small()))
             .text_color(c(th.subtext))
-            .child(
+            .child(if att_count > 0 {
                 div()
                     .id("ag-bar-summary")
                     .flex()
                     .items_center()
                     .gap(px(ui::SP_1))
-                    .when(att_count > 0, |d| {
-                        d.cursor_pointer()
-                            .px(px(ui::SP_1))
-                            .rounded(px(ui::R_SM))
-                            .hover(|s| s.bg(crate::theme::hover_bg()))
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.jump_attention(true, w, cx);
-                            }))
+                    .cursor_pointer()
+                    .px(px(ui::SP_1 + 2.))
+                    .py(px(1.))
+                    .rounded(px(ui::R_SM))
+                    .bg(if att_urgent {
+                        c(th.error).opacity(0.12)
+                    } else {
+                        c(th.success).opacity(0.12)
                     })
-                    .child(ui::icon_svg(
-                        "shellax/agent.svg",
-                        ui::IC_SM,
-                        if att_count > 0 {
-                            if att_urgent {
+                    .hover(|s| s.bg(crate::theme::hover_bg()))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.jump_attention(true, w, cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(if att_urgent {
                                 c(th.error)
                             } else {
                                 c(th.success)
-                            }
-                        } else {
-                            c(th.accent)
-                        },
-                    ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_color(if att_urgent {
+                                c(th.error)
+                            } else {
+                                c(th.success)
+                            })
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(tf(
+                                "ag.summary",
+                                &[
+                                    ("w", &att_count),
+                                    ("r", &run_count),
+                                    ("h", &self.collect_running_agent_rows(cx).len()),
+                                ],
+                            )),
+                    )
+                    .into_any_element()
+            } else if !bar.cwd_short.is_empty() {
+                div()
+                    .id("ag-bar-cwd")
+                    .min_w_0()
+                    .max_w(px(300.))
+                    .flex()
+                    .items_center()
+                    .gap(px(ui::SP_1))
+                    .child(icon(IconName::Folder, ui::IC_XS, c(th.overlay1)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .font_family(ui::mono_family())
+                            .text_size(px(ui::fs_caption()))
+                            .text_color(c(th.subtext))
+                            .child(bar.cwd_short.clone()),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .id("ag-bar-summary")
+                    .flex()
+                    .items_center()
+                    .gap(px(ui::SP_1))
+                    .child(ui::icon_svg("shellax/agent.svg", ui::IC_XS, c(th.overlay1)))
                     .child(tf(
-                        "ag.summary",
-                        &[("w", &att_count), ("r", &run_count), ("h", &total_hist)],
-                    )),
-            )
+                        "ag.active_summary",
+                        &[("n", &self.collect_running_agent_rows(cx).len())],
+                    ))
+                    .into_any_element()
+            })
             .child(div().flex_1())
             .when(!bar.branch_label.is_empty(), |d| {
                 d.child(
@@ -9341,6 +9410,7 @@ fn visible_virtual_range(
     (start_ix, end_ix, top_pad, bottom_pad)
 }
 
+#[allow(dead_code)]
 fn reveal_virtual_row(scroll: &ScrollHandle, snap: &AgentListSnapshot, list_ix: usize) {
     let Some(&row_top) = snap.row_tops.get(list_ix) else {
         return;
@@ -9365,7 +9435,7 @@ fn reveal_virtual_row(scroll: &ScrollHandle, snap: &AgentListSnapshot, list_ix: 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn prepare_session_row(
     nav_idx: usize,
     meta: SessionMeta,
@@ -9720,6 +9790,7 @@ pub(crate) struct PreparedSessionRow {
     spin_id: SharedString,
 }
 
+#[allow(dead_code)]
 pub(crate) enum AgentFlatRow {
     ProjectHeader {
         proj_idx: usize,
@@ -9748,6 +9819,7 @@ pub(crate) enum AgentFlatRow {
     },
 }
 
+#[allow(dead_code)]
 pub(crate) struct AgentListSnapshot {
     key: AgentListCacheKey,
     filter_total: usize,
@@ -9779,6 +9851,7 @@ pub(crate) struct ProjectHeaderMeta {
     card_top_y: f32,
 }
 
+#[allow(dead_code)]
 struct ProjectBucket {
     key: String,
     name: String,
@@ -9791,6 +9864,7 @@ struct ProjectBucket {
 }
 
 /// Keep within-group order stable across conversation switches: never promote by `active_open`/`selected`.
+#[allow(dead_code)]
 fn sort_grouped_items(items: &mut [GroupedItem]) {
     items.sort_by(|a, b| match (a, b) {
         (GroupedItem::LiveOnly(ra), GroupedItem::LiveOnly(rb)) => ra
@@ -9807,6 +9881,7 @@ fn sort_grouped_items(items: &mut [GroupedItem]) {
 
 /// Only urgent/active projects (`has_attention` / `has_running`) float above `most_recent`;
 /// opening or switching to an idle session keeps the project order unchanged.
+#[allow(dead_code)]
 fn sort_project_buckets(buckets: &mut [ProjectBucket]) {
     buckets.sort_by(|a, b| {
         b.has_attention
@@ -9817,6 +9892,7 @@ fn sort_project_buckets(buckets: &mut [ProjectBucket]) {
     });
 }
 
+#[allow(dead_code)]
 struct LivePaneInfo {
     state: AgentState,
     selected: bool,
@@ -9825,6 +9901,7 @@ struct LivePaneInfo {
     live_title: Option<String>,
 }
 
+#[allow(dead_code)]
 enum GroupedItem {
     Session {
         meta: SessionMeta,
