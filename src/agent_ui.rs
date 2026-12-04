@@ -205,17 +205,15 @@ pub(crate) enum SessionGroupStatus {
     NeedsAttention,
     Running,
     Done,
-    Open,
     Idle,
     Archived,
 }
 
 impl SessionGroupStatus {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 5] = [
         Self::NeedsAttention,
         Self::Running,
         Self::Done,
-        Self::Open,
         Self::Idle,
         Self::Archived,
     ];
@@ -225,7 +223,6 @@ impl SessionGroupStatus {
             Self::NeedsAttention => t("ag.sec_attention"),
             Self::Running => t("ag.sec_running"),
             Self::Done => t("ag.sec_done"),
-            Self::Open => t("ag.sec_open"),
             Self::Idle => t("ag.sec_idle"),
             Self::Archived => t("ag.sec_archived"),
         }
@@ -3782,7 +3779,7 @@ impl Root {
             AgentState::Blocked => SessionGroupStatus::NeedsAttention,
             AgentState::Working => SessionGroupStatus::Running,
             AgentState::Done => SessionGroupStatus::Done,
-            AgentState::Idle | AgentState::Unknown => SessionGroupStatus::Open,
+            AgentState::Idle | AgentState::Unknown => SessionGroupStatus::Idle,
         }
     }
 
@@ -3822,7 +3819,6 @@ impl Root {
             total_count: usize,
             has_attention: bool,
             has_running: bool,
-            has_open: bool,
             most_recent: i64,
             buckets: HashMap<SessionGroupStatus, Vec<GroupedItem>>,
         }
@@ -3896,7 +3892,6 @@ impl Root {
                 total_count: 0,
                 has_attention: false,
                 has_running: false,
-                has_open: false,
                 most_recent: now_secs,
                 buckets: HashMap::new(),
             });
@@ -3905,7 +3900,6 @@ impl Root {
             match status {
                 SessionGroupStatus::NeedsAttention => entry.has_attention = true,
                 SessionGroupStatus::Running => entry.has_running = true,
-                SessionGroupStatus::Done | SessionGroupStatus::Open => entry.has_open = true,
                 _ => {}
             }
             entry.most_recent = entry.most_recent.max(now_secs);
@@ -3940,7 +3934,6 @@ impl Root {
                 total_count: 0,
                 has_attention: false,
                 has_running: false,
-                has_open: false,
                 most_recent: 0,
                 buckets: HashMap::new(),
             });
@@ -3961,7 +3954,6 @@ impl Root {
             match status {
                 SessionGroupStatus::NeedsAttention => entry.has_attention = true,
                 SessionGroupStatus::Running => entry.has_running = true,
-                SessionGroupStatus::Done | SessionGroupStatus::Open => entry.has_open = true,
                 _ => {}
             }
             entry.most_recent = entry.most_recent.max(meta.updated);
@@ -3990,7 +3982,6 @@ impl Root {
                     total_count: 0,
                     has_attention: false,
                     has_running: false,
-                    has_open: false,
                     most_recent: 0,
                     buckets: HashMap::new(),
                 });
@@ -4008,28 +3999,7 @@ impl Root {
                         if items.is_empty() {
                             return None;
                         }
-                        items.sort_by(|a, b| match (a, b) {
-                            (GroupedItem::LiveOnly(ra), GroupedItem::LiveOnly(rb)) => {
-                                rb.selected.cmp(&ra.selected).then_with(|| ra.title.cmp(&rb.title))
-                            }
-                            (GroupedItem::LiveOnly(_), _) => std::cmp::Ordering::Less,
-                            (_, GroupedItem::LiveOnly(_)) => std::cmp::Ordering::Greater,
-                            (
-                                GroupedItem::Session {
-                                    meta: ma,
-                                    active_open: oa,
-                                    ..
-                                },
-                                GroupedItem::Session {
-                                    meta: mb,
-                                    active_open: ob,
-                                    ..
-                                },
-                            ) => ob
-                                .cmp(oa)
-                                .then_with(|| mb.updated.cmp(&ma.updated))
-                                .then_with(|| ma.id.cmp(&mb.id)),
-                        });
+                        sort_grouped_items(&mut items);
                         Some((st, items))
                     })
                     .collect();
@@ -4040,21 +4010,13 @@ impl Root {
                     total_count: acc.total_count,
                     has_attention: acc.has_attention,
                     has_running: acc.has_running,
-                    has_open: acc.has_open,
                     most_recent: acc.most_recent,
                     groups,
                 }
             })
             .collect();
 
-        out.sort_by(|a, b| {
-            b.has_attention
-                .cmp(&a.has_attention)
-                .then_with(|| b.has_running.cmp(&a.has_running))
-                .then_with(|| b.has_open.cmp(&a.has_open))
-                .then_with(|| b.most_recent.cmp(&a.most_recent))
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        sort_project_buckets(&mut out);
         out
     }
 
@@ -4857,12 +4819,6 @@ fn render_status_group_header_el(
         SessionGroupStatus::Done => {
             icon(IconName::CircleCheck, ui::IC_XS, c(th.success)).into_any_element()
         }
-        SessionGroupStatus::Open => div()
-            .size(px(6.))
-            .flex_shrink_0()
-            .rounded_full()
-            .bg(c(th.success))
-            .into_any_element(),
         SessionGroupStatus::Idle => div()
             .size(px(6.))
             .flex_shrink_0()
@@ -9399,9 +9355,35 @@ struct ProjectBucket {
     total_count: usize,
     has_attention: bool,
     has_running: bool,
-    has_open: bool,
     most_recent: i64,
     groups: Vec<(SessionGroupStatus, Vec<GroupedItem>)>,
+}
+
+/// Keep within-group order stable across conversation switches: never promote by `active_open`/`selected`.
+fn sort_grouped_items(items: &mut [GroupedItem]) {
+    items.sort_by(|a, b| match (a, b) {
+        (GroupedItem::LiveOnly(ra), GroupedItem::LiveOnly(rb)) => ra
+            .tab
+            .cmp(&rb.tab)
+            .then_with(|| ra.pane.entity_id().cmp(&rb.pane.entity_id())),
+        (GroupedItem::LiveOnly(_), _) => std::cmp::Ordering::Less,
+        (_, GroupedItem::LiveOnly(_)) => std::cmp::Ordering::Greater,
+        (GroupedItem::Session { meta: ma, .. }, GroupedItem::Session { meta: mb, .. }) => {
+            mb.updated.cmp(&ma.updated).then_with(|| ma.id.cmp(&mb.id))
+        }
+    });
+}
+
+/// Only urgent/active projects (`has_attention` / `has_running`) float above `most_recent`;
+/// opening or switching to an idle session keeps the project order unchanged.
+fn sort_project_buckets(buckets: &mut [ProjectBucket]) {
+    buckets.sort_by(|a, b| {
+        b.has_attention
+            .cmp(&a.has_attention)
+            .then_with(|| b.has_running.cmp(&a.has_running))
+            .then_with(|| b.most_recent.cmp(&a.most_recent))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 struct LivePaneInfo {
@@ -9493,6 +9475,108 @@ mod tests {
 
         hub.scroll_to_top_reset();
         assert!(hub.reset_scroll_pending);
+    }
+
+    #[test]
+    fn switching_active_session_keeps_group_and_project_order_stable() {
+        assert_eq!(
+            Root::status_group_from_state(AgentState::Idle),
+            SessionGroupStatus::Idle
+        );
+        assert_eq!(
+            Root::status_group_from_state(AgentState::Unknown),
+            SessionGroupStatus::Idle
+        );
+
+        let make_meta = |id: &str, updated: i64| SessionMeta {
+            agent: "claude".into(),
+            id: id.into(),
+            path: PathBuf::from(format!("/tmp/{id}.jsonl")),
+            cwd: Some("/repo".into()),
+            project: "repo".into(),
+            branch: None,
+            title: None,
+            first_prompt: None,
+            last_prompt: None,
+            started: 1,
+            updated,
+            messages: 2,
+            ctx_used: None,
+            ctx_window: None,
+            ctx_reset: false,
+            continued_in: None,
+            model: None,
+            last_speed_tps_x10: None,
+            last_output_tokens: None,
+            last_turn_ms: None,
+            quota: None,
+        };
+
+        let mut items = vec![
+            GroupedItem::Session {
+                meta: make_meta("older", 100),
+                live_state: Some(AgentState::Idle),
+                active_open: true,
+                archived: false,
+                ctx_frac: None,
+                ctx_label: None,
+                live_title: None,
+            },
+            GroupedItem::Session {
+                meta: make_meta("newer", 200),
+                live_state: None,
+                active_open: false,
+                archived: false,
+                ctx_frac: None,
+                ctx_label: None,
+                live_title: None,
+            },
+        ];
+        sort_grouped_items(&mut items);
+        let ids: Vec<&str> = items
+            .iter()
+            .map(|it| match it {
+                GroupedItem::Session { meta, .. } => meta.id.as_str(),
+                GroupedItem::LiveOnly(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(ids, vec!["newer", "older"]);
+
+        let mut buckets = vec![
+            ProjectBucket {
+                key: "idle-older".into(),
+                name: "a-older".into(),
+                cwd: "/a".into(),
+                total_count: 1,
+                has_attention: false,
+                has_running: false,
+                most_recent: 100,
+                groups: vec![],
+            },
+            ProjectBucket {
+                key: "idle-newer".into(),
+                name: "b-newer".into(),
+                cwd: "/b".into(),
+                total_count: 1,
+                has_attention: false,
+                has_running: false,
+                most_recent: 200,
+                groups: vec![],
+            },
+            ProjectBucket {
+                key: "running-oldest".into(),
+                name: "c-running".into(),
+                cwd: "/c".into(),
+                total_count: 1,
+                has_attention: false,
+                has_running: true,
+                most_recent: 50,
+                groups: vec![],
+            },
+        ];
+        sort_project_buckets(&mut buckets);
+        let keys: Vec<&str> = buckets.iter().map(|b| b.key.as_str()).collect();
+        assert_eq!(keys, vec!["running-oldest", "idle-newer", "idle-older"]);
     }
 
     #[test]
