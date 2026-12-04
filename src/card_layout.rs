@@ -28,7 +28,7 @@ pub fn island(id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
         .bg(crate::theme::panel_bg())
         .border_1()
         .border_color(crate::theme::island_border())
-        .when_some(crate::theme::glass_island_shadow(), |d, sh| d.shadow(sh))
+        .shadow(crate::theme::island_shadow())
 }
 
 /// The content card: sits one gentle tonal step (`card_bg` / `base`) above sidebars without inner padding,

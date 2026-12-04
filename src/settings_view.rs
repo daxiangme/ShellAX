@@ -5090,20 +5090,15 @@ impl Render for SettingsView {
             }
         }
 
+        let me_close = cx.entity().downgrade();
         let header = ui::dialog_header(
             Some(IconName::Settings),
             c(cur().accent),
             t("ui.settings"),
             (!compact).then(|| t("ui.changes_are_saved_to_config").into()),
-            None,
-        );
-        // The tab strip carries the close affordance; this footer keeps a visible "Done" even when
-        // many tabs push the settings tab out of view.
-        let footer = ui::dialog_footer(
-            None,
-            vec![ui::button("settings-done", t("ui.done"), 1)
-                .on_click(cx.listener(|_, _, _w, cx| cx.emit(SettingsEvent::Close)))
-                .into_any_element()],
+            Some(ui::dialog_close("settings-close", move |_w, cx| {
+                let _ = me_close.update(cx, |_, cx| cx.emit(SettingsEvent::Close));
+            })),
         );
         div()
             .size_full()
@@ -5127,11 +5122,13 @@ impl Render for SettingsView {
                             .h_full()
                             .overflow_y_scroll()
                             .px(px(ui::SP_6))
-                            .py_4()
+                            .py_5()
+                            .flex()
+                            .flex_col()
+                            .items_center()
                             .child(body.w_full().max_w(px(760.))),
                     ),
             )
-            .child(footer)
     }
 }
 

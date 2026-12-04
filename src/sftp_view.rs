@@ -316,6 +316,8 @@ pub struct SftpView {
     blank_menu: Option<(usize, Point<Pixels>, std::time::Instant)>,
     /// A same-name prompt is on screen for the current batch item.
     asking: bool,
+    /// Manual toggle to expand the empty transfer queue drawer.
+    queue_open: bool,
 }
 
 #[derive(Clone)]
@@ -451,6 +453,7 @@ impl SftpView {
             seen_done: HashSet::new(),
             blank_menu: None,
             asking: false,
+            queue_open: false,
         };
         if let Some(t) = target {
             me.panes[1].src = Src::Remote(Box::new(me.new_remote(host_name(&t), t)));
@@ -3613,6 +3616,46 @@ impl SftpView {
                     .map(move |j| (*pi, q.clone(), j))
             })
             .collect();
+        if jobs.is_empty() && !self.queue_open {
+            return div()
+                .id("sftp-queue-collapsed")
+                .h(px(ui::TABLE_HEAD_H))
+                .px_3()
+                .rounded(px(ui::R_MD))
+                .bg(crate::theme::sub_bg())
+                .border_1()
+                .border_color(crate::theme::divider())
+                .cursor_pointer()
+                .hover(|s| s.bg(crate::theme::hover_bg()))
+                .flex()
+                .items_center()
+                .gap(px(ui::SP_2))
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.queue_open = true;
+                    cx.notify();
+                }))
+                .child(icon(IconName::ArrowDownUp, ui::IC_XS, c(th.overlay1)))
+                .child(
+                    div()
+                        .text_size(px(fs_small()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(th.subtext))
+                        .child(tf("sftp.queue_title", &[("n", &0usize)])),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(fs_small()))
+                        .text_color(c(th.overlay1))
+                        .child(t("sftp.dnd_hint")),
+                )
+                .child(icon(IconName::ChevronUp, ui::IC_XS, c(th.overlay1)))
+                .into_any_element();
+        }
         let mut col = div()
             .id("sftp-queue")
             .h(px(124.))
@@ -3629,16 +3672,32 @@ impl SftpView {
                 .gap_2()
                 .child(tf("sftp.queue_title", &[("n", &jobs.len())]))
                 .child(div().flex_1())
-                .child(
-                    ui::button_sm("sftp-clear", t("sftp.clear_done"), 3).on_click(cx.listener(
-                        |v, _, _, cx| {
-                            for (_, q) in v.queues() {
-                                q.clear_done();
-                            }
-                            cx.notify()
-                        },
-                    )),
-                ),
+                .when(!jobs.is_empty(), |d| {
+                    d.child(
+                        ui::button_sm("sftp-clear", t("sftp.clear_done"), 3).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                for (_, q) in v.queues() {
+                                    q.clear_done();
+                                }
+                                cx.notify()
+                            },
+                        )),
+                    )
+                })
+                .when(jobs.is_empty(), |d| {
+                    d.child(
+                        ui::icon_button(
+                            "sftp-queue-collapse",
+                            IconName::ChevronDown,
+                            ui::IconBtn::Sm,
+                            t("ai.collapse"),
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.queue_open = false;
+                            cx.notify();
+                        })),
+                    )
+                }),
         );
         if jobs.is_empty() {
             col = col.child(
@@ -4031,19 +4090,19 @@ impl Render for SftpView {
             .child(left)
             .child(mid)
             .child(right);
-        let status = div()
-            .py_2()
-            .text_size(px(fs_small()))
-            .text_color(if self.error {
-                c(th.error)
-            } else {
-                c(th.overlay1)
-            })
-            .child(if self.status.is_empty() {
-                t("sftp.dnd_hint").to_string()
-            } else {
-                format!("{} · {}", self.status, t("sftp.dnd_hint"))
-            });
+        let status = (self.error || !self.status.is_empty()).then(|| {
+            div()
+                .pt_2()
+                .pb_1()
+                .flex_shrink_0()
+                .text_size(px(fs_small()))
+                .text_color(if self.error {
+                    c(th.error)
+                } else {
+                    c(th.overlay1)
+                })
+                .child(self.status.clone())
+        });
         let ctx = self
             .ctx_menu
             .as_ref()
@@ -4052,7 +4111,9 @@ impl Render for SftpView {
         let blank = self.blank_menu_el(cx);
         let conflict = self.conflict_bar(cx);
         self.frame()
-            .child(self.page_head(t("ui.sftp_files"), cx))
+            .when(self.follow_src.is_some(), |d| {
+                d.child(self.page_head(t("ui.sftp_files"), cx))
+            })
             .children(ctx)
             .children(ops)
             .children(blank)
@@ -4061,8 +4122,8 @@ impl Render for SftpView {
             .children(conflict)
             .children(sync)
             .child(body)
-            .child(div().pt_3().flex_shrink_0().child(self.queue_view(cx)))
-            .child(status.flex_shrink_0())
+            .child(div().pt_2().flex_shrink_0().child(self.queue_view(cx)))
+            .children(status)
     }
 }
 

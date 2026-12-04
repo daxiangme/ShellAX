@@ -2547,11 +2547,23 @@ impl DbView {
             });
             row = row.child(div().w(px(6.)));
             if self.sub == Sub::Data {
+                let can_edit = self.edit_block(cx).is_none();
                 row = row
                     .child(
                         Self::toolbar_btn("dbv-refresh", IconName::RefreshCw, None, "")
                             .on_click(cx.listener(|v, _, _w, cx| v.guarded(Next::Reload, cx))),
                     )
+                    .when(can_edit, |row| {
+                        row.child(
+                            Self::toolbar_btn(
+                                "dbv-add-row-top",
+                                IconName::Plus,
+                                Some(t("db.add_row").into()),
+                                "",
+                            )
+                            .on_click(cx.listener(|v, _, w, cx| v.add_row(w, cx))),
+                        )
+                    })
                     .child(div().flex_1());
                 let mut f = ui::toolbar().child(
                     div()
@@ -2840,11 +2852,14 @@ impl DbView {
         }
     }
 
-    /// Cell editor and staging actions under the table toolbar.
-    fn edit_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Cell editor and staging actions under the table toolbar (appears on demand when a cell is selected or edits are staged).
+    fn edit_bar(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let th = cur();
         let block = self.edit_block(cx);
         let pending = self.grid.read(cx).delegate().pending();
+        if self.sel.is_none() && pending == 0 && self.edit_note.is_none() {
+            return None;
+        }
         let col_name = self.sel.and_then(|(_, col)| {
             self.grid
                 .read(cx)
@@ -2935,12 +2950,14 @@ impl DbView {
                 .flex_shrink_0()
                 .my(px(ui::SP_1))
         });
-        div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .child(row)
-            .children(note)
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .child(row)
+                .children(note),
+        )
     }
 
     fn table_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4148,7 +4165,7 @@ impl Render for DbView {
                         .min_h_0()
                         .flex()
                         .flex_col()
-                        .child(self.edit_bar(cx))
+                        .children(self.edit_bar(cx))
                         .child(
                             div()
                                 .flex_1()

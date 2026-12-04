@@ -593,7 +593,7 @@ pub fn row_actions(group: impl Into<SharedString>) -> Div {
         .group_hover(group, |s| s.visible())
 }
 
-/// Standard button. `kind`: 0 = secondary, 1 = primary, 2 = danger, 3 = ghost.
+/// Standard button. `kind`: 0 = secondary, 1 = primary, 2 = danger, 3 = ghost, 4 = tinted accent.
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: u8) -> Stateful<Div> {
     button_base(id, label, kind, H_DEFAULT, SP_3, fs_body(), true)
 }
@@ -646,6 +646,11 @@ fn button_base(
             c(th.subtext),
             gpui::transparent_black(),
         ),
+        4 => (
+            crate::theme::accent_bg(),
+            c(th.accent),
+            crate::theme::active_border(),
+        ),
         _ => (
             crate::theme::elevated_surface(),
             c(th.text),
@@ -678,6 +683,9 @@ fn button_base(
                     .bg(c(cur().error).opacity(0.19))
                     .border_color(c(cur().error).opacity(0.45)),
                 3 => s.bg(hover_bg()).text_color(c(cur().text)),
+                4 => s
+                    .bg(c(cur().accent).opacity(0.22))
+                    .border_color(c(cur().accent).opacity(0.50)),
                 _ => s
                     .bg(hover_bg())
                     .border_color(crate::theme::control_border()),
@@ -686,6 +694,7 @@ fn button_base(
                 1 => s.opacity(0.82),
                 2 => s.bg(c(cur().error).opacity(0.26)),
                 3 => s.bg(selected_bg()),
+                4 => s.bg(c(cur().accent).opacity(0.28)),
                 _ => s.bg(selected_bg()),
             });
     } else {

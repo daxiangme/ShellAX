@@ -647,8 +647,16 @@ impl HostToolsView {
             );
             for (i, p) in hosttools::parse_ps(out).into_iter().take(10).enumerate() {
                 let pid = p.pid;
+                let gid = SharedString::from(format!("ht-ps-{i}"));
                 d = d.child(
                     div()
+                        .id(("ht-ps-row", i))
+                        .group(gid.clone())
+                        .h(px(ui::H_COMPACT))
+                        .px(px(4.))
+                        .mx(px(-4.))
+                        .rounded(px(ui::R_SM))
+                        .hover(|s| s.bg(crate::theme::hover_bg()))
                         .flex()
                         .items_center()
                         .gap_2()
@@ -672,18 +680,29 @@ impl HostToolsView {
                         )
                         .child(div().w(px(40.)).child(format!("{:.1}", p.cpu)))
                         .child(div().w(px(40.)).child(format!("{:.1}", p.mem)))
-                        .child(div().w(px(36.)).when(
-                            !(cfg!(windows) && self.target.is_none()),
-                            |d| {
-                                d.child(
-                                    ui::button_sm(("ht-kill", i), t("hosttools.kill"), 2).on_click(
-                                        cx.listener(move |v, _, _, cx| {
-                                            v.act(Action::Kill { pid, force: false }, cx)
-                                        }),
-                                    ),
-                                )
-                            },
-                        )),
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .flex()
+                                .justify_end()
+                                .when(!(cfg!(windows) && self.target.is_none()), |d| {
+                                    d.child(ui::row_actions(gid).child(
+                                        ui::icon_button_state(
+                                            ("ht-kill", i),
+                                            IconName::X,
+                                            ui::IconBtn::Sm,
+                                            t("hosttools.kill"),
+                                            false,
+                                            true,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |v, _, _, cx| {
+                                                v.act(Action::Kill { pid, force: false }, cx)
+                                            }),
+                                        ),
+                                    ))
+                                }),
+                        ),
                 );
             }
             v.push(d.into_any_element());

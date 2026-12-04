@@ -1107,19 +1107,34 @@ pub fn glass_edge() -> Option<gpui::Hsla> {
         gpui::black().opacity(0.055)
     })
 }
+/// 卡片级微阴影：实色与液态玻璃模式均提供克制的物理抬升层次（L1 岛浮于 L0 外框之上）。
+pub fn island_shadow() -> Vec<gpui::BoxShadow> {
+    let dark = cur().appearance == Appearance::Dark;
+    if glass_enabled() {
+        vec![gpui::BoxShadow {
+            color: gpui::black().opacity(if dark { 0.14 } else { 0.035 }),
+            offset: gpui::point(gpui::px(0.), gpui::px(1.)),
+            blur_radius: gpui::px(6.),
+            spread_radius: gpui::px(0.),
+            inset: false,
+        }]
+    } else {
+        vec![gpui::BoxShadow {
+            color: gpui::black().opacity(if dark { 0.22 } else { 0.045 }),
+            offset: gpui::point(gpui::px(0.), gpui::px(1.)),
+            blur_radius: gpui::px(3.),
+            spread_radius: gpui::px(0.),
+            inset: false,
+        }]
+    }
+}
 /// 液态玻璃卡片的微阴影；关闭半透明时返回 `None`。
+#[allow(dead_code)]
 pub fn glass_island_shadow() -> Option<Vec<gpui::BoxShadow>> {
     if !glass_enabled() {
         return None;
     }
-    let dark = cur().appearance == Appearance::Dark;
-    Some(vec![gpui::BoxShadow {
-        color: gpui::black().opacity(if dark { 0.10 } else { 0.025 }),
-        offset: gpui::point(gpui::px(0.), gpui::px(1.)),
-        blur_radius: gpui::px(6.),
-        spread_radius: gpui::px(0.),
-        inset: false,
-    }])
+    Some(island_shadow())
 }
 /// 卡片内底栏（如 Agent 底部状态栏、终端路径栏）：使用轻柔过渡色，不形成突兀深黑条或灰条。
 pub fn bar_bg() -> gpui::Hsla {

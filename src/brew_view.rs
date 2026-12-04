@@ -670,8 +670,52 @@ impl BrewView {
             } else {
                 t("brew.casks")
             };
+            let row_gid = SharedString::from(format!("brew-rg-{}", p.id));
+            let ver_el: gpui::AnyElement = if up && !p.latest.is_empty() && p.latest != p.installed {
+                div()
+                    .w(px(168.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .font_family(ui::mono_family())
+                    .text_size(px(ui::fs_mono()))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(c(th.subtext))
+                            .child(p.installed.clone()),
+                    )
+                    .child(div().flex_shrink_0().text_color(c(th.overlay0)).child("→"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(th.text))
+                            .child(p.latest.clone()),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(168.))
+                    .flex_shrink_0()
+                    .child(
+                        ui::row_meta(ver)
+                            .font_family(ui::mono_family())
+                            .text_color(c(th.subtext)),
+                    )
+                    .into_any_element()
+            };
             let mut row = div()
                 .id(SharedString::from(format!("brew-row-{}", p.id)))
+                .group(row_gid.clone())
                 .min_h(px(ui::row_h()))
                 .px(px(ui::SP_3))
                 .flex()
@@ -691,32 +735,30 @@ impl BrewView {
                         .flex_shrink_0()
                         .child(ui::row_meta(kind.to_string())),
                 )
-                .child(
-                    div()
-                        .w(px(168.))
-                        .flex_shrink_0()
-                        .child(
-                            ui::row_meta(ver)
-                                .font_family(ui::mono_family())
-                                .text_color(if up { c(th.warning) } else { c(th.subtext) }),
-                        ),
-                );
+                .child(ver_el);
             if up {
                 let bid = SharedString::from(format!("brew-up-{}", p.id));
-                row = row.child(div().w(px(76.)).flex_shrink_0().flex().justify_end().child(
-                    ui::button_sm(bid, t("brew.upgrade"), 1).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.act(
-                                Op::Upgrade {
-                                    name: cmd.clone(),
-                                    cask,
+                row = row.child(
+                    div()
+                        .w(px(76.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .child(ui::row_actions(row_gid).child(
+                            ui::button_sm(bid, t("brew.upgrade"), 4).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.act(
+                                        Op::Upgrade {
+                                            name: cmd.clone(),
+                                            cask,
+                                        },
+                                        cx,
+                                    );
                                 },
-                                cx,
-                            );
-                        },
-                    )),
-                ));
+                            )),
+                        )),
+                );
             } else {
                 row = row.child(div().w(px(76.)).flex_shrink_0());
             }
