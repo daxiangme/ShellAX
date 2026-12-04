@@ -1444,34 +1444,9 @@ impl Root {
             }))
     }
 
-    /// Session tools sit beside the terminal, not in the host list.
+    /// Session tools sit beside the workspace, scoped per module by `Tool::profile()`.
     pub(crate) fn tool_rail(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let th = cur();
-        // Left activity strip owns the modules (terminal, SFTP, database, Redis, Docker, ports);
-        // this right strip holds the tool windows that work on the focused session.
-        let _ = th;
-        let items: [(Action, &str, IconName); 8] = [
-            (Action::OpenAi, "AI / Agent", IconName::Bot),
-            (
-                Action::OpenHostTools,
-                t("hosttools.title"),
-                IconName::Monitor,
-            ),
-            (Action::OpenSnippets, t("lib.snippets"), IconName::Code),
-            (Action::OpenHistory, t("lib.history"), IconName::Clock),
-            (Action::OpenDirectory, t("dir.title"), IconName::Folder),
-            (Action::OpenMcp, t("mcp.title"), IconName::Waypoints),
-            (
-                Action::CommandPalette,
-                t("ui.command_palette"),
-                IconName::Command,
-            ),
-            (
-                Action::OpenAbout,
-                t("ui.help_about"),
-                IconName::CircleQuestionMark,
-            ),
-        ];
+        let profile = self.tool.profile();
         let n_agents = self
             .tabs
             .iter()
@@ -1493,17 +1468,14 @@ impl Root {
             .pt(px(4.))
             .pb(px(8.))
             .gap(px(4.));
-        for (i, (a, label, ic)) in items.into_iter().enumerate() {
-            let tip = action_tip(label, &a.binding());
-            let active = self.dock_is(a);
+        for (i, card) in profile.rail.iter().copied().enumerate() {
+            let a = card.action();
+            let tip = action_tip(card.label(), &a.binding());
+            let active = self.dock_open_flag(card.dock_id());
+            let badge = (card == crate::activity::DockCard::Ai && n_agents > 0)
+                || (card == crate::activity::DockCard::Mcp && mcp_live);
             let btn = self
-                .strip_btn(
-                    ("rail", i),
-                    ic,
-                    tip,
-                    active,
-                    (a == Action::OpenAi && n_agents > 0) || (a == Action::OpenMcp && mcp_live),
-                )
+                .strip_btn(("rail", i), card.icon(), tip, active, badge)
                 .on_click(cx.listener(move |this, _, w, cx| this.run(a, w, cx)));
             rail = rail.child(btn);
         }
@@ -1516,8 +1488,8 @@ impl Root {
                 .bg(crate::theme::divider()),
         );
         let busy = self.transfers_active(cx);
-        rail = rail
-            .child(
+        if profile.show_transfers || busy {
+            rail = rail.child(
                 self.strip_btn(
                     "rail-transfers",
                     IconName::ArrowDownUp,
@@ -1528,18 +1500,20 @@ impl Root {
                 .on_click(cx.listener(|this, _, _w, cx| {
                     this.toggle_bottom(Some(crate::activity::Bottom::Transfers), cx)
                 })),
+            );
+        }
+        rail = rail.child(
+            self.strip_btn(
+                "rail-audit",
+                IconName::ScrollText,
+                action_tip(t("ui.audit_log"), &Action::OpenAudit.binding()),
+                false,
+                false,
             )
-            .child(
-                self.strip_btn(
-                    "rail-audit",
-                    IconName::ScrollText,
-                    action_tip(t("ui.audit_log"), &Action::OpenAudit.binding()),
-                    false,
-                    false,
-                )
-                .on_click(cx.listener(|this, _, w, cx| this.run(Action::OpenAudit, w, cx))),
-            )
-            .child(
+            .on_click(cx.listener(|this, _, w, cx| this.run(Action::OpenAudit, w, cx))),
+        );
+        if profile.show_save_place {
+            rail = rail.child(
                 self.strip_btn(
                     "rail-save",
                     IconName::FolderPlus,
@@ -1548,17 +1522,18 @@ impl Root {
                     false,
                 )
                 .on_click(cx.listener(|this, _, w, cx| this.save_current_place(w, cx))),
-            )
-            .child(
-                self.strip_btn(
-                    "rail-hide",
-                    IconName::ChevronRight,
-                    action_tip(t("ui.toggle_right_rail"), &Action::ToggleRightRail.binding()),
-                    false,
-                    false,
-                )
-                .on_click(cx.listener(|this, _, w, cx| this.run(Action::ToggleRightRail, w, cx))),
             );
+        }
+        rail = rail.child(
+            self.strip_btn(
+                "rail-hide",
+                IconName::ChevronRight,
+                action_tip(t("ui.toggle_right_rail"), &Action::ToggleRightRail.binding()),
+                false,
+                false,
+            )
+            .on_click(cx.listener(|this, _, w, cx| this.run(Action::ToggleRightRail, w, cx))),
+        );
         rail
     }
 

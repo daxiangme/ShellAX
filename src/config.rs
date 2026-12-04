@@ -2,6 +2,7 @@
 //! Every key is optional; missing keys take the defaults below. The settings page edits
 //! a copy and writes the whole file back (comments in a hand-edited file are not kept).
 //! Generic access by dotted path ("terminal.copy_on_select") goes through toml::Value.
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -827,6 +828,15 @@ pub struct Sidebar {
     /// 右侧栏中折叠为标题行的卡片 id。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dock_min: Vec<String>,
+    /// 按模块记忆的右侧栏已打开卡片（键为 `Tool::id()`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dock_open_by_tool: BTreeMap<String, Vec<String>>,
+    /// 按模块记忆的右侧栏已折叠卡片（键为 `Tool::id()`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dock_min_by_tool: BTreeMap<String, Vec<String>>,
+    /// 是否在导航型模块（Agent、Homebrew、工具箱、端口）中强制显示顶部标签。
+    #[serde(default)]
+    pub show_nav_tabs: bool,
     /// 两张卡片展开时上方卡片占的高度比例（0.15–0.85）。
     pub dock_split: f32,
     /// 工具箱里输入与输出两个大文本区的分配比例（输入占的份额，0.2–0.8），所有工具共用一个值。
@@ -851,6 +861,9 @@ impl Default for Sidebar {
             dock_multi: true,
             dock_open: vec![],
             dock_min: vec![],
+            dock_open_by_tool: BTreeMap::new(),
+            dock_min_by_tool: BTreeMap::new(),
+            show_nav_tabs: false,
             dock_split: 0.5,
             tools_split: 0.5,
         }
@@ -860,6 +873,24 @@ impl Sidebar {
     /** left tool window starts collapsed */
     pub fn collapsed_panel(&self) -> bool {
         self.panel_hidden
+    }
+
+    /// Resolve the remembered `(open, minimized)` right-dock card IDs for a given module.
+    /// Falls back to legacy `dock_open`/`dock_min` for `hosts`, or `default_dock` on first visit.
+    pub fn docks_for(&self, tool_id: &str, default_dock: Option<&str>) -> (Vec<String>, Vec<String>) {
+        if let Some(open) = self.dock_open_by_tool.get(tool_id) {
+            let min = self
+                .dock_min_by_tool
+                .get(tool_id)
+                .cloned()
+                .unwrap_or_default();
+            return (open.clone(), min);
+        }
+        if tool_id == "hosts" {
+            return (self.dock_open.clone(), self.dock_min.clone());
+        }
+        let open = default_dock.into_iter().map(String::from).collect();
+        (open, vec![])
     }
 }
 /// Default bottom tool window height.
@@ -1812,6 +1843,34 @@ mod tests {
         assert!(!s.cwd_bar_visible());
         assert!(!s.statusbar_visible());
         assert!(!s.pane_actions_visible());
+    }
+    #[test]
+    fn per_module_dock_persistence_and_fallback() {
+        let mut s = Settings::default();
+        s.sidebar.dock_open = vec!["ai-dock".into()];
+        // hosts falls back to legacy dock_open until explicitly stored per-tool
+        assert_eq!(
+            s.sidebar.docks_for("hosts", None),
+            (vec!["ai-dock".into()], vec![])
+        );
+        // agents receives its default_dock on first visit
+        assert_eq!(
+            s.sidebar.docks_for("agents", Some("agent-hist-dock")),
+            (vec!["agent-hist-dock".into()], vec![])
+        );
+        // explicitly closing agents docks persists an empty list and suppresses default_dock
+        s.sidebar.dock_open_by_tool.insert("agents".into(), vec![]);
+        assert_eq!(
+            s.sidebar.docks_for("agents", Some("agent-hist-dock")),
+            (vec![], vec![])
+        );
+        // round-trip TOML preserves empty per-tool list
+        let text = toml::to_string_pretty(&s).unwrap();
+        let parsed = Settings::parse(&text).unwrap();
+        assert_eq!(
+            parsed.sidebar.docks_for("agents", Some("agent-hist-dock")),
+            (vec![], vec![])
+        );
     }
     #[test]
     fn db_assets_share_groups() {

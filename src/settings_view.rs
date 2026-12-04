@@ -694,6 +694,12 @@ impl SettingsView {
             ),
             r(
                 Appearance,
+                t("ag.show_tabs_opt"),
+                t("ag.show_tabs_desc"),
+                Ctl::Toggle("sidebar.show_nav_tabs"),
+            ),
+            r(
+                Appearance,
                 t("ui.terminal_font"),
                 t("ui.primary_font_monospace"),
                 Ctl::Font("font.family"),

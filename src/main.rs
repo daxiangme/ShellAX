@@ -411,9 +411,13 @@ pub(crate) struct Root {
     tag_filter: Vec<String>,
     /// live sidebar width (px); saved to sidebar.width when a resize drag ends
     sb_width: f32,
-    /// 右侧栏卡片：主机工具、AI、常用命令、历史命令、目录；由 `sidebar.dock_multi` 决定可否同时展开（默认可以）。
+    /// 右侧栏卡片：主机工具、AI、常用命令、历史命令、Agent 历史会话、目录；由 `sidebar.dock_multi` 决定可否同时展开（默认可以）。
     dock_snip: bool,
     dock_hist: bool,
+    /// Agent 模块右侧「历史会话」卡片。
+    dock_agent_hist: bool,
+    /// 当前右侧栏状态所属的模块（切换模块时自动按模块恢复对应卡片）。
+    dock_tool_loaded: Option<activity::Tool>,
     /// 目录卡片：浏览当前选中终端的工作目录。
     dock_dir: bool,
     /// Database MCP card.
@@ -907,7 +911,13 @@ impl Root {
             actions::Action::OpenAi => self.dock_ai,
             actions::Action::OpenHostTools => self.dock_host.is_some(),
             actions::Action::OpenSnippets => self.dock_snip,
-            actions::Action::OpenHistory => self.dock_hist,
+            actions::Action::OpenHistory => {
+                if self.tool == activity::Tool::Agents {
+                    self.dock_agent_hist
+                } else {
+                    self.dock_hist
+                }
+            }
             actions::Action::OpenDirectory => self.dock_dir,
             actions::Action::OpenMcp => self.dock_mcp,
             _ => false,
@@ -915,8 +925,9 @@ impl Root {
     }
 
     /// 右侧栏卡片是否已打开。
-    fn dock_open_flag(&self, id: &str) -> bool {
+    pub(crate) fn dock_open_flag(&self, id: &str) -> bool {
         match id {
+            "agent-hist-dock" => self.dock_agent_hist,
             "ai-dock" => self.dock_ai,
             "host-dock" => self.dock_host.is_some(),
             "snip-dock" => self.dock_snip,
@@ -930,6 +941,7 @@ impl Root {
     /// 不带动画地关闭一张右侧栏卡片（只清状态，不移焦点）。
     fn close_dock_now(&mut self, id: &str) {
         match id {
+            "agent-hist-dock" => self.dock_agent_hist = false,
             "ai-dock" => {
                 self.dock_ai = false;
                 chat_view::set_dock_open(false);
@@ -984,8 +996,9 @@ impl Root {
         cx.notify();
     }
 
-    /// 把右侧栏已打开卡片、折叠状态保存到配置。
+    /// 把当前模块的右侧栏已打开卡片、折叠状态保存到配置（按模块隔离记忆）。
     pub(crate) fn save_docks(&mut self) {
+        let tool_id = self.tool.id().to_string();
         let open: Vec<String> = self.dock_order.iter().map(|s| s.to_string()).collect();
         let mut min: Vec<String> = self
             .dock_min
@@ -995,10 +1008,21 @@ impl Root {
             .collect();
         min.sort();
         let sb = &config::get().sidebar;
-        if sb.dock_open != open || sb.dock_min != min {
+        let same_map = sb.dock_open_by_tool.get(&tool_id) == Some(&open)
+            && sb.dock_min_by_tool.get(&tool_id).cloned().unwrap_or_default() == min;
+        let same_legacy = tool_id != "hosts" || (sb.dock_open == open && sb.dock_min == min);
+        if !same_map || !same_legacy {
             let _ = config::update(|s| {
-                s.sidebar.dock_open = open;
-                s.sidebar.dock_min = min;
+                s.sidebar.dock_open_by_tool.insert(tool_id.clone(), open.clone());
+                if min.is_empty() {
+                    s.sidebar.dock_min_by_tool.remove(&tool_id);
+                } else {
+                    s.sidebar.dock_min_by_tool.insert(tool_id.clone(), min.clone());
+                }
+                if tool_id == "hosts" {
+                    s.sidebar.dock_open = open;
+                    s.sidebar.dock_min = min;
+                }
             });
         }
     }
@@ -1021,6 +1045,10 @@ impl Root {
             }
             return;
         }
+        if which == SideDock::History && self.tool == activity::Tool::Agents {
+            self.toggle_agent_history_dock(window, cx);
+            return;
+        }
         let (flag, id) = if which == SideDock::Snippets {
             (self.dock_snip, "snip-dock")
         } else {
@@ -1036,6 +1064,16 @@ impl Root {
             self.dock_hist = true
         }
         self.open_dock_exclusive(id);
+        cx.notify();
+    }
+    pub(crate) fn toggle_agent_history_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock_agent_hist {
+            self.close_dock("agent-hist-dock", window, cx);
+            return;
+        }
+        self.ensure_agent_hub_started(cx);
+        self.dock_agent_hist = true;
+        self.open_dock_exclusive("agent-hist-dock");
         cx.notify();
     }
     pub(crate) fn close_dock(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1071,6 +1109,7 @@ impl Root {
                         r.dock_reveal = None;
                         r.dock_shown = false;
                         r.dock_close_ids.clear();
+                        r.dock_agent_hist = false;
                         r.dock_ai = false;
                         chat_view::set_dock_open(false);
                         r.dock_host = None;
@@ -1198,7 +1237,7 @@ impl Root {
         }
         dir_view::build_feed(&snaps, self.dir_pick, self.active_dir_key(cx))
     }
-    fn open_dir_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_dir_dock_silent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dir_pick = self.active_dir_key(cx);
         *self.dir_feed.borrow_mut() = self.dir_feed_now(cx);
         let (rt, pr, feed) = (
@@ -1227,6 +1266,9 @@ impl Root {
         );
         self.dir_view = Some(v);
         self.dock_dir = true;
+    }
+    fn open_dir_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dir_dock_silent(window, cx);
         self.open_dock_exclusive("dir-dock");
         cx.notify();
     }
@@ -1237,51 +1279,83 @@ impl Root {
         }
         self.open_dir_dock(window, cx);
     }
-    /// 启动时按配置恢复右侧栏卡片（单卡片模式只恢复最后一张），不播放滑入动画。
+    /// 启动时按当前模块配置恢复右侧栏卡片（单卡片模式只恢复最后一张），不播放滑入动画。
     fn restore_docks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_docks_for_tool(window, cx);
+    }
+
+    /// 切换模块或首次加载时，按当前模块的记忆状态同步右侧栏卡片（不串卡片、不播放误动画）。
+    pub(crate) fn sync_docks_for_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tool = self.tool;
+        self.dock_tool_loaded = Some(tool);
+        self.dock_reveal = None;
+        self.dock_close_ids.clear();
+        self.dock_tween.clear();
+        for id in panels::DOCK_IDS {
+            self.close_dock_now(id);
+        }
+        self.dock_min.clear();
+
         let sb = config::get().sidebar.clone();
+        let (saved_open, saved_min) = sb.docks_for(tool.id(), tool.profile().default_dock);
         let mut ids: Vec<&'static str> = panels::DOCK_IDS
             .into_iter()
-            .filter(|id| sb.dock_open.iter().any(|x| x == id))
+            .filter(|id| saved_open.iter().any(|x| x == id))
             .collect();
-        ids.sort_by_key(|id| sb.dock_open.iter().position(|x| x == id));
+        ids.sort_by_key(|id| saved_open.iter().position(|x| x == id));
         if !sb.dock_multi && ids.len() > 1 {
             ids = vec![*ids.last().unwrap()];
         }
-        if ids.is_empty() {
-            return;
-        }
-        for id in &ids {
-            match *id {
-                "host-dock" => self.open_host_dock(window, cx),
+        for &id in &ids {
+            match id {
+                "agent-hist-dock" => {
+                    self.ensure_agent_hub_started(cx);
+                    self.dock_agent_hist = true;
+                }
+                "host-dock" => {
+                    let tg = self
+                        .focused_pane(window, cx)
+                        .and_then(|p| match &p.read(cx).spec {
+                            Spec::Ssh(t) => Some(t.clone()),
+                            _ => None,
+                        });
+                    let (rt, pr) = (self.rt.handle().clone(), self.prompts.clone());
+                    let v = cx.new(|cx| host_tools_view::HostToolsView::new(tg, rt, pr, cx));
+                    self._subs.push(cx.subscribe_in(
+                        &v,
+                        window,
+                        |this, _, _ev: &host_tools_view::HostToolsEvent, w, cx| {
+                            this.close_dock("host-dock", w, cx)
+                        },
+                    ));
+                    self.dock_host = Some(v);
+                }
                 "ai-dock" => {
-                    self.open_chat(window, cx);
+                    let v = self.ensure_chat(window, cx);
+                    v.update(cx, |c, _| c.docked = true);
+                    self.dock_ai = true;
+                    chat_view::set_dock_open(true);
                 }
-                "snip-dock" => {
-                    self.dock_snip = true;
-                    self.open_dock_exclusive("snip-dock");
+                "snip-dock" => self.dock_snip = true,
+                "hist-dock" => self.dock_hist = true,
+                "dir-dock" => {
+                    self.open_dir_dock_silent(window, cx);
                 }
-                "hist-dock" => {
-                    self.dock_hist = true;
-                    self.open_dock_exclusive("hist-dock");
-                }
-                "dir-dock" => self.open_dir_dock(window, cx),
                 "mcp-dock" => {
                     self.dock_mcp = true;
                     self.mcp_sync_token();
-                    self.open_dock_exclusive("mcp-dock");
                 }
                 _ => {}
             }
+            self.dock_order.push(id);
         }
-        for id in &ids {
-            if sb.dock_min.iter().any(|x| x == id) {
+        for &id in &ids {
+            if saved_min.iter().any(|x| x == id) {
                 self.dock_min.insert(id);
             }
         }
-        self.dock_shown = true;
+        self.dock_shown = !ids.is_empty();
         self.dock_seen = ids.iter().copied().collect();
-        self.save_docks();
     }
     fn open_pane(
         &mut self,
@@ -1753,13 +1827,12 @@ impl Root {
             })
             .or_else(|| self.default_target.clone())
     }
-    pub(crate) fn open_chat(
+    fn ensure_chat(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<chat_view::ChatView> {
-        let src = self.focused_pane(window, cx).map(|p| p.downgrade());
-        let v = match &self.chat_view {
+        match &self.chat_view {
             Some(v) => v.clone(),
             None => {
                 let backend = self.mcp.backend.clone();
@@ -1806,7 +1879,16 @@ impl Root {
                 self.chat_view = Some(v.clone());
                 v
             }
-        };
+        }
+    }
+
+    pub(crate) fn open_chat(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<chat_view::ChatView> {
+        let src = self.focused_pane(window, cx).map(|p| p.downgrade());
+        let v = self.ensure_chat(window, cx);
         v.update(cx, |c, cx| {
             c.docked = true;
             if src.is_some() {
@@ -4756,6 +4838,9 @@ pub(crate) fn state_color(st: AgentState, th: &Theme) -> Hsla {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_workspace(cx);
+        if self.dock_tool_loaded != Some(self.tool) {
+            self.sync_docks_for_tool(window, cx);
+        }
         ui::prime_text_lift(window, ui::fs_small());
         // live language switch: refresh placeholders of long-lived inputs
         let lang = ssh_term_proto::i18n::current() as u8;
@@ -7092,6 +7177,8 @@ fn open_main(
                     sb_width: config::get().sidebar.width.clamp(180.0, 480.0),
                     dock_snip: false,
                     dock_hist: false,
+                    dock_agent_hist: false,
+                    dock_tool_loaded: None,
                     dock_dir: false,
                     dock_mcp: false,
                     mcp,

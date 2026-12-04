@@ -108,6 +108,155 @@ impl Tool {
     pub fn from_action(a: Action) -> Option<Tool> {
         Self::strip().into_iter().find(|t| t.action() == a)
     }
+
+    /// Per-module layout profile: distinguishes document-style modules (tabs always visible)
+    /// from navigator-style modules (left list acts as navigation, top tabs hidden while open)
+    /// and scopes the right tool rail to cards relevant to the active module.
+    pub fn profile(self) -> LayoutProfile {
+        use DockCard as D;
+        match self {
+            Tool::Hosts => LayoutProfile {
+                tabs: TabMode::Always,
+                rail: &[D::Ai, D::HostTools, D::Snippets, D::History, D::Directory],
+                show_transfers: true,
+                show_save_place: true,
+                default_dock: None,
+            },
+            Tool::Agents => LayoutProfile {
+                tabs: TabMode::HiddenWhenSidebarOpen,
+                rail: &[D::AgentHistory, D::Snippets, D::Directory],
+                show_transfers: false,
+                show_save_place: false,
+                default_dock: Some("agent-hist-dock"),
+            },
+            Tool::Sftp => LayoutProfile {
+                tabs: TabMode::Always,
+                rail: &[D::Directory, D::Snippets],
+                show_transfers: true,
+                show_save_place: true,
+                default_dock: None,
+            },
+            Tool::Database => LayoutProfile {
+                tabs: TabMode::Always,
+                rail: &[D::Mcp, D::Snippets, D::History, D::Ai],
+                show_transfers: false,
+                show_save_place: false,
+                default_dock: None,
+            },
+            Tool::Redis => LayoutProfile {
+                tabs: TabMode::Always,
+                rail: &[D::Snippets, D::History, D::Ai],
+                show_transfers: false,
+                show_save_place: false,
+                default_dock: None,
+            },
+            Tool::Docker => LayoutProfile {
+                tabs: TabMode::Always,
+                rail: &[D::Snippets, D::History, D::Ai],
+                show_transfers: false,
+                show_save_place: false,
+                default_dock: None,
+            },
+            Tool::Brew => LayoutProfile {
+                tabs: TabMode::HiddenWhenSidebarOpen,
+                rail: &[D::Ai, D::Snippets],
+                show_transfers: false,
+                show_save_place: false,
+                default_dock: None,
+            },
+            Tool::Ports => LayoutProfile {
+                tabs: TabMode::HiddenWhenSidebarOpen,
+                rail: &[D::HostTools, D::Ai],
+                show_transfers: false,
+                show_save_place: false,
+                default_dock: None,
+            },
+            Tool::Tools => LayoutProfile {
+                tabs: TabMode::HiddenWhenSidebarOpen,
+                rail: &[D::Ai],
+                show_transfers: false,
+                show_save_place: false,
+                default_dock: None,
+            },
+        }
+    }
+}
+
+/// How the titlebar tab strip behaves for a module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabMode {
+    /// Document-style workspaces (Terminal, SFTP, DB, Redis, Docker): always display top tabs.
+    Always,
+    /// Navigator-style workspaces (Agent, Homebrew, Tools, Ports): hide top tabs while the left
+    /// navigation sidebar is visible, automatically falling back to top tabs when collapsed.
+    HiddenWhenSidebarOpen,
+}
+
+/// Right-hand contextual dock cards shown on the tool rail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockCard {
+    Ai,
+    HostTools,
+    Snippets,
+    History,
+    AgentHistory,
+    Directory,
+    Mcp,
+}
+
+impl DockCard {
+    pub fn dock_id(self) -> &'static str {
+        match self {
+            DockCard::Ai => "ai-dock",
+            DockCard::HostTools => "host-dock",
+            DockCard::Snippets => "snip-dock",
+            DockCard::History => "hist-dock",
+            DockCard::AgentHistory => "agent-hist-dock",
+            DockCard::Directory => "dir-dock",
+            DockCard::Mcp => "mcp-dock",
+        }
+    }
+    pub fn action(self) -> Action {
+        match self {
+            DockCard::Ai => Action::OpenAi,
+            DockCard::HostTools => Action::OpenHostTools,
+            DockCard::Snippets => Action::OpenSnippets,
+            DockCard::History | DockCard::AgentHistory => Action::OpenHistory,
+            DockCard::Directory => Action::OpenDirectory,
+            DockCard::Mcp => Action::OpenMcp,
+        }
+    }
+    pub fn icon(self) -> IconName {
+        match self {
+            DockCard::Ai => IconName::Bot,
+            DockCard::HostTools => IconName::Monitor,
+            DockCard::Snippets => IconName::Code,
+            DockCard::History | DockCard::AgentHistory => IconName::Clock,
+            DockCard::Directory => IconName::Folder,
+            DockCard::Mcp => IconName::Waypoints,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            DockCard::Ai => "AI / Agent",
+            DockCard::HostTools => t("hosttools.title"),
+            DockCard::Snippets => t("lib.snippets"),
+            DockCard::History => t("lib.history"),
+            DockCard::AgentHistory => t("ag.history_dock_title"),
+            DockCard::Directory => t("dir.title"),
+            DockCard::Mcp => t("mcp.title"),
+        }
+    }
+}
+
+/// Per-module shell layout declaration.
+#[derive(Clone, Copy, Debug)]
+pub struct LayoutProfile {
+    pub tabs: TabMode,
+    pub rail: &'static [DockCard],
+    pub show_transfers: bool,
+    pub show_save_place: bool,
+    pub default_dock: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
