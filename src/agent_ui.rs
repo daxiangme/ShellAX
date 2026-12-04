@@ -45,6 +45,11 @@ pub(crate) enum AgentMenuTarget {
         has_worktree: bool,
         session_id: Option<String>,
     },
+    Project {
+        name: String,
+        cwd: String,
+        collapsed: bool,
+    },
 }
 
 pub(crate) struct NewTaskDialog {
@@ -249,6 +254,10 @@ pub(crate) struct AgentHub {
     pub collapsed_proj_groups: HashSet<(String, SessionGroupStatus)>,
     pub expanded_archived_projects: HashSet<String>,
     pub group_limits: HashMap<(String, SessionGroupStatus), usize>,
+    /// Per-project visible conversation limit in the unified Projects tree (`Show N More`).
+    pub project_limits: HashMap<String, usize>,
+    /// Whether the inline search box under the Projects header is expanded.
+    pub search_open: bool,
     pub archive: ArchiveState,
     pub kbd_active: bool,
     pub scroll: ScrollHandle,
@@ -278,8 +287,6 @@ pub(crate) struct AgentHub {
     pub last_auto_scan: Option<std::time::Instant>,
     pub follow_up_scan_scheduled: bool,
     pub active_file_stamps: HashMap<PathBuf, (i64, u64)>,
-    /// Collapse state of the "Recent Projects" quick-launch section in the left live sidebar.
-    pub recent_projects_collapsed: bool,
     /// Right-dock "Session History" state (search, project scope, filters, inline preview, scroll).
     pub hist_search: Option<Entity<InputState>>,
     pub hist_scope_all: bool,
@@ -344,6 +351,8 @@ impl Default for AgentHub {
             collapsed_proj_groups: HashSet::new(),
             expanded_archived_projects: HashSet::new(),
             group_limits: HashMap::new(),
+            project_limits: HashMap::new(),
+            search_open: false,
             archive: ArchiveState::default(),
             kbd_active: false,
             scroll: ScrollHandle::new(),
@@ -372,7 +381,6 @@ impl Default for AgentHub {
             last_auto_scan: None,
             follow_up_scan_scheduled: false,
             active_file_stamps: HashMap::new(),
-            recent_projects_collapsed: false,
             hist_search: None,
             hist_scope_all: false,
             hist_include_archived: false,
@@ -495,14 +503,14 @@ pub(crate) fn abbreviate_home(path: &str) -> String {
 }
 
 pub(crate) fn agent_badge_color(agent_id: &str) -> Hsla {
-    let th = cur();
-    match agent_id {
-        "claude" => c(th.warning),
-        "codex" => c(th.success),
-        "gemini" | "antigravity" | "agy" => c(th.info),
-        "grok" => c(th.subtext),
-        "opencode" => c(th.accent),
-        _ => c(th.overlay1),
+    match agent_id.to_ascii_lowercase().as_str() {
+        "claude" => c(0xe07850),
+        "codex" => c(0x10a37f),
+        "antigravity" | "agy" => c(0x4285f4),
+        "gemini" => c(0x8b5cf6),
+        "grok" => c(0xfb923c),
+        "opencode" => c(0x818cf8),
+        _ => c(cur().overlay1),
     }
 }
 
@@ -932,23 +940,117 @@ fn working_pulse_dot(id: impl Into<gpui::ElementId>, color: Hsla) -> AnyElement 
         .into_any_element()
 }
 
-pub(crate) fn agent_mark_tile(agent_id: &str) -> AnyElement {
-    let col = agent_badge_color(agent_id);
-    let glyph: AnyElement = match crate::file_icon::agent_glyph_path(agent_id) {
-        Some(path) => ui::icon_svg(path, ui::IC_SM, col).into_any_element(),
-        None => icon(IconName::Terminal, ui::IC_SM, col).into_any_element(),
-    };
-    div()
-        .size(px(26.))
+fn working_dots_icon(id: impl Into<gpui::ElementId>, color: Hsla) -> AnyElement {
+    use gpui::AnimationExt as _;
+    let dot = |col: Hsla| div().size(px(3.)).rounded_full().bg(col);
+    let grid = div()
+        .size(px(9.))
         .flex_shrink_0()
-        .rounded(px(ui::R_MD))
-        .bg(col.opacity(0.13))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .justify_between()
+                .child(dot(color))
+                .child(dot(color.opacity(0.6))),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .justify_between()
+                .child(dot(color.opacity(0.6)))
+                .child(dot(color)),
+        );
+    if crate::motion::reduced() {
+        grid.into_any_element()
+    } else {
+        grid.with_animation(
+            id,
+            gpui::Animation::new(crate::motion::ms(crate::motion::BREATHE_MS))
+                .repeat()
+                .with_max_fps(24.0),
+            |d, t| {
+                let wave = 0.42 + 0.58 * (1.0 - (2.0 * t - 1.0).abs());
+                d.opacity(wave)
+            },
+        )
+        .into_any_element()
+    }
+}
+
+fn blocked_question_icon(id: impl Into<gpui::ElementId>, color: Hsla) -> AnyElement {
+    use gpui::AnimationExt as _;
+    let badge = div()
+        .size(px(15.))
+        .rounded_full()
+        .bg(color.opacity(0.18))
         .border_1()
-        .border_color(col.opacity(0.24))
+        .border_color(color.opacity(0.45))
         .flex()
         .items_center()
         .justify_center()
-        .child(glyph)
+        .child(ui::icon_svg("shellax/agents/question.svg", 11., color));
+    let ring: AnyElement = if crate::motion::reduced() {
+        div().into_any_element()
+    } else {
+        div()
+            .rounded_full()
+            .border_1()
+            .border_color(color)
+            .with_animation(
+                id,
+                gpui::Animation::new(crate::motion::ms(crate::motion::BREATHE_MS))
+                    .repeat()
+                    .with_max_fps(24.0),
+                |d, t| {
+                    let sz = 11. + 7. * t;
+                    d.size(px(sz)).opacity(0.68 * (1. - t))
+                },
+            )
+            .into_any_element()
+    };
+    div()
+        .relative()
+        .size(px(16.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(ring)
+        .child(div().absolute().child(badge))
+        .into_any_element()
+}
+
+fn done_unread_dot(color: Hsla) -> AnyElement {
+    div()
+        .size(px(12.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(color.opacity(0.20))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().size(px(6.)).rounded_full().bg(color))
+        .into_any_element()
+}
+
+pub(crate) fn agent_mark_tile(agent_id: &str) -> AnyElement {
+    let col = agent_badge_color(agent_id);
+    div()
+        .size(px(24.))
+        .flex_shrink_0()
+        .rounded(px(ui::R_MD))
+        .bg(col.opacity(0.11))
+        .border_1()
+        .border_color(col.opacity(0.20))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(crate::file_icon::agent_color_icon(agent_id, ui::IC_SM))
         .into_any_element()
 }
 
@@ -4429,6 +4531,7 @@ impl Root {
     }
 
     /// Count live Agent panes by agent id for the left sidebar filter dropdown.
+    #[allow(dead_code)]
     fn live_agent_filter_summary(&self, running: &[RunningRow]) -> (usize, Vec<(String, usize)>) {
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut total = 0usize;
@@ -4449,15 +4552,50 @@ impl Root {
         (total, out)
     }
 
-    /// Left tool window when `self.tool == Tool::Agents`: focused live-session navigator
-    /// (replaces top tabs). Historical sessions live in the right-hand `agent-hist-dock` card.
+    /// Left tool window when `self.tool == Tool::Agents`: unified Projects → Conversations tree
+    /// merging live panes and historical sessions with compact single-line rows, colorful brand
+    /// icons, per-project `Show N More` pagination, and hover project actions.
     pub(crate) fn agents_panel(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        const DEFAULT_PROJECT_VISIBLE: usize = 6;
         self.ensure_agent_hub_started(cx);
         let th = cur();
+
+        #[derive(Clone)]
+        enum NavTarget {
+            Live(Entity<TermView>),
+            History(SessionMeta),
+        }
+
+        struct UnifiedConvItem {
+            key: String,
+            title: String,
+            agent_id: Option<String>,
+            live_pane: Option<Entity<TermView>>,
+            live_tab: Option<usize>,
+            live_state: Option<AgentState>,
+            has_worktree: bool,
+            selected: bool,
+            meta: Option<SessionMeta>,
+            updated: i64,
+            age: String,
+            tip_text: String,
+            nav: NavTarget,
+        }
+
+        struct UnifiedProject {
+            name: String,
+            cwd: String,
+            has_attention: bool,
+            has_running: bool,
+            has_live: bool,
+            first_live_tab: usize,
+            most_recent: i64,
+            items: Vec<UnifiedConvItem>,
+        }
 
         if self.agent_hub.search.is_none() {
             let inp = cx.new(|cx| InputState::new(window, cx).placeholder(t("ag.search")));
@@ -4474,12 +4612,23 @@ impl Root {
                         let query = this.search_query_lower(cx);
                         let filter = this.agent_hub.filter.clone();
                         let live = this.collect_running_agent_rows(cx);
-                        let matches: Vec<RunningRow> = live
-                            .into_iter()
-                            .filter(|r| live_row_matches(r, &filter, &query))
-                            .collect();
-                        if let Some(row) = matches.get(this.agent_hub.selected_session_idx) {
+                        if let Some(row) = live.iter().find(|r| live_row_matches(r, &filter, &query))
+                        {
                             this.focus_pane_anywhere(&row.pane, w, cx);
+                            return;
+                        }
+                        if let Some(meta) = this
+                            .agent_hub
+                            .sessions
+                            .iter()
+                            .find(|m| {
+                                !this.is_meta_archived(m)
+                                    && (filter == "all" || m.agent == filter)
+                                    && m.matches_query(&query)
+                            })
+                            .cloned()
+                        {
+                            this.resume_history_session(&meta, false, w, cx);
                         }
                     }
                     _ => {}
@@ -4488,310 +4637,543 @@ impl Root {
             self.agent_hub.search = Some(inp);
         }
         let search_inp = self.agent_hub.search.clone().unwrap();
+        let query = self.search_query_lower(cx);
+        let cur_filter = self.agent_hub.filter.clone();
+        let filter_active = cur_filter != "all";
+        let search_visible = self.agent_hub.search_open || !query.is_empty();
 
-        // 1. Header bar
-        let header = ui::panel_header_with(
-            vec![
-                ui::icon_svg("shellax/agent.svg", ui::IC_SM, c(th.accent)).into_any_element(),
+        // 1. Top "New Task" pill bar (sleek, low-noise entry at top of sidebar)
+        let new_conv_bar = div()
+            .flex_shrink_0()
+            .px(px(ui::SP_2))
+            .pt(px(ui::SP_2))
+            .pb(px(ui::SP_1 + 2.))
+            .child(
                 div()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .text_size(px(ui::fs_body()))
-                    .line_height(px(ui::lh(ui::fs_body())))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(th.text))
-                    .child(t("ag.live_sessions"))
-                    .into_any_element(),
-            ],
-            vec![
-                ui::button_sm("ag-new-task", t("ag.new_short"), 1)
-                    .gap(px(ui::SP_1))
+                    .id("ag-new-task")
+                    .w_full()
+                    .h(px(30.))
+                    .px(px(ui::SP_2 + 2.))
+                    .rounded(px(ui::R_MD))
+                    .bg(crate::theme::sub_bg())
+                    .border_1()
+                    .border_color(crate::theme::divider())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(crate::theme::hover_bg()))
                     .tooltip(ui::tip(crate::sidebar::action_tip(
                         t("ag.new_task"),
                         &crate::actions::Action::NewAgentTask.binding(),
                     )))
+                    .flex()
+                    .items_center()
+                    .gap(px(ui::SP_2))
                     .on_click(cx.listener(|this, _, w, cx| this.open_new_task_dialog(w, cx)))
-                    .into_any_element(),
+                    .child(icon(IconName::Plus, ui::IC_XS, c(th.overlay1)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(ui::fs_body()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(th.text))
+                            .child(t("ag.new_task")),
+                    ),
+            );
+
+        // 2. Minimal "Projects" section header + lightweight right action icons
+        let mut proj_hdr_left = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(ui::SP_1 + 2.))
+            .child(
+                div()
+                    .text_size(px(ui::fs_small()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(th.overlay0))
+                    .child(t("ag.projects")),
+            );
+        if filter_active {
+            proj_hdr_left = proj_hdr_left.child(
+                div()
+                    .id("ag-filter-clear")
+                    .h(px(18.))
+                    .px(px(6.))
+                    .rounded(px(ui::R_SM))
+                    .bg(crate::theme::accent_bg())
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .tooltip(ui::tip(t("ag.filter_all")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.agent_hub.filter = "all".into();
+                        this.agent_hub.selected_session_idx = 0;
+                        cx.notify();
+                    }))
+                    .child(crate::file_icon::agent_color_icon(&cur_filter, 11.))
+                    .child(
+                        div()
+                            .text_size(px(ui::fs_caption()))
+                            .text_color(c(th.accent))
+                            .child(agent::display_name(&cur_filter).to_string()),
+                    )
+                    .child(icon(IconName::X, 10., c(th.accent))),
+            );
+        }
+
+        let search_inp_focus = search_inp.clone();
+        let proj_header = div()
+            .flex_shrink_0()
+            .h(px(28.))
+            .px(px(ui::SP_2 + 2.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(proj_hdr_left)
+            .child(
+                ui::icon_button(
+                    "ag-toggle-search",
+                    IconName::Search,
+                    ui::IconBtn::Sm,
+                    t("ag.toggle_search"),
+                )
+                .when(search_visible, |d| {
+                    d.bg(crate::theme::selected_bg()).text_color(c(th.accent))
+                })
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if this.agent_hub.search_open {
+                        this.agent_hub.search_open = false;
+                        search_inp_focus.update(cx, |inp, cx| inp.set_value("", w, cx));
+                    } else {
+                        this.agent_hub.search_open = true;
+                        search_inp_focus.update(cx, |inp, cx| inp.focus(w, cx));
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
                 ui::icon_button(
                     "ag-pick-dir",
-                    IconName::FolderOpen,
-                    ui::IconBtn::Md,
-                    t("ag.browse_dir"),
+                    IconName::FolderPlus,
+                    ui::IconBtn::Sm,
+                    t("ag.add_project"),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.pick_project_directory(cx)))
-                .into_any_element(),
+                .on_click(cx.listener(|this, _, _, cx| this.pick_project_directory(cx))),
+            )
+            .child(
+                ui::icon_button(
+                    "ag-filter-btn",
+                    IconName::SlidersHorizontal,
+                    ui::IconBtn::Sm,
+                    t("ag.filter_agent"),
+                )
+                .when(filter_active, |d| {
+                    d.bg(crate::theme::accent_bg()).text_color(c(th.accent))
+                })
+                .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.agent_hub.menu = None;
+                    this.agent_hub.agent_menu = !this.agent_hub.agent_menu;
+                    this.agent_hub.agent_menu_pos = Some(ev.position());
+                    cx.notify();
+                })),
+            )
+            .child(
                 ui::icon_button(
                     "ag-settings",
                     IconName::Settings,
-                    ui::IconBtn::Md,
+                    ui::IconBtn::Sm,
                     t("ag.settings"),
                 )
-                .on_click(cx.listener(|this, _, w, cx| this.open_settings(Cat::Agents, w, cx)))
-                .into_any_element(),
-            ],
-        );
+                .on_click(cx.listener(|this, _, w, cx| this.open_settings(Cat::Agents, w, cx))),
+            );
 
-        // 2. Collect live sessions and compute filter summary
-        let all_running = self.collect_running_agent_rows(cx);
-        let (all_count, filter_counts) = self.live_agent_filter_summary(&all_running);
-        let cur_filter = self.agent_hub.filter.clone();
-        let active_filter_count = if cur_filter == "all" {
-            all_count
-        } else {
-            filter_counts
-                .iter()
-                .find(|(id, _)| id == &cur_filter)
-                .map(|(_, n)| *n)
-                .unwrap_or(0)
-        };
-        let filter_active = cur_filter != "all";
-        let filter_label = if !filter_active {
-            t("ag.filter_all").to_string()
-        } else {
-            agent::display_name(&cur_filter).to_string()
-        };
-        let agent_filter_btn = div()
-            .id("ag-filter-btn")
-            .h(px(ui::H_DEFAULT))
-            .max_w(px(124.))
-            .flex_shrink_0()
-            .px(px(ui::SP_2))
-            .rounded(px(ui::R_MD))
-            .bg(if filter_active {
-                c(th.accent).opacity(0.14)
-            } else {
-                crate::theme::sub_bg()
-            })
-            .border_1()
-            .border_color(if filter_active {
-                c(th.accent).opacity(0.45)
-            } else {
-                crate::theme::divider()
-            })
-            .cursor_pointer()
-            .hover(|s| s.bg(crate::theme::hover_bg()))
-            .tooltip(ui::tip(t("ag.filter_agent")))
-            .flex()
-            .items_center()
-            .gap(px(ui::SP_1))
-            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
-                cx.stop_propagation();
-                this.agent_hub.menu = None;
-                this.agent_hub.agent_menu = !this.agent_hub.agent_menu;
-                this.agent_hub.agent_menu_pos = Some(ev.position());
-                cx.notify();
-            }))
-            .child(if filter_active {
-                match crate::file_icon::agent_glyph_path(&cur_filter) {
-                    Some(path) => ui::icon_svg(path, ui::IC_XS, agent_badge_color(&cur_filter))
-                        .into_any_element(),
-                    None => div()
-                        .size(px(6.))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(agent_badge_color(&cur_filter))
-                        .into_any_element(),
-                }
-            } else {
-                icon(IconName::ListFilter, ui::IC_XS, c(th.overlay1)).into_any_element()
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .text_size(px(ui::fs_small()))
-                    .font_weight(if filter_active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(c(th.text))
-                    .child(filter_label),
-            )
-            .when(active_filter_count > 0 || filter_active, |d| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(ui::fs_caption()))
-                        .text_color(c(th.overlay0))
-                        .child(active_filter_count.to_string()),
-                )
-            })
-            .child(icon(IconName::ChevronDown, ui::IC_XS, c(th.overlay1)));
-
-        // 3. Urgent policy approvals (kept pinned above sessions so Allow/Deny are never hidden)
+        // 3. Urgent policy approvals & background Blocked interaction banners (pinned above projects)
+        let focused_pane_id = self
+            .tabs
+            .get(self.active)
+            .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
+            .map(|t| t.focused.entity_id());
         let att_items = attention::collect(self, cx);
         let att_count = att_items.len();
-        let urgent_approvals: Vec<_> = att_items
-            .into_iter()
-            .filter(|i| matches!(i.kind, AttentionKind::Approval(_)))
-            .collect();
+        let mut urgent_approvals = Vec::new();
+        let mut bg_blocked = Vec::new();
+        for item in att_items {
+            match item.kind {
+                AttentionKind::Approval(_) => urgent_approvals.push(item),
+                AttentionKind::Blocked => {
+                    let is_focused = item
+                        .pane
+                        .as_ref()
+                        .is_some_and(|p| Some(p.entity_id()) == focused_pane_id);
+                    if !is_focused {
+                        bg_blocked.push(item);
+                    }
+                }
+                AttentionKind::DoneUnread => {}
+            }
+        }
         let mut approval_banner = div().flex_shrink_0().flex().flex_col().gap(px(ui::SP_1));
-        if !urgent_approvals.is_empty() {
+        if !urgent_approvals.is_empty() || !bg_blocked.is_empty() {
             approval_banner = approval_banner.pb(px(ui::SP_1));
             for (idx, item) in urgent_approvals.into_iter().take(4).enumerate() {
                 approval_banner = approval_banner.child(self.render_attention_row(idx, item, cx));
             }
+            for (idx, item) in bg_blocked.into_iter().take(2).enumerate() {
+                if let Some(pane) = item.pane.clone() {
+                    let tip = format!("{} · {}", item.subtitle, item.title);
+                    approval_banner = approval_banner.child(
+                        div()
+                            .id(("ag-bg-blk", idx))
+                            .mx(px(ui::SP_2))
+                            .h(px(28.))
+                            .px(px(ui::SP_2))
+                            .rounded(px(ui::R_MD))
+                            .bg(c(th.warning).opacity(0.10))
+                            .border_1()
+                            .border_color(c(th.warning).opacity(0.28))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(cur().warning).opacity(0.16)))
+                            .tooltip(ui::tip(tip))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.focus_pane_anywhere(&pane, w, cx);
+                            }))
+                            .child(blocked_question_icon(("ag-blk-ban", idx), c(th.warning)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(ui::fs_small()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(th.text))
+                                    .child(item.title),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(ui::fs_caption()))
+                                    .text_color(c(th.warning))
+                                    .child(t("ag.view")),
+                            ),
+                    );
+                }
+            }
         }
 
-        // 4. Filter live sessions and partition into Needs Attention (pinned) + per-project buckets
-        let query = self.search_query_lower(cx);
-        let filtered_live: Vec<RunningRow> = all_running
-            .iter()
-            .filter(|r| live_row_matches(r, &cur_filter, &query))
-            .cloned()
-            .collect();
-
+        // 4. Build unified Projects → Conversations tree (live panes + collapsed history)
+        let all_running = self.collect_running_agent_rows(cx);
         let running_active_count = all_running
             .iter()
             .filter(|r| matches!(r.state, AgentState::Working | AgentState::Blocked))
             .count();
 
-        let mut attention_rows: Vec<RunningRow> = Vec::new();
-        let mut normal_rows: Vec<RunningRow> = Vec::new();
-        for r in filtered_live {
-            if matches!(r.state, AgentState::Blocked | AgentState::Done) {
-                attention_rows.push(r);
-            } else {
-                normal_rows.push(r);
-            }
-        }
-        attention_rows.sort_by(|a, b| {
-            Self::state_urgency(b.state)
-                .cmp(&Self::state_urgency(a.state))
-                .then_with(|| a.tab.cmp(&b.tab))
-                .then_with(|| a.pane.entity_id().cmp(&b.pane.entity_id()))
-        });
+        let focused_sid: Option<String> = self
+            .tabs
+            .get(self.active)
+            .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
+            .and_then(|t| t.focused.read(cx).agent_session_id.clone());
 
-        struct LiveProjBucket {
-            name: String,
-            cwd: String,
-            first_tab: usize,
-            has_running: bool,
-            rows: Vec<RunningRow>,
-        }
-        let mut by_proj: HashMap<String, LiveProjBucket> = HashMap::new();
-        let mut active_proj_names: HashSet<String> = HashSet::new();
-        for r in &attention_rows {
-            if let Some(ref pn) = r.project_name {
-                active_proj_names.insert(pn.clone());
+        let now_secs = agent_history::now_unix_secs();
+
+        // Map live rows by bound session_id so bound panes merge cleanly with their history row.
+        let mut live_by_sid: HashMap<String, RunningRow> = HashMap::new();
+        let mut unbound_live: Vec<RunningRow> = Vec::new();
+        for r in &all_running {
+            if let Some(ref sid) = r.session_id {
+                live_by_sid
+                    .entry(sid.clone())
+                    .and_modify(|existing| {
+                        if Self::state_urgency(r.state) > Self::state_urgency(existing.state)
+                            || r.selected
+                        {
+                            *existing = r.clone();
+                        }
+                    })
+                    .or_insert_with(|| r.clone());
+            } else {
+                unbound_live.push(r.clone());
             }
         }
-        for r in normal_rows {
+
+        let collapsed_hist =
+            crate::agent_history_dock::collapse_continuation_chains(&self.agent_hub.sessions);
+        let mut by_proj: HashMap<String, UnifiedProject> = HashMap::new();
+
+        for cs in collapsed_hist {
+            let meta = cs.meta;
+            let live = live_by_sid.remove(&meta.id);
+            if live.is_none() && self.is_meta_archived(&meta) {
+                continue;
+            }
+            if filter_active && meta.agent != cur_filter {
+                continue;
+            }
+            if !query.is_empty() {
+                let hist_hit = meta.matches_query(&query);
+                let live_hit = live
+                    .as_ref()
+                    .is_some_and(|r| live_row_matches(r, &cur_filter, &query));
+                if !hist_hit && !live_hit {
+                    continue;
+                }
+            }
+
+            let proj_name = if !meta.project.trim().is_empty() {
+                meta.project.clone()
+            } else if let Some(pn) = live
+                .as_ref()
+                .and_then(|r| r.project_name.clone())
+                .filter(|s| !s.is_empty())
+            {
+                pn
+            } else {
+                "Local".into()
+            };
+
+            let entry = by_proj
+                .entry(proj_name.clone())
+                .or_insert_with(|| UnifiedProject {
+                    name: proj_name,
+                    cwd: String::new(),
+                    has_attention: false,
+                    has_running: false,
+                    has_live: false,
+                    first_live_tab: usize::MAX,
+                    most_recent: 0,
+                    items: Vec::new(),
+                });
+            Self::prefer_primary_cwd(
+                &mut entry.cwd,
+                live.as_ref()
+                    .and_then(|r| r.cwd.as_deref())
+                    .or(meta.cwd.as_deref()),
+            );
+
+            let title = if meta.title.is_some() || meta.first_prompt.is_some() {
+                meta.display_title().to_string()
+            } else if let Some(lt) = live.as_ref().map(|r| r.title.as_str()).filter(|s| !s.is_empty()) {
+                lt.to_string()
+            } else {
+                meta.display_title().to_string()
+            };
+
+            let age = agent_history::relative_time_short(meta.updated, now_secs);
+            let cwd_short = meta
+                .cwd
+                .as_deref()
+                .map(abbreviate_home)
+                .unwrap_or_else(|| "-".into());
+            let mut tip_parts = vec![agent::display_name(&meta.agent).to_string()];
+            if let Some(ref b) = meta.branch.as_deref().filter(|s| !s.is_empty()) {
+                tip_parts.push((*b).to_string());
+            }
+            if let Some(ref r) = live {
+                tip_parts.push(r.state.label().to_string());
+            }
+            if cs.chain_len > 1 {
+                tip_parts.push(tf("ag.chain_n", &[("n", &cs.chain_len)]));
+            }
+            tip_parts.push(age.clone());
+            let tip_text = format!("{title}\n{cwd_short}  ·  {}", tip_parts.join(" · "));
+
+            let (live_pane, live_tab, live_state, has_worktree, selected, nav) =
+                if let Some(r) = live {
+                    if matches!(r.state, AgentState::Blocked) {
+                        entry.has_attention = true;
+                    }
+                    if matches!(r.state, AgentState::Working) {
+                        entry.has_running = true;
+                    }
+                    entry.has_live = true;
+                    entry.first_live_tab = entry.first_live_tab.min(r.tab);
+                    let sel = r.selected || focused_sid.as_deref() == Some(meta.id.as_str());
+                    let p = r.pane.clone();
+                    (
+                        Some(r.pane),
+                        Some(r.tab),
+                        Some(r.state),
+                        r.has_worktree,
+                        sel,
+                        NavTarget::Live(p),
+                    )
+                } else {
+                    let sel = focused_sid.as_deref() == Some(meta.id.as_str());
+                    (
+                        None,
+                        None,
+                        None,
+                        false,
+                        sel,
+                        NavTarget::History(meta.clone()),
+                    )
+                };
+
+            let updated = meta.updated;
+            entry.most_recent = entry.most_recent.max(updated);
+            entry.items.push(UnifiedConvItem {
+                key: meta.id.clone(),
+                title,
+                agent_id: Some(meta.agent.clone()),
+                live_pane,
+                live_tab,
+                live_state,
+                has_worktree,
+                selected,
+                meta: Some(meta),
+                updated,
+                age,
+                tip_text,
+                nav,
+            });
+        }
+
+        // Add any remaining live panes (unbound or not present in collapsed_hist)
+        for r in unbound_live.into_iter().chain(live_by_sid.into_values()) {
+            if !live_row_matches(&r, &cur_filter, &query) {
+                continue;
+            }
             let proj_name = r
                 .project_name
                 .clone()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Local".into());
-            active_proj_names.insert(proj_name.clone());
-            let entry = by_proj.entry(proj_name.clone()).or_insert_with(|| LiveProjBucket {
-                name: proj_name,
-                cwd: String::new(),
-                first_tab: r.tab,
-                has_running: false,
-                rows: Vec::new(),
-            });
+            let entry = by_proj
+                .entry(proj_name.clone())
+                .or_insert_with(|| UnifiedProject {
+                    name: proj_name,
+                    cwd: String::new(),
+                    has_attention: false,
+                    has_running: false,
+                    has_live: false,
+                    first_live_tab: usize::MAX,
+                    most_recent: now_secs,
+                    items: Vec::new(),
+                });
             Self::prefer_primary_cwd(&mut entry.cwd, r.cwd.as_deref());
-            entry.first_tab = entry.first_tab.min(r.tab);
+            if r.state == AgentState::Blocked {
+                entry.has_attention = true;
+            }
             if r.state == AgentState::Working {
                 entry.has_running = true;
             }
-            entry.rows.push(r);
-        }
-        let mut proj_buckets: Vec<LiveProjBucket> = by_proj.into_values().collect();
-        // Stable project ordering: never promote by `selected`, only by creation/tab order & name.
-        proj_buckets.sort_by(|a, b| a.first_tab.cmp(&b.first_tab).then_with(|| a.name.cmp(&b.name)));
-        for b in &mut proj_buckets {
-            b.rows.sort_by(|a, b| {
-                a.tab
-                    .cmp(&b.tab)
-                    .then_with(|| a.pane.entity_id().cmp(&b.pane.entity_id()))
+            entry.has_live = true;
+            entry.first_live_tab = entry.first_live_tab.min(r.tab);
+            entry.most_recent = entry.most_recent.max(now_secs);
+            let sub_text = format!("{} · {}", r.state.label(), r.sub);
+            let tip_text = format!("{}\n{}", r.title, sub_text);
+            let pane_nav = r.pane.clone();
+            let key = r
+                .session_id
+                .clone()
+                .unwrap_or_else(|| format!("pane-{:?}", r.pane.entity_id()));
+            entry.items.push(UnifiedConvItem {
+                key,
+                title: r.title,
+                agent_id: r.agent_id,
+                live_pane: Some(r.pane),
+                live_tab: Some(r.tab),
+                live_state: Some(r.state),
+                has_worktree: r.has_worktree,
+                selected: r.selected,
+                meta: None,
+                updated: now_secs.saturating_sub(r.tab as i64),
+                age: String::new(),
+                tip_text,
+                nav: NavTarget::Live(pane_nav),
             });
         }
 
-        // Gather compact "Recent Projects" quick-launch list (projects without active sessions)
-        let mut recent_projs: Vec<(String, String)> = Vec::new();
-        let mut seen_recent: HashSet<String> = active_proj_names;
-        for dir in &config::get().agents.recent_projects {
-            let trimmed = dir.trim();
-            if trimmed.is_empty() || !dir_exists_cached(trimmed) {
-                continue;
-            }
-            let name = agent_history::resolve_project_name_for_dir(trimmed);
-            if !query.is_empty()
-                && !name.to_lowercase().contains(&query)
-                && !trimmed.to_lowercase().contains(&query)
-            {
-                continue;
-            }
-            if seen_recent.insert(name.clone()) {
-                recent_projs.push((name, trimmed.to_string()));
-            }
-        }
-        let mut hist_proj_latest: HashMap<String, (i64, String)> = HashMap::new();
-        for m in &self.agent_hub.sessions {
-            let Some(ref d) = m.cwd else { continue };
-            let trimmed = d.trim();
-            if trimmed.is_empty() || Self::is_worktree_path(trimmed) {
-                continue;
-            }
-            let name = if m.project.trim().is_empty() {
-                agent_history::resolve_project_name_for_dir(trimmed)
-            } else {
-                m.project.clone()
-            };
-            if seen_recent.contains(&name) {
-                continue;
-            }
-            if !query.is_empty()
-                && !name.to_lowercase().contains(&query)
-                && !trimmed.to_lowercase().contains(&query)
-            {
-                continue;
-            }
-            let e = hist_proj_latest
-                .entry(name)
-                .or_insert_with(|| (m.updated, trimmed.to_string()));
-            if m.updated > e.0 {
-                *e = (m.updated, trimmed.to_string());
-            }
-        }
-        let mut hist_proj_sorted: Vec<(String, i64, String)> = hist_proj_latest
-            .into_iter()
-            .map(|(n, (ts, d))| (n, ts, d))
-            .collect();
-        hist_proj_sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (name, _, dir) in hist_proj_sorted {
-            if recent_projs.len() >= 8 {
-                break;
-            }
-            if seen_recent.insert(name.clone()) {
-                recent_projs.push((name, dir));
+        // Include configured recent projects (even if they currently have 0 conversations)
+        if !filter_active {
+            for dir in &config::get().agents.recent_projects {
+                let trimmed = dir.trim();
+                if trimmed.is_empty() || !dir_exists_cached(trimmed) {
+                    continue;
+                }
+                let name = agent_history::resolve_project_name_for_dir(trimmed);
+                if !query.is_empty()
+                    && !name.to_lowercase().contains(&query)
+                    && !trimmed.to_lowercase().contains(&query)
+                {
+                    continue;
+                }
+                let entry = by_proj.entry(name.clone()).or_insert_with(|| UnifiedProject {
+                    name,
+                    cwd: trimmed.to_string(),
+                    has_attention: false,
+                    has_running: false,
+                    has_live: false,
+                    first_live_tab: usize::MAX,
+                    most_recent: 0,
+                    items: Vec::new(),
+                });
+                Self::prefer_primary_cwd(&mut entry.cwd, Some(trimmed));
             }
         }
 
-        // Build navigable live pane list for Up/Down keyboard navigation
-        let mut nav_panes: Vec<Entity<TermView>> = Vec::new();
-        for r in &attention_rows {
-            nav_panes.push(r.pane.clone());
+        let mut projects: Vec<UnifiedProject> = by_proj.into_values().collect();
+        for p in &mut projects {
+            // Keep open live panes strictly in stable tab/pane creation order so running a
+            // command (`Idle <-> Working <-> Done`) or binding a fresh pane to a transcript UUID
+            // never bounces rows around. Historical sessions follow in reverse chronological order.
+            p.items.sort_by(|a, b| match (&a.live_pane, &b.live_pane) {
+                (Some(pa), Some(pb)) => a
+                    .live_tab
+                    .unwrap_or(usize::MAX)
+                    .cmp(&b.live_tab.unwrap_or(usize::MAX))
+                    .then_with(|| pa.entity_id().cmp(&pb.entity_id())),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => b.updated.cmp(&a.updated).then_with(|| a.key.cmp(&b.key)),
+            });
         }
-        for b in &proj_buckets {
-            if !self.agent_hub.collapsed_projects.contains(&b.name) {
-                for r in &b.rows {
-                    nav_panes.push(r.pane.clone());
-                }
+        // Stable ordering: live projects stay in tab creation order (never jumping on Working/Idle
+        // state transitions or selection); history-only projects follow by most recent activity.
+        projects.sort_by(|a, b| {
+            b.has_live
+                .cmp(&a.has_live)
+                .then_with(|| a.first_live_tab.cmp(&b.first_live_tab))
+                .then_with(|| b.most_recent.cmp(&a.most_recent))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        // Build navigable conversation list matching visible rows
+        let mut nav_targets: Vec<NavTarget> = Vec::new();
+        for p in &projects {
+            if self.agent_hub.collapsed_projects.contains(&p.name) {
+                continue;
+            }
+            let limit = if query.is_empty() {
+                self.agent_hub
+                    .project_limits
+                    .get(&p.name)
+                    .copied()
+                    .unwrap_or(DEFAULT_PROJECT_VISIBLE)
+            } else {
+                p.items.len()
+            };
+            for item in p.items.iter().take(limit) {
+                nav_targets.push(item.nav.clone());
             }
         }
-        let nav_total = nav_panes.len();
+        let nav_total = nav_targets.len();
         if self.agent_hub.selected_session_idx >= nav_total.max(1) {
             self.agent_hub.selected_session_idx = nav_total.saturating_sub(1);
         }
 
-        let root_ent = cx.entity();
+        let kbd_active = self.agent_hub.kbd_active;
+        let sel_idx = self.agent_hub.selected_session_idx;
         let mut scroll_col = div()
             .id("ag-live-scroll")
             .track_scroll(&self.agent_hub.scroll)
@@ -4802,171 +5184,347 @@ impl Root {
             .flex_col()
             .pb(px(ui::SP_2));
 
-        let mut row_seq = 0usize;
-        if attention_rows.is_empty() && proj_buckets.is_empty() {
-            if all_running.is_empty() {
-                scroll_col = scroll_col.child(
-                    div().py(px(ui::SP_4)).child(ui::empty_state(
-                        IconName::BrainCircuit,
-                        t("ag.no_live_sessions"),
-                        Some(t("ag.no_live_desc").into()),
-                        vec![
-                            ui::button_sm("ag-empty-new", t("ag.new_task"), 4)
-                                .on_click(
-                                    cx.listener(|this, _, w, cx| this.open_new_task_dialog(w, cx)),
-                                )
-                                .into_any_element(),
-                            ui::button_sm("ag-empty-hist", t("ag.browse_history"), 0)
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    if !this.dock_agent_hist {
-                                        this.toggle_agent_history_dock(w, cx);
-                                    }
-                                }))
-                                .into_any_element(),
-                        ],
-                        true,
-                    )),
-                );
+        if self.agent_hub.scanning && projects.is_empty() {
+            scroll_col = scroll_col.child(ui::skeleton_rows(6));
+        } else if projects.is_empty() {
+            let empty_msg = if all_running.is_empty() && self.agent_hub.sessions.is_empty() {
+                t("ag.no_live_sessions")
             } else {
-                scroll_col = scroll_col.child(
-                    div().py(px(ui::SP_4)).child(ui::empty_state(
-                        IconName::Search,
-                        t("ag.empty_match"),
-                        None,
-                        vec![],
-                        true,
-                    )),
-                );
-            }
-        } else {
-            if !attention_rows.is_empty() {
-                scroll_col = scroll_col.child(
-                    ui::section_header(
-                        "ag-live-att-hdr",
-                        t("ag.needs_attention_sec"),
-                        Some(attention_rows.len()),
-                        None,
-                    )
-                    .mb(px(2.)),
-                );
-                for r in attention_rows {
-                    scroll_col = scroll_col.child(Self::render_running_row_el(
-                        &root_ent, row_seq, r, window, cx,
-                    ));
-                    row_seq += 1;
-                }
-            }
-            for (p_idx, b) in proj_buckets.into_iter().enumerate() {
-                let collapsed = self.agent_hub.collapsed_projects.contains(&b.name);
-                let short_cwd = if b.cwd.is_empty() {
-                    SharedString::from("")
-                } else {
-                    SharedString::from(abbreviate_home(&b.cwd))
-                };
-                let toggle_tip = {
-                    let act = if collapsed {
-                        t("ag.expand_sessions")
-                    } else {
-                        t("ag.collapse_sessions")
-                    };
-                    SharedString::from(if !short_cwd.is_empty() {
-                        format!("{short_cwd}\n{act}")
-                    } else {
-                        act.to_string()
-                    })
-                };
-                let hdr_meta = ProjectHeaderMeta {
-                    key: b.name.clone(),
-                    name: SharedString::from(b.name),
-                    cwd: b.cwd,
-                    short_cwd,
-                    toggle_tip,
-                    total_count: b.rows.len(),
-                    has_attention: false,
-                    has_running: b.has_running,
-                    collapsed,
-                    hdr_top_y: 0.,
-                    card_top_y: 0.,
-                };
-                scroll_col = scroll_col.child(Self::render_project_header_card_el(
-                    &root_ent,
-                    "ag-live-proj",
-                    p_idx,
-                    &hdr_meta,
-                    false,
-                    window,
-                    cx,
-                ));
-                if !collapsed {
-                    for r in b.rows {
-                        scroll_col = scroll_col.child(Self::render_running_row_el(
-                            &root_ent, row_seq, r, window, cx,
-                        ));
-                        row_seq += 1;
-                    }
-                }
-            }
-        }
-
-        // Collapsible Recent Projects quick-launch list
-        if !recent_projs.is_empty() {
-            let rec_collapsed = self.agent_hub.recent_projects_collapsed;
+                t("ag.empty_match")
+            };
             scroll_col = scroll_col.child(
-                ui::section_header(
-                    "ag-recent-proj-hdr",
-                    t("ag.recent_projects"),
-                    Some(recent_projs.len()),
-                    Some(rec_collapsed),
-                )
-                .mt(px(ui::SP_2))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.agent_hub.recent_projects_collapsed =
-                        !this.agent_hub.recent_projects_collapsed;
-                    cx.notify();
-                })),
+                div().py(px(ui::SP_4)).child(ui::empty_state(
+                    IconName::Folder,
+                    empty_msg,
+                    None,
+                    vec![
+                        ui::button_sm("ag-empty-new", t("ag.new_task"), 4)
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.open_new_task_dialog(w, cx)),
+                            )
+                            .into_any_element(),
+                        ui::button_sm("ag-empty-dir", t("ag.add_project"), 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_project_directory(cx)))
+                            .into_any_element(),
+                    ],
+                    true,
+                )),
             );
-            if !rec_collapsed {
-                for (i, (pname, pdir)) in recent_projs.into_iter().enumerate() {
-                    let gid = SharedString::from(format!("ag-recp-{i}"));
-                    let dir_click = pdir.clone();
-                    let dir_plus = pdir.clone();
-                    let short_d = abbreviate_home(&pdir);
-                    scroll_col = scroll_col.child(
-                        ui::list_row(("ag-rec-proj", i), 0, false)
-                            .group(gid.clone())
-                            .tooltip(ui::tip(short_d))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.open_new_task_dialog_in(Some(dir_click.clone()), w, cx);
-                            }))
-                            .child(crate::file_icon::folder_icon(ui::IC_SM, false))
-                            .child(ui::row_title(pname).flex_1())
+        } else {
+            let mut nav_cursor = 0usize;
+            for (p_idx, proj) in projects.into_iter().enumerate() {
+                let collapsed = self.agent_hub.collapsed_projects.contains(&proj.name);
+                let proj_gid = SharedString::from(format!("ag-proj-g-{p_idx}"));
+                let short_cwd = if proj.cwd.is_empty() {
+                    String::new()
+                } else {
+                    abbreviate_home(&proj.cwd)
+                };
+                let proj_tip = if short_cwd.is_empty() {
+                    proj.name.clone()
+                } else {
+                    format!("{}\n{}", proj.name, short_cwd)
+                };
+                let total_items = proj.items.len();
+                let limit = if query.is_empty() {
+                    self.agent_hub
+                        .project_limits
+                        .get(&proj.name)
+                        .copied()
+                        .unwrap_or(DEFAULT_PROJECT_VISIBLE)
+                } else {
+                    total_items
+                };
+                let hidden_attention = (collapsed && proj.has_attention)
+                    || (!collapsed
+                        && proj
+                            .items
+                            .iter()
+                            .skip(limit)
+                            .any(|it| it.live_state == Some(AgentState::Blocked)));
+                let name_toggle = proj.name.clone();
+                let name_menu = proj.name.clone();
+                let cwd_menu = proj.cwd.clone();
+                let name_rc = proj.name.clone();
+                let cwd_rc = proj.cwd.clone();
+                let launch_dir = (!proj.cwd.is_empty()).then(|| proj.cwd.clone());
+
+                let proj_row = div()
+                    .id(("ag-proj-row", p_idx))
+                    .group(proj_gid.clone())
+                    .flex_shrink_0()
+                    .h(px(30.))
+                    .mx(px(ui::SP_1 + 2.))
+                    .when(p_idx > 0, |d| d.mt(px(4.)))
+                    .px(px(ui::SP_2))
+                    .rounded(px(ui::R_MD))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(crate::theme::hover_bg()))
+                    .tooltip(ui::tip(proj_tip))
+                    .flex()
+                    .items_center()
+                    .gap(px(ui::SP_2))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.agent_hub.agent_menu = false;
+                        this.agent_hub.menu = None;
+                        if !this.agent_hub.collapsed_projects.remove(&name_toggle) {
+                            this.agent_hub
+                                .collapsed_projects
+                                .insert(name_toggle.clone());
+                        }
+                        this.agent_hub.invalidate_layout();
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.agent_hub.agent_menu = false;
+                            this.agent_hub.menu = Some((
+                                AgentMenuTarget::Project {
+                                    name: name_rc.clone(),
+                                    cwd: cwd_rc.clone(),
+                                    collapsed,
+                                },
+                                ev.position,
+                            ));
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon(IconName::Folder, ui::IC_SM, c(th.overlay0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(ui::fs_body()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if proj.has_live {
+                                c(th.text)
+                            } else {
+                                c(th.subtext)
+                            })
+                            .child(proj.name.clone()),
+                    )
+                    .when(hidden_attention, |d| {
+                        d.child(blocked_question_icon(("ag-pq", p_idx), c(th.warning)))
+                    })
+                    .when(!hidden_attention && collapsed && proj.has_running, |d| {
+                        d.child(working_dots_icon(("ag-pdot", p_idx), c(th.accent)))
+                    })
+                    .child(
+                        ui::row_actions(proj_gid)
                             .child(
-                                ui::row_actions(gid).child(
-                                    ui::icon_button(
-                                        ("ag-rec-add", i),
-                                        IconName::Plus,
-                                        ui::IconBtn::Sm,
-                                        t("ag.start_in_project"),
-                                    )
-                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                ui::icon_button(
+                                    ("ag-proj-more-btn", p_idx),
+                                    IconName::Ellipsis,
+                                    ui::IconBtn::Sm,
+                                    t("ag.project_more"),
+                                )
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(
+                                    move |this, ev: &gpui::ClickEvent, _, cx| {
                                         cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        cx.stop_propagation();
-                                        this.open_new_task_dialog_in(
-                                            Some(dir_plus.clone()),
-                                            w,
-                                            cx,
-                                        );
-                                    })),
-                                ),
+                                        this.agent_hub.agent_menu = false;
+                                        this.agent_hub.menu = Some((
+                                            AgentMenuTarget::Project {
+                                                name: name_menu.clone(),
+                                                cwd: cwd_menu.clone(),
+                                                collapsed,
+                                            },
+                                            ev.position(),
+                                        ));
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui::icon_button(
+                                    ("ag-proj-add-btn", p_idx),
+                                    IconName::Plus,
+                                    ui::IconBtn::Sm,
+                                    t("ag.start_in_project"),
+                                )
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.open_new_task_dialog_in(launch_dir.clone(), w, cx);
+                                })),
                             ),
+                    );
+                scroll_col = scroll_col.child(proj_row);
+
+                if collapsed {
+                    continue;
+                }
+
+                for item in proj.items.into_iter().take(limit) {
+                    let row_idx = nav_cursor;
+                    nav_cursor += 1;
+                    let is_kbd = kbd_active && row_idx == sel_idx;
+
+                    let lead_icon: AnyElement = match item.agent_id.as_deref() {
+                        Some(aid) => crate::file_icon::agent_color_icon(aid, 14.),
+                        None => icon(IconName::Terminal, 13., c(th.overlay1)).into_any_element(),
+                    };
+
+                    let right_slot: AnyElement = match item.live_state {
+                        Some(AgentState::Working) => {
+                            working_dots_icon(("ag-wd", row_idx), c(th.overlay1))
+                        }
+                        Some(AgentState::Blocked) => {
+                            blocked_question_icon(("ag-bq", row_idx), c(th.warning))
+                        }
+                        Some(AgentState::Done) => done_unread_dot(c(th.success)),
+                        Some(_) => {
+                            icon(IconName::Terminal, 13., c(th.overlay1)).into_any_element()
+                        }
+                        None => div()
+                            .flex_shrink_0()
+                            .text_size(px(ui::fs_caption()))
+                            .text_color(c(th.overlay0))
+                            .child(item.age)
+                            .into_any_element(),
+                    };
+
+                    let nav_click = item.nav.clone();
+                    let rc_live = item.live_pane.clone().map(|p| {
+                        (
+                            p,
+                            item.live_tab.unwrap_or(0),
+                            item.has_worktree,
+                            item.meta.as_ref().map(|m| m.id.clone()),
+                        )
+                    });
+                    let rc_meta = item.meta.clone();
+
+                    let conv_row = div()
+                        .id(("ag-conv-row", row_idx))
+                        .flex_shrink_0()
+                        .h(px(29.))
+                        .mx(px(ui::SP_1 + 2.))
+                        .pl(px(22.))
+                        .pr(px(ui::SP_2))
+                        .rounded(px(ui::R_MD))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .when(item.selected, |d| d.bg(crate::theme::selected_bg()))
+                        .when(
+                            !item.selected && item.live_state == Some(AgentState::Blocked),
+                            |d| {
+                                d.bg(c(th.warning).opacity(0.09))
+                                    .hover(|s| s.bg(c(cur().warning).opacity(0.14)))
+                            },
+                        )
+                        .when(
+                            !item.selected
+                                && item.live_state != Some(AgentState::Blocked)
+                                && is_kbd,
+                            |d| d.bg(crate::theme::hover_bg()),
+                        )
+                        .when(
+                            !item.selected
+                                && item.live_state != Some(AgentState::Blocked)
+                                && !is_kbd,
+                            |d| d.hover(|s| s.bg(crate::theme::hover_bg())),
+                        )
+                        .tooltip(ui::tip(item.tip_text))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.agent_hub.selected_session_idx = row_idx;
+                            this.agent_hub.kbd_active = false;
+                            match &nav_click {
+                                NavTarget::Live(p) => this.focus_pane_anywhere(p, w, cx),
+                                NavTarget::History(m) => {
+                                    this.resume_history_session(m, false, w, cx)
+                                }
+                            }
+                        }))
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.agent_hub.agent_menu = false;
+                                if let Some((pane, tab, has_worktree, session_id)) =
+                                    rc_live.clone()
+                                {
+                                    this.agent_hub.menu = Some((
+                                        AgentMenuTarget::Running {
+                                            pane,
+                                            tab,
+                                            has_worktree,
+                                            session_id,
+                                        },
+                                        ev.position,
+                                    ));
+                                    cx.notify();
+                                } else if let Some(m) = rc_meta.clone() {
+                                    this.agent_hub.menu =
+                                        Some((AgentMenuTarget::History(m), ev.position));
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(lead_icon)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(ui::fs_body()))
+                                .font_weight(if item.selected || item.live_pane.is_some() {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(c(th.text))
+                                .child(item.title),
+                        )
+                        .child(right_slot);
+                    scroll_col = scroll_col.child(conv_row);
+                }
+
+                if total_items > limit {
+                    let rem = total_items - limit;
+                    let proj_more_key = proj.name.clone();
+                    let next_limit = if rem <= 20 { total_items } else { limit + 16 };
+                    scroll_col = scroll_col.child(
+                        div()
+                            .id(("ag-proj-show-more", p_idx))
+                            .flex_shrink_0()
+                            .h(px(26.))
+                            .mx(px(ui::SP_1 + 2.))
+                            .pl(px(22.))
+                            .pr(px(ui::SP_2))
+                            .rounded(px(ui::R_MD))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(ui::fs_small()))
+                            .text_color(c(th.overlay0))
+                            .hover(|s| s.text_color(c(cur().text)).bg(crate::theme::hover_bg()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.agent_hub
+                                    .project_limits
+                                    .insert(proj_more_key.clone(), next_limit);
+                                cx.notify();
+                            }))
+                            .child(tf("ag.show_n_more", &[("n", &rem)])),
                     );
                 }
             }
         }
 
-        // 5. Footer summary bar + clickable right-dock History Sessions trigger
+        // 5. Footer summary bar + clickable right-dock History Archive trigger
         let live_total = all_running.len();
         let hist_total = self.agent_hub.sessions.len();
         let footer_text = if att_count > 0 || running_active_count > 0 {
@@ -5055,6 +5613,7 @@ impl Root {
             )
             .child(hist_btn);
 
+        let search_inp_esc = search_inp.clone();
         div()
             .id("agents-left-panel")
             .flex_1()
@@ -5062,6 +5621,13 @@ impl Root {
             .flex()
             .flex_col()
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, w, cx| {
+                if ev.keystroke.key == "escape" && this.agent_hub.search_open {
+                    this.agent_hub.search_open = false;
+                    search_inp_esc.update(cx, |inp, cx| inp.set_value("", w, cx));
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if nav_total == 0 {
                     return;
                 }
@@ -5081,30 +5647,29 @@ impl Root {
                         cx.notify();
                     }
                     "enter" if this.agent_hub.kbd_active => {
-                        if let Some(p) = nav_panes.get(this.agent_hub.selected_session_idx) {
+                        if let Some(target) = nav_targets.get(this.agent_hub.selected_session_idx) {
                             this.agent_hub.kbd_active = false;
-                            this.focus_pane_anywhere(p, w, cx);
+                            match target {
+                                NavTarget::Live(p) => this.focus_pane_anywhere(p, w, cx),
+                                NavTarget::History(m) => {
+                                    this.resume_history_session(m, false, w, cx)
+                                }
+                            }
                             cx.stop_propagation();
                         }
                     }
                     _ => {}
                 }
             }))
-            .child(header)
-            .child(
-                ui::field_row()
-                    .pb(px(ui::SP_2))
-                    .flex()
-                    .items_center()
-                    .gap(px(ui::SP_1))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(ui::search_field(&search_inp, false)),
-                    )
-                    .child(agent_filter_btn),
-            )
+            .child(new_conv_bar)
+            .child(proj_header)
+            .when(search_visible, |d| {
+                d.child(
+                    ui::field_row()
+                        .pb(px(ui::SP_1 + 2.))
+                        .child(ui::search_field(&search_inp, false)),
+                )
+            })
             .child(approval_banner)
             .child(scroll_col)
             .child(footer)
@@ -6922,10 +7487,7 @@ fn render_running_row_el(
                 .into_any_element()
         };
 
-        let glyph: AnyElement = match crate::file_icon::agent_glyph_path(&pop.agent) {
-            Some(path) => ui::icon_svg(path, ui::IC_SM, provider_col).into_any_element(),
-            None => icon(IconName::Cpu, ui::IC_SM, provider_col).into_any_element(),
-        };
+        let glyph: AnyElement = crate::file_icon::agent_color_icon(&pop.agent, ui::IC_SM);
 
         let card = div()
             .id("ag-model-pop-card")
@@ -8042,7 +8604,7 @@ fn render_running_row_el(
     ) -> AnyElement {
         let th = cur();
         let live = self.collect_running_agent_rows(cx);
-        let (total, counts) = self.live_agent_filter_summary(&live);
+        let (total, counts) = self.agent_filter_summary_from(&live);
         let cur_sel = self.agent_hub.filter.clone();
 
         let mut list = div()
@@ -8094,16 +8656,7 @@ fn render_running_row_el(
                     false,
                 )
                 .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .child(match crate::file_icon::agent_glyph_path(&agent_id) {
-                    Some(path) => ui::icon_svg(path, ui::IC_XS, agent_badge_color(&agent_id))
-                        .into_any_element(),
-                    None => div()
-                        .size(px(6.))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(agent_badge_color(&agent_id))
-                        .into_any_element(),
-                })
+                .child(crate::file_icon::agent_color_icon(&agent_id, ui::IC_SM))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -8363,6 +8916,134 @@ fn render_running_row_el(
                             this.close_pane_entity(&p2, w, cx);
                         })),
                     );
+            }
+            AgentMenuTarget::Project {
+                name,
+                cwd,
+                collapsed,
+            } => {
+                let has_dir = !cwd.trim().is_empty();
+                let dir_new = has_dir.then(|| cwd.clone());
+                let dir_term = cwd.clone();
+                let dir_rev = cwd.clone();
+                let dir_rem = cwd.clone();
+                let name_tog = name.clone();
+                let in_recent = has_dir
+                    && config::get()
+                        .agents
+                        .recent_projects
+                        .iter()
+                        .any(|d| d.trim() == cwd.trim());
+                menu = menu
+                    .child(
+                        ui::menu_item(
+                            "ag-mp-new",
+                            Some(IconName::Plus),
+                            t("ag.start_in_project"),
+                            true,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.agent_hub.menu = None;
+                            this.open_new_task_dialog_in(dir_new.clone(), w, cx);
+                        })),
+                    )
+                    .when(has_dir, |d| {
+                        d.child(
+                            ui::menu_item(
+                                "ag-mp-term",
+                                Some(IconName::SquareTerminal),
+                                t("ag.open_dir"),
+                                true,
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.agent_hub.menu = None;
+                                let pane = this.open_pane_with(
+                                    Spec::Local,
+                                    PaneInit {
+                                        cwd: Some(dir_term.clone()),
+                                        ..Default::default()
+                                    },
+                                    w,
+                                    cx,
+                                );
+                                this.tool = Tool::Hosts;
+                                let fh = pane.read(cx).focus.clone();
+                                this.tabs.push(Tab {
+                                    layout: Node::Leaf(pane.clone()),
+                                    focused: pane,
+                                    name: None,
+                                    task: None,
+                                });
+                                this.active = this.tabs.len() - 1;
+                                w.focus(&fh, cx);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            ui::menu_item(
+                                "ag-mp-rev",
+                                Some(IconName::FolderOpen),
+                                t("ag.reveal_file"),
+                                true,
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.agent_hub.menu = None;
+                                reveal_in_file_manager(Path::new(&dir_rev));
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .child(ui::menu_sep())
+                    .child(
+                        ui::menu_item(
+                            "ag-mp-tog",
+                            Some(if collapsed {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            }),
+                            if collapsed {
+                                t("ag.expand_sessions")
+                            } else {
+                                t("ag.collapse_sessions")
+                            },
+                            true,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.agent_hub.menu = None;
+                            if !this.agent_hub.collapsed_projects.remove(&name_tog) {
+                                this.agent_hub.collapsed_projects.insert(name_tog.clone());
+                            }
+                            this.agent_hub.invalidate_layout();
+                            cx.notify();
+                        })),
+                    )
+                    .when(in_recent, |d| {
+                        d.child(
+                            ui::menu_item(
+                                "ag-mp-rem",
+                                Some(IconName::Trash),
+                                t("ag.remove_recent_proj"),
+                                true,
+                                true,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.agent_hub.menu = None;
+                                let target_dir = dir_rem.trim().to_string();
+                                let _ = config::update(|s| {
+                                    s.agents
+                                        .recent_projects
+                                        .retain(|p| p.trim() != target_dir);
+                                });
+                                this.agent_hub.invalidate_layout();
+                                cx.notify();
+                            })),
+                        )
+                    });
             }
         }
 
@@ -8836,7 +9517,6 @@ fn render_running_row_el(
         struct BarTelemetry {
             agent_id: Option<String>,
             focus_label: String,
-            focus_state: Option<AgentState>,
             focus_working: bool,
             cwd_short: String,
             branch_label: String,
@@ -9010,7 +9690,6 @@ fn render_running_row_el(
                 BarTelemetry {
                     agent_id: aid,
                     focus_label: ag,
-                    focus_state,
                     focus_working: working,
                     cwd_short,
                     branch_label: br,
@@ -9028,7 +9707,6 @@ fn render_running_row_el(
             .unwrap_or(BarTelemetry {
                 agent_id: None,
                 focus_label: String::new(),
-                focus_state: None,
                 focus_working: false,
                 cwd_short: String::new(),
                 branch_label: String::new(),
@@ -9283,15 +9961,7 @@ fn render_running_row_el(
                     )
                     .into_any_element()
                 } else if let Some(aid) = bar.agent_id.as_deref() {
-                    let col = match bar.focus_state {
-                        Some(AgentState::Blocked) => c(th.error),
-                        Some(AgentState::Done) => c(th.success),
-                        _ => agent_badge_color(aid),
-                    };
-                    match crate::file_icon::agent_glyph_path(aid) {
-                        Some(path) => ui::icon_svg(path, ui::IC_XS, col).into_any_element(),
-                        None => icon(IconName::Cpu, ui::IC_XS, col).into_any_element(),
-                    }
+                    crate::file_icon::agent_color_icon(aid, ui::IC_SM)
                 } else {
                     icon(IconName::Cpu, ui::IC_XS, c(th.overlay1)).into_any_element()
                 };
