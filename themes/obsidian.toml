@@ -1,0 +1,30 @@
+# Obsidian — true-neutral obsidian dark theme with a recessed deep-black canvas and seamless charcoal chrome.
+name = "Obsidian"
+appearance = "dark"
+
+[ui]
+crust = "#121216"
+mantle = "#121216"
+base = "#050507"
+surface0 = "#15151a"
+surface1 = "#252529"
+surface2 = "#363639"
+overlay0 = "#878789"
+overlay1 = "#a7a7b0"
+text = "#eaebf1"
+subtext = "#a7a7b0"
+accent = "#2f72e3"
+success = "#34c759"
+error = "#ff5f57"
+warning = "#f5a623"
+info = "#5eb0ef"
+
+[terminal]
+foreground = "#eaebf1"
+background = "#050507"
+cursor = "#eaebf1"
+cursor_text = "#050507"
+selection = "#23395d"
+suggestion = "#68686f"
+ansi = ["#252529","#ff5f57","#34c759","#f5a623","#4c8df6","#b983ff","#4cc9cf","#d4d5dc",
+        "#68686f","#ff7b74","#5ce07d","#ffbf52","#7aaeff","#d0a6ff","#72dfe5","#f5f6fa"]

@@ -449,6 +449,7 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
 pub const BUILTIN: &[&str] = &[
     include_str!("../themes/light.toml"),
     include_str!("../themes/dark.toml"),
+    include_str!("../themes/obsidian.toml"),
     include_str!("../themes/linear-carbon.toml"),
     include_str!("../themes/linear-paper.toml"),
     include_str!("../themes/tokyo-night.toml"),
@@ -809,15 +810,29 @@ mod tests {
         assert!(is_macos_theme(&l) && is_macos_theme(&d));
         assert!(luma(l.bg) > 0.9 && luma(l.fg) < 0.2);
         assert!(luma(d.bg) < 0.2 && luma(d.fg) > 0.8);
-        // Proper 3-step harmonious depth: outer frame (`crust`) < sidebar (`mantle`) < content (`base`)
+        // Proper 3-step harmonious depth: either elevated canvas (`crust < mantle < base`)
+        // or recessed obsidian dark canvas (`base < mantle <= crust`).
         for s in BUILTIN {
             let t = Theme::from_toml(s).unwrap();
+            let elevated = luma(t.crust) < luma(t.mantle) && luma(t.mantle) < luma(t.base);
+            let recessed_dark = t.appearance == Appearance::Dark
+                && luma(t.base) < luma(t.mantle)
+                && luma(t.mantle) <= luma(t.crust);
             assert!(
-                luma(t.crust) < luma(t.mantle) && luma(t.mantle) < luma(t.base),
-                "{}: expected crust < mantle < base for smooth surface harmony",
+                elevated || recessed_dark,
+                "{}: expected either crust < mantle < base or dark recessed base < mantle <= crust",
                 t.name
             );
         }
+        let obs = BUILTIN
+            .iter()
+            .map(|s| Theme::from_toml(s).unwrap())
+            .find(|t| t.name == "Obsidian")
+            .expect("Obsidian recessed dark theme must be built-in");
+        assert_eq!(obs.appearance, Appearance::Dark);
+        assert_eq!(obs.crust, obs.mantle);
+        assert!(luma(obs.base) < luma(obs.mantle));
+        assert!(is_recessed_dark(&obs));
     }
     #[test]
     fn accent_mapping() {
@@ -980,6 +995,10 @@ pub fn window_opacity() -> f32 {
 pub fn glass_enabled() -> bool {
     window_opacity() < 0.999
 }
+/// 是否为「深黑下沉画布」深色主题（主内容区 `base` 比侧栏/外框 `mantle` 更暗，例如 Obsidian）。
+pub fn is_recessed_dark(th: &Theme) -> bool {
+    th.appearance == Appearance::Dark && luma(th.base) < luma(th.mantle)
+}
 /// 在不透明实心模式下混合两种主题 HEX 颜色（100% 不透明，彻底避免 GPUI Metal 半透层叠导致的暗底透出）。
 fn mix_solid(a_hex: u32, b_hex: u32, weight_a: f32) -> gpui::Hsla {
     let (a, b) = (gpui::Rgba::from(c(a_hex)), gpui::Rgba::from(c(b_hex)));
@@ -1040,29 +1059,44 @@ pub fn card_bg() -> gpui::Hsla {
     c(scheme().bg).opacity(card_alpha())
 }
 /// 设置页主卡片底色：居中衔接侧边栏 `panel_bg` 与工作区 `card_bg`，保证浅色明快干净、深色柔和抬升。
+/// 在 Obsidian 等下沉深黑画布主题下，设置表单底板采用柔和炭黑承接，把近纯黑 `base` 留给终端与工作区画布。
 pub fn settings_card_bg() -> gpui::Hsla {
+    let th = cur();
+    let base = if is_recessed_dark(&th) {
+        mix_solid(th.mantle, th.base, 0.58)
+    } else {
+        c(th.base)
+    };
     if !glass_enabled() {
-        return card_bg();
+        return base;
     }
     if cfg!(target_os = "macos") {
-        let a = if cur().appearance == Appearance::Dark {
+        let a = if th.appearance == Appearance::Dark {
             0.91
         } else {
             0.96
         };
-        c(cur().base).opacity(a)
+        base.opacity(a)
     } else {
-        card_bg()
+        base.opacity(card_alpha())
     }
 }
-/// 设置页左侧导航栏底色：统一使用主题 `mantle` 阶梯，与主窗口侧边栏保持一致的平滑明度，不因黑底混合变灰。
+/// 设置页左侧导航栏底色：普通主题使用 `mantle`（略深于 `base`）；
+/// 下沉深黑主题下微沉于设置底板，保持「导航 < 底板 < 分组卡片」一致层级且不与外框 `crust` 撞色。
 pub fn settings_nav_bg() -> gpui::Hsla {
-    c(cur().mantle)
+    let th = cur();
+    if is_recessed_dark(&th) {
+        mix_solid(th.mantle, th.base, 0.36)
+    } else {
+        c(th.mantle)
+    }
 }
 /// 设置页右侧分组卡片底色：深浅与毛玻璃/实心模式下均使用 100% 干净抬升表面，浅色明亮通透、深色温和分层。
 pub fn settings_group_bg() -> gpui::Hsla {
     let th = cur();
-    if th.appearance == Appearance::Dark {
+    if is_recessed_dark(&th) {
+        mix_solid(th.surface0, th.base, 0.88)
+    } else if th.appearance == Appearance::Dark {
         mix_solid(th.surface0, th.base, 0.34)
     } else {
         mix_solid(0xffffff, th.base, 0.72)
@@ -1070,10 +1104,12 @@ pub fn settings_group_bg() -> gpui::Hsla {
 }
 /// 弹出菜单、命令面板、悬浮 HUD 与模态对话框卡片底色：
 /// GPUI 渲染层不支持对画布内下层文字做实时高斯模糊，若浮层小于 1.0 不透明度会导致底部文字/按钮直接穿透（鬼影）。
-/// 因此所有浮层统一使用 100% 实心抬升表面（深色融合 28% `surface0` 呈现悬浮层次，浅色保持纯净 `base`）。
+/// 因此所有浮层统一使用 100% 实心抬升表面（深色融合 `surface0` 呈现悬浮层次，浅色保持纯净 `base`）。
 pub fn overlay_card_bg(_opaque_fallback: f32) -> gpui::Hsla {
     let th = cur();
-    if th.appearance == Appearance::Dark {
+    if is_recessed_dark(&th) {
+        mix_solid(th.surface1, th.surface0, 0.18)
+    } else if th.appearance == Appearance::Dark {
         mix_solid(th.surface0, th.base, 0.28)
     } else {
         c(th.base)
@@ -1125,7 +1161,9 @@ pub fn glass_island_shadow() -> Option<Vec<gpui::BoxShadow>> {
 /// 卡片内底栏（如 Agent 底部状态栏、终端路径栏）：使用轻柔过渡色，不形成突兀深黑条或灰条。
 pub fn bar_bg() -> gpui::Hsla {
     let th = cur();
-    if th.appearance == Appearance::Dark {
+    if is_recessed_dark(&th) {
+        mix_solid(th.surface0, th.base, 0.55)
+    } else if th.appearance == Appearance::Dark {
         mix_solid(th.crust, th.mantle, 0.35)
     } else {
         mix_solid(th.mantle, th.base, 0.75)
@@ -1191,7 +1229,12 @@ pub fn muted_text() -> gpui::Hsla {
 }
 /// 弹出菜单 / 命令面板 / 下拉的键盘高亮行：中性微亮混色，文字保持 text。
 pub fn menu_sel_bg() -> gpui::Hsla {
-    mix_solid(cur().text, scheme().bg, 0.10)
+    let th = cur();
+    if is_recessed_dark(&th) {
+        c(th.surface1)
+    } else {
+        mix_solid(th.text, scheme().bg, 0.10)
+    }
 }
 /// 统一分隔线 / 1px 极细发丝线（深浅主题自适应低饱和中性灰，避免“框套框”粗糙感）。
 pub fn divider() -> gpui::Hsla {
@@ -1237,6 +1280,16 @@ pub fn active_border() -> gpui::Hsla {
 pub fn island_border() -> gpui::Hsla {
     glass_edge().unwrap_or_else(divider)
 }
+/// 辅助面板（侧栏、停靠栏）轮廓边：实色模式下若侧栏与外框同色（`crust == mantle`，如 Obsidian），
+/// 则无缝融为一体不画外框线，把视觉重心留给中间主画布。
+pub fn panel_border() -> gpui::Hsla {
+    let th = cur();
+    if !glass_enabled() && th.crust == th.mantle {
+        gpui::transparent_black()
+    } else {
+        island_border()
+    }
+}
 /// 按钮 / 分段滑块 / 键帽的 1px 触感微阴影。
 pub fn control_shadow() -> Vec<gpui::BoxShadow> {
     let dark = cur().appearance == Appearance::Dark;
@@ -1251,7 +1304,9 @@ pub fn control_shadow() -> Vec<gpui::BoxShadow> {
 /// 抬升小表面底色（次级按钮、键帽、空状态图标块、快捷入口图标槽）。
 pub fn elevated_surface() -> gpui::Hsla {
     let th = cur();
-    if th.appearance == Appearance::Dark {
+    if is_recessed_dark(&th) {
+        mix_solid(th.surface1, th.surface0, 0.45)
+    } else if th.appearance == Appearance::Dark {
         mix_solid(th.surface0, th.base, 0.78)
     } else {
         mix_solid(0xffffff, th.base, 0.84)
@@ -1426,7 +1481,13 @@ mod opacity_tests {
         assert_eq!(chrome_bg(), outer_bg());
 
         let themes = load_all();
-        for name in ["ShellAX Midnight", "ShellAX Daylight", "Light", "Catppuccin Latte"] {
+        for name in [
+            "Obsidian",
+            "ShellAX Midnight",
+            "ShellAX Daylight",
+            "Light",
+            "Catppuccin Latte",
+        ] {
             let th = themes
                 .iter()
                 .find(|t| t.name == name)
@@ -1477,5 +1538,32 @@ mod opacity_tests {
                 }
             }
         }
+        // 实色模式下，Obsidian 设置页保持「终端纯黑预览 < 左导航 < 主底板 < 分组卡片」柔和阶梯，且导航不与外框撞色
+        let obs = themes
+            .iter()
+            .find(|t| t.name == "Obsidian")
+            .expect("Obsidian builtin")
+            .clone();
+        let obs_base = obs.base;
+        let obs_crust = obs.crust;
+        set_scheme(Arc::new(obs.to_scheme()));
+        set_current(obs);
+        crate::config::preview(|s| {
+            s.appearance.opacity = 1.0;
+            s.appearance.theme = "Obsidian".into();
+        });
+        let term_l = hsla_luma(c(obs_base));
+        let nav_l = hsla_luma(settings_nav_bg());
+        let card_l = hsla_luma(settings_card_bg());
+        let grp_l = hsla_luma(settings_group_bg());
+        let crust_l = hsla_luma(c(obs_crust));
+        assert!(
+            term_l < nav_l && nav_l < card_l && card_l < grp_l,
+            "Obsidian settings hierarchy broken: term={term_l:.3}, nav={nav_l:.3}, card={card_l:.3}, grp={grp_l:.3}"
+        );
+        assert!(
+            nav_l < crust_l,
+            "Obsidian settings nav should stay distinct from outer crust: nav={nav_l:.3}, crust={crust_l:.3}"
+        );
     }
 }

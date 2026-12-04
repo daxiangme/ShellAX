@@ -28,7 +28,7 @@ pub fn island(id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
         .overflow_hidden()
         .bg(crate::theme::panel_bg())
         .border_1()
-        .border_color(crate::theme::island_border())
+        .border_color(crate::theme::panel_border())
 }
 
 /// The content card: sits one gentle tonal step (`card_bg` / `base`) above sidebars without inner padding,
@@ -36,6 +36,7 @@ pub fn island(id: impl Into<gpui::ElementId>) -> gpui::Stateful<Div> {
 pub fn content_card(id: &'static str) -> gpui::Stateful<Div> {
     island(id)
         .bg(crate::theme::card_bg())
+        .border_color(crate::theme::island_border())
         .flex_1()
         .min_w_0()
         .min_h_0()

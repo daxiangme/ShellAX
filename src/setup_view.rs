@@ -1065,7 +1065,7 @@ fn representative_themes(themes: &[Arc<Theme>]) -> Vec<Arc<Theme>> {
     let mut out = Vec::new();
     for (preferred, appearance) in [
         ("ShellAX Daylight", Appearance::Light),
-        ("ShellAX Midnight", Appearance::Dark),
+        ("Obsidian", Appearance::Dark),
     ] {
         let found = themes
             .iter()
@@ -1098,7 +1098,7 @@ pub fn committed_theme(completed: bool, themes: &[Arc<Theme>], cx: &App) -> Opti
             Appearance::Light
         };
         let preferred = if dark {
-            "ShellAX Midnight"
+            "Obsidian"
         } else {
             "ShellAX Daylight"
         };

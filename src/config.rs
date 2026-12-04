@@ -36,7 +36,7 @@ d!(s_auditdir, String, "~/.local/share/shellax/audit".into());
 d!(f_size, f32, 13.5);
 d!(f_lh, f32, 1.0);
 d!(f_pad, f32, 8.0);
-d!(f_opacity, f32, 0.90);
+d!(f_opacity, f32, 1.0);
 d!(f_ui, f32, 13.0);
 d!(u_scroll, usize, 10_000);
 d!(u_22, u16, 22);
@@ -119,7 +119,7 @@ impl Default for Appearance {
         Self {
             theme: s_system(),
             light_theme: "ShellAX Daylight".into(),
-            dark_theme: "ShellAX Midnight".into(),
+            dark_theme: "Obsidian".into(),
             scheme: s_system(),
             light_scheme: "Catppuccin Latte".into(),
             dark_scheme: "Catppuccin Mocha".into(),
