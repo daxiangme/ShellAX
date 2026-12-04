@@ -906,24 +906,6 @@ impl Root {
             .clone()
     }
 
-    pub(crate) fn dock_is(&self, a: actions::Action) -> bool {
-        match a {
-            actions::Action::OpenAi => self.dock_ai,
-            actions::Action::OpenHostTools => self.dock_host.is_some(),
-            actions::Action::OpenSnippets => self.dock_snip,
-            actions::Action::OpenHistory => {
-                if self.tool == activity::Tool::Agents {
-                    self.dock_agent_hist
-                } else {
-                    self.dock_hist
-                }
-            }
-            actions::Action::OpenDirectory => self.dock_dir,
-            actions::Action::OpenMcp => self.dock_mcp,
-            _ => false,
-        }
-    }
-
     /// 右侧栏卡片是否已打开。
     pub(crate) fn dock_open_flag(&self, id: &str) -> bool {
         match id {
@@ -5431,38 +5413,266 @@ impl Render for Root {
                     ),
             );
         }
-        // "+" then the empty title-bar area (window drag / double-click maximize / Windows snap),
-        // then the window's own min / max / close buttons (Windows/Linux style, PRD 5.23)
-        row = row
-            .child(tabbar)
-            .child(
-                ui::icon_button("new-tab", IconName::Plus, ui::IconBtn::Lg, t("ui.new_tab"))
-                    .ml(px(2.))
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, ev: &gpui::ClickEvent, w, cx| {
-                        // 菜单刚被“点击外部”关闭（就是这次点击）时不再重新打开，实现开关切换
-                        if this.new_menu.is_some()
-                            || this.new_menu_closed.elapsed()
-                                < std::time::Duration::from_millis(250)
-                        {
-                            this.new_menu = None;
-                            cx.notify();
-                            return;
-                        }
-                        // other modules: "+" opens that module's own kind of tab
-                        if this.new_module_tab(w, cx) {
-                            return;
-                        }
-                        let p = ev.position();
-                        this.open_new_menu(gpui::point(p.x - px(14.), p.y + px(18.)), w, cx);
-                    })),
-            )
-            .child(
-                chrome::drag_spacer("title-spacer")
-                    .min_w(px(chrome::MIN_DRAG_W))
-                    .flex_shrink_0()
-                    .flex_grow(1.),
-            );
+        let sidebar_open =
+            self.sidebar_visible && self.sb_reveal.as_ref().is_none_or(|r| r.expanding());
+        let hide_tabs = !settings_on
+            && !s.sidebar.show_nav_tabs
+            && sidebar_open
+            && self.tool.profile().tabs == activity::TabMode::HiddenWhenSidebarOpen;
+
+        if hide_tabs {
+            // Navigator-style modules (Agent, Homebrew, Tools, Ports): hide duplicate top tabs
+            // while the left navigator sidebar is open; show a clean context breadcrumb + centered
+            // Command Center pill instead. Collapsing the left sidebar automatically restores tabs.
+            let active_tab = self
+                .tabs
+                .get(self.active)
+                .filter(|t| Self::tab_module(t, cx) == ws_mod);
+            let mut crumb = div()
+                .ml(px(6.))
+                .min_w_0()
+                .max_w(px(420.))
+                .flex()
+                .items_center()
+                .gap(px(6.));
+            if is_agent_ws {
+                let agent_ic: AnyElement = active_tab
+                    .and_then(|t| {
+                        let fv = t.focused.read(cx);
+                        fv.agent_id()
+                            .or_else(|| fv.resolved_agent_id())
+                            .and_then(|aid| file_icon::agent_glyph_path(&aid))
+                    })
+                    .map(|p| ui::icon_svg(p, ui::IC_SM, c(th.accent)).into_any_element())
+                    .unwrap_or_else(|| {
+                        ui::icon_svg("shellax/agent.svg", ui::IC_SM, c(th.accent))
+                            .into_any_element()
+                    });
+                crumb = crumb.child(agent_ic);
+                if let Some(tab) = active_tab {
+                    if let Some((proj_lbl, full_dir)) = self.agent_tab_project(tab, cx) {
+                        crumb = crumb
+                            .child(
+                                div()
+                                    .id("title-ag-proj")
+                                    .flex_shrink_0()
+                                    .max_w(px(140.))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(ui::fs_body()))
+                                    .text_color(c(th.subtext))
+                                    .tooltip(ui::tip(full_dir))
+                                    .child(proj_lbl),
+                            )
+                            .child(icon(IconName::ChevronRight, ui::IC_XS, c(th.overlay0)));
+                    }
+                    let title_text = base_titles
+                        .get(self.active)
+                        .cloned()
+                        .unwrap_or_else(|| SharedString::from(t("tool.agents")));
+                    crumb = crumb.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(ui::fs_body()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(th.text))
+                            .child(title_text),
+                    );
+                    if let Some(st) = tab.focused.read(cx).agent_label().map(|(_, s)| s) {
+                        let dot: Option<AnyElement> = match st {
+                            agent::AgentState::Working => Some(ui::spinning_icon(
+                                "title-ag-spin",
+                                IconName::LoaderCircle,
+                                ui::IC_XS,
+                                c(th.accent),
+                            )),
+                            agent::AgentState::Blocked => Some(
+                                div()
+                                    .size(px(6.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(c(th.error))
+                                    .into_any_element(),
+                            ),
+                            agent::AgentState::Done => Some(
+                                div()
+                                    .size(px(6.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(c(th.success))
+                                    .into_any_element(),
+                            ),
+                            _ => None,
+                        };
+                        crumb = crumb.children(dot);
+                    }
+                } else {
+                    crumb = crumb.child(
+                        div()
+                            .text_size(px(ui::fs_body()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(th.text))
+                            .child(t("tool.agents")),
+                    );
+                }
+            } else {
+                let mod_ic: AnyElement = match self.tool {
+                    activity::Tool::Tools => {
+                        ui::icon_svg("shellax/db/toolbox.svg", ui::IC_SM, c(th.subtext))
+                            .into_any_element()
+                    }
+                    other => icon(other.icon(), ui::IC_SM, c(th.subtext)).into_any_element(),
+                };
+                crumb = crumb.child(mod_ic).child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(ui::fs_body()))
+                        .text_color(if active_tab.is_some() {
+                            c(th.subtext)
+                        } else {
+                            c(th.text)
+                        })
+                        .when(active_tab.is_none(), |d| d.font_weight(FontWeight::MEDIUM))
+                        .child(self.tool.label()),
+                );
+                if let Some(title_text) = active_tab
+                    .and_then(|_| base_titles.get(self.active))
+                    .filter(|s| s.as_ref() != self.tool.label())
+                {
+                    crumb = crumb
+                        .child(icon(IconName::ChevronRight, ui::IC_XS, c(th.overlay0)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(ui::fs_body()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c(th.text))
+                                .child(title_text.clone()),
+                        );
+                }
+            }
+
+            let cmd_center = div()
+                .id("title-cmd-center")
+                .h(px(26.))
+                .w(px(280.))
+                .min_w(px(150.))
+                .flex_shrink(1.)
+                .px(px(10.))
+                .rounded(px(ui::R_MD))
+                .bg(theme::input_bg())
+                .border_1()
+                .border_color(theme::input_border())
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(theme::hover_bg())
+                        .border_color(theme::control_border())
+                })
+                .active(|s| s.bg(theme::selected_bg()))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, w, cx| this.run(Action::CommandPalette, w, cx)))
+                .child(icon(IconName::Search, ui::IC_XS, c(th.overlay1)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(ui::fs_small()))
+                        .text_color(c(th.overlay1))
+                        .child(t("ui.cmd_center_placeholder")),
+                )
+                .child(ui::kbd(&Action::CommandPalette.binding()));
+
+            row = row
+                .child(crumb)
+                .child(
+                    chrome::drag_spacer("title-spacer-l")
+                        .min_w(px(24.))
+                        .flex_grow(1.),
+                )
+                .child(cmd_center)
+                .child(
+                    chrome::drag_spacer("title-spacer-r")
+                        .min_w(px(24.))
+                        .flex_grow(1.),
+                );
+        } else {
+            // "+" then the empty title-bar area (window drag / double-click maximize / Windows snap),
+            // then a compact Command Center trigger and window controls (Windows/Linux style, PRD 5.23)
+            let cmd_mini = div()
+                .id("title-cmd-mini")
+                .h(px(26.))
+                .px(px(8.))
+                .mr(px(4.))
+                .flex_shrink_0()
+                .rounded(px(ui::R_MD))
+                .bg(theme::input_bg())
+                .border_1()
+                .border_color(theme::input_border())
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(theme::hover_bg())
+                        .border_color(theme::control_border())
+                })
+                .active(|s| s.bg(theme::selected_bg()))
+                .tooltip(ui::tip(crate::sidebar::action_tip(
+                    t("ui.command_palette"),
+                    &Action::CommandPalette.binding(),
+                )))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, w, cx| this.run(Action::CommandPalette, w, cx)))
+                .child(icon(IconName::Search, ui::IC_XS, c(th.overlay1)))
+                .child(ui::kbd(&Action::CommandPalette.binding()));
+
+            row = row
+                .child(tabbar)
+                .child(
+                    ui::icon_button("new-tab", IconName::Plus, ui::IconBtn::Lg, t("ui.new_tab"))
+                        .ml(px(2.))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, ev: &gpui::ClickEvent, w, cx| {
+                            // 菜单刚被“点击外部”关闭（就是这次点击）时不再重新打开，实现开关切换
+                            if this.new_menu.is_some()
+                                || this.new_menu_closed.elapsed()
+                                    < std::time::Duration::from_millis(250)
+                            {
+                                this.new_menu = None;
+                                cx.notify();
+                                return;
+                            }
+                            // other modules: "+" opens that module's own kind of tab
+                            if this.new_module_tab(w, cx) {
+                                return;
+                            }
+                            let p = ev.position();
+                            this.open_new_menu(gpui::point(p.x - px(14.), p.y + px(18.)), w, cx);
+                        })),
+                )
+                .child(
+                    chrome::drag_spacer("title-spacer")
+                        .min_w(px(chrome::MIN_DRAG_W))
+                        .flex_shrink_0()
+                        .flex_grow(1.),
+                )
+                .child(cmd_mini);
+        }
         let clean_on = s.appearance.clean_mode;
         row = row.child(
             ui::icon_button_state(
