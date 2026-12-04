@@ -79,6 +79,9 @@ impl Root {
                 task: None,
             },
         );
+        if Self::tab_module(&self.tabs[at], cx) == crate::activity::Tool::Agents {
+            self.agent_session_open = true;
+        }
         self.active = at;
         self.focus_active(window, cx);
         cx.notify();

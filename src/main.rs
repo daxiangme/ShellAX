@@ -417,6 +417,9 @@ pub(crate) struct Root {
     dock_hist: bool,
     /// Agent 模块右侧「历史会话」卡片。
     dock_agent_hist: bool,
+    /// Agent 模块中间内容区是否已由用户显式点选/打开某个会话。
+    /// 启动或从其他模块切入 Agent 时默认保持 `false`，不自动打开或唤醒历史/后台会话，直到点击后再打开。
+    agent_session_open: bool,
     /// 当前右侧栏状态所属的模块（切换模块时自动按模块恢复对应卡片）。
     dock_tool_loaded: Option<activity::Tool>,
     /// 目录卡片：浏览当前选中终端的工作目录。
@@ -2375,6 +2378,9 @@ impl Root {
                 .then_some(i)
         });
         if let Some(i) = found {
+            if Self::tab_module(&self.tabs[i], cx) == activity::Tool::Agents {
+                self.agent_session_open = true;
+            }
             self.active = i;
             self.leave_settings();
             self.tabs[i].focused = pane.clone();
@@ -3512,15 +3518,17 @@ impl Root {
         self.active = (base + l.active).min(self.tabs.len() - 1);
         if !self.active_in_ws(cx) {
             let ws = self.tool.workspace();
-            let mine = self.ws_tabs(cx);
-            let last = self.ws_last.get(ws.id()).copied();
-            if let Some(i) = mine
-                .iter()
-                .copied()
-                .find(|&i| Some(Self::tab_key(&self.tabs[i])) == last)
-                .or(mine.last().copied())
-            {
-                self.active = i;
+            if !(ws == activity::Tool::Agents && !self.agent_session_open) {
+                let mine = self.ws_tabs(cx);
+                let last = self.ws_last.get(ws.id()).copied();
+                if let Some(i) = mine
+                    .iter()
+                    .copied()
+                    .find(|&i| Some(Self::tab_key(&self.tabs[i])) == last)
+                    .or(mine.last().copied())
+                {
+                    self.active = i;
+                }
             }
         }
         self.leave_settings();
@@ -3529,7 +3537,9 @@ impl Root {
             format!("{} tabs from {}", self.tabs.len(), l.saved_at),
         );
         self.toast(t("main.layout_restored").into(), cx);
-        self.focus_active(window, cx);
+        if self.active_in_ws(cx) {
+            self.focus_active(window, cx);
+        }
         self.wake_active_agent_tab_if_needed(cx);
         true
     }
@@ -3828,6 +3838,9 @@ impl Root {
     }
 
     pub(crate) fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tool.workspace() == activity::Tool::Agents && !self.agent_session_open {
+            return;
+        }
         if let Some(tab) = self.tabs.get(self.active) {
             let fh = tab.focused.read(cx).focus.clone();
             window.focus(&fh, cx);
@@ -5101,7 +5114,7 @@ impl Render for Root {
                 continue;
             }
             shown += 1;
-            let active = i == self.active && !settings_on;
+            let active = i == self.active && !settings_on && self.active_in_ws(cx);
             let renaming_this = self.tab_rename.as_ref().is_some_and(|(j, _)| *j == i);
             let panes = t.layout.leaves();
             let tab_key = panes[0].entity_id();
@@ -5197,6 +5210,13 @@ impl Render for Root {
                 .on_click(cx.listener({
                     let title = title.to_string();
                     move |this, ev: &gpui::ClickEvent, w, cx| {
+                        if this
+                            .tabs
+                            .get(i)
+                            .is_some_and(|t| Self::tab_module(t, cx) == activity::Tool::Agents)
+                        {
+                            this.agent_session_open = true;
+                        }
                         this.active = i;
                         // Switching to a terminal tab only puts it in front; the settings tab stays open.
                         this.leave_settings();
@@ -5521,9 +5541,9 @@ impl Render for Root {
             // while the left navigator sidebar is open; show a clean context breadcrumb + centered
             // Command Center pill instead. Collapsing the left sidebar automatically restores tabs.
             let active_tab = self
-                .tabs
-                .get(self.active)
-                .filter(|t| Self::tab_module(t, cx) == ws_mod);
+                .active_in_ws(cx)
+                .then(|| self.tabs.get(self.active))
+                .flatten();
             let mut crumb = div()
                 .ml(px(6.))
                 .min_w_0()
@@ -5746,20 +5766,15 @@ impl Render for Root {
 
         let workspace = if settings_on {
             settings_tab.unwrap().0.into_any_element()
+        } else if self.active_in_ws(cx) {
+            self.render_node(self.active, &self.tabs[self.active].layout, vec![], &th, cx)
         } else {
-            match self
-                .tabs
-                .get(self.active)
-                .filter(|t| Self::tab_module(t, cx) == self.tool.workspace())
-            {
-                Some(tab) => self.render_node(self.active, &tab.layout, vec![], &th, cx),
-                None => self.ws_empty(cx),
-            }
+            self.ws_empty(cx)
         };
         let cwd_bar = if settings_on {
             None
         } else if self.tool == activity::Tool::Agents {
-            (!s.appearance.clean_mode).then(|| self.agent_center_bar(cx))
+            (!s.appearance.clean_mode && self.active_in_ws(cx)).then(|| self.agent_center_bar(cx))
         } else {
             self.cwd_bar(window, cx)
         };
@@ -7430,6 +7445,7 @@ fn open_main(
                     dock_snip: false,
                     dock_hist: false,
                     dock_agent_hist: false,
+                    agent_session_open: false,
                     dock_tool_loaded: None,
                     dock_dir: false,
                     dock_mcp: false,

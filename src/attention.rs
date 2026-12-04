@@ -228,10 +228,16 @@ impl Root {
             self.tool = module;
             let _ = crate::config::update(|s| s.sidebar.tool = module.id().into());
         }
+        if module == crate::activity::Tool::Agents {
+            self.agent_session_open = true;
+        }
         self.active = ti;
         self.tabs[ti].focused = pane.clone();
         self.leave_settings();
         self.overlay = crate::Overlay::None;
+        if module == crate::activity::Tool::Agents {
+            self.wake_pending_agent_resumes_in_tab(ti, cx);
+        }
         let fh = pane.read(cx).focus.clone();
         window.focus(&fh, cx);
         cx.notify();

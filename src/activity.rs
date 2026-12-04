@@ -324,6 +324,7 @@ impl Root {
                 self.toggle_sidebar(cx);
             }
             if tool == Tool::Agents {
+                self.agent_session_open = false;
                 self.ensure_agent_hub_started(cx);
             }
             // Persist active tool only after the switched module completes its first frame,

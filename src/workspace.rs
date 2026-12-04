@@ -58,9 +58,13 @@ impl Root {
     }
     /// Is the active tab one of the current module's (false = module empty state is shown)?
     pub(crate) fn active_in_ws(&self, cx: &App) -> bool {
+        let ws = self.tool.workspace();
+        if ws == Tool::Agents && !self.agent_session_open {
+            return false;
+        }
         self.tabs
             .get(self.active)
-            .is_some_and(|t| Self::tab_module(t, cx) == self.tool.workspace())
+            .is_some_and(|t| Self::tab_module(t, cx) == ws)
     }
 
     /// Called every frame: when code made another tab active (opened a DB tab from the tree, a
@@ -73,9 +77,10 @@ impl Root {
         match self.ws_seen {
             None => {
                 // first frame after start / restore: show the remembered module's own tab
+                // (except Agent, which stays on its landing view until the user clicks a session).
                 self.ws_seen = Some(key);
-                if m != self.tool.workspace() {
-                    let ws = self.tool.workspace();
+                let ws = self.tool.workspace();
+                if m != ws && !(ws == Tool::Agents && !self.agent_session_open) {
                     let mine = self.ws_tabs(cx);
                     let last = self.ws_last.get(ws.id()).copied();
                     let pick = mine
@@ -100,7 +105,7 @@ impl Root {
             }
             _ => {}
         }
-        if m == self.tool.workspace() {
+        if self.active_in_ws(cx) {
             self.ws_last.insert(m.id(), key);
         }
         self.wake_active_agent_tab_if_needed(cx);
@@ -110,6 +115,13 @@ impl Root {
     pub(crate) fn show_module(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ws = self.tool.workspace();
         if self.active_in_ws(cx) {
+            return;
+        }
+        if ws == Tool::Agents && !self.agent_session_open {
+            // Keep Agent on its landing view until the user explicitly clicks a session.
+            self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
+            window.blur(cx);
+            cx.notify();
             return;
         }
         let mine = self.ws_tabs(cx);
@@ -139,6 +151,8 @@ impl Root {
             .collect();
         if let Some(&i) = same.iter().rev().find(|&&i| i < near).or(same.first()) {
             self.active = i;
+        } else if closed_module == Tool::Agents {
+            self.agent_session_open = false;
         }
         self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
     }
@@ -202,7 +216,10 @@ impl Root {
         if mine.is_empty() {
             return;
         }
-        let pos = mine.iter().position(|&i| i == self.active);
+        let pos = self
+            .active_in_ws(cx)
+            .then(|| mine.iter().position(|&i| i == self.active))
+            .flatten();
         let n = mine.len();
         let next = match pos {
             Some(p) => {
@@ -220,6 +237,9 @@ impl Root {
                 }
             }
         };
+        if self.tool.workspace() == Tool::Agents {
+            self.agent_session_open = true;
+        }
         self.active = mine[next];
     }
 

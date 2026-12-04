@@ -3046,9 +3046,12 @@ impl Root {
                     .is_some_and(|sid| sid == meta.id)
             });
             if let Some(pane) = existing {
+                let had_pending = pane.read(cx).pending_agent_resume.is_some();
                 self.focus_pane_anywhere(&pane, window, cx);
-                if pane.read(cx).pending_agent_resume.is_some() {
-                    self.wake_pending_agent_resumes_in_tab(self.active, cx);
+                if had_pending {
+                    if pane.read(cx).pending_agent_resume.is_some() {
+                        self.wake_pending_agent_resumes_in_tab(self.active, cx);
+                    }
                 } else {
                     let needs_relaunch = {
                         let v = pane.read(cx);
@@ -3193,6 +3196,7 @@ impl Root {
         }
         let fh = pane.read(cx).focus.clone();
         self.tool = Tool::Agents;
+        self.agent_session_open = true;
         let _ = config::update(|s| s.sidebar.tool = Tool::Agents.id().into());
         self.tabs.push(Tab {
             layout: Node::Leaf(pane.clone()),
@@ -3223,10 +3227,14 @@ impl Root {
                 .is_some_and(|sid| sid == meta.id)
         });
         let active_agent_target = self
-            .tabs
-            .get(self.active)
-            .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
-            .map(|t| t.focused.clone());
+            .active_in_ws(cx)
+            .then(|| {
+                self.tabs
+                    .get(self.active)
+                    .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
+                    .map(|t| t.focused.clone())
+            })
+            .flatten();
         let (false, Some(target)) = (already_open, active_agent_target) else {
             self.resume_history_session(meta, false, window, cx);
             return;
@@ -3321,6 +3329,7 @@ impl Root {
         });
         let fh = pane.read(cx).focus.clone();
         self.tool = Tool::Agents;
+        self.agent_session_open = true;
         let _ = config::update(|s| s.sidebar.tool = Tool::Agents.id().into());
         self.tabs.push(Tab {
             layout: Node::Leaf(pane.clone()),
@@ -3613,6 +3622,7 @@ impl Root {
         let fh = first_pane.read(cx).focus.clone();
         self.agent_hub.new_task = None;
         self.tool = Tool::Agents;
+        self.agent_session_open = true;
         let _ = config::update(|s| s.sidebar.tool = Tool::Agents.id().into());
         self.tabs.push(Tab {
             layout,
@@ -5659,7 +5669,10 @@ fn render_grouped_session_row_el(
 
     pub(crate) fn collect_running_agent_rows(&self, cx: &App) -> Vec<RunningRow> {
         let mut out = Vec::new();
-        let active_pane = self.tabs.get(self.active).map(|t| t.focused.entity_id());
+        let active_pane = self
+            .active_in_ws(cx)
+            .then(|| self.tabs.get(self.active).map(|t| t.focused.entity_id()))
+            .flatten();
         for (ti, tab) in self.tabs.iter().enumerate() {
             let has_wt = tab.task.as_ref().and_then(|t| t.worktree.as_ref()).is_some();
             let branch = tab.task.as_ref().and_then(|t| t.branch.clone());

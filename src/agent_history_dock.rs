@@ -150,6 +150,9 @@ fn truncate_snippet(text: &str, max_chars: usize) -> String {
 impl Root {
     /// Resolve the active Agent session's project name for default "This Project" scoping.
     fn active_agent_project_name(&self, cx: &App) -> Option<String> {
+        if !self.active_in_ws(cx) {
+            return None;
+        }
         let tab = self
             .tabs
             .get(self.active)
