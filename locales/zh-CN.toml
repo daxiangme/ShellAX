@@ -2863,7 +2863,6 @@
 "db.add_stage" = "加入暂存"
 "db.add_commit" = "添加并提交"
 "db.copy_markdown" = "复制 Markdown"
-"ui.cmd_center_placeholder" = "搜索主机、命令、会话…"
 "ag.live_sessions" = "会话"
 "ag.history_dock_title" = "历史会话"
 "ag.history_dock_tip" = "查看并恢复历史会话"

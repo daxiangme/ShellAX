@@ -2863,7 +2863,6 @@
 "db.add_stage" = "Stage"
 "db.add_commit" = "Add & commit"
 "db.copy_markdown" = "Copy Markdown"
-"ui.cmd_center_placeholder" = "Search hosts, commands, sessions…"
 "ag.live_sessions" = "Sessions"
 "ag.history_dock_title" = "Session History"
 "ag.history_dock_tip" = "Browse and resume historical sessions"

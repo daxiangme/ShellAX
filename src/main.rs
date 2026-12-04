@@ -5562,86 +5562,15 @@ impl Render for Root {
                 }
             }
 
-            let cmd_center = div()
-                .id("title-cmd-center")
-                .h(px(26.))
-                .w(px(280.))
-                .min_w(px(150.))
-                .flex_shrink(1.)
-                .px(px(10.))
-                .rounded(px(ui::R_MD))
-                .bg(theme::input_bg())
-                .border_1()
-                .border_color(theme::input_border())
-                .cursor_pointer()
-                .hover(|s| {
-                    s.bg(theme::hover_bg())
-                        .border_color(theme::control_border())
-                })
-                .active(|s| s.bg(theme::selected_bg()))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, w, cx| this.run(Action::CommandPalette, w, cx)))
-                .child(icon(IconName::Search, ui::IC_XS, c(th.overlay1)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_size(px(ui::fs_small()))
-                        .text_color(c(th.overlay1))
-                        .child(t("ui.cmd_center_placeholder")),
-                )
-                .child(ui::kbd(&Action::CommandPalette.binding()));
-
-            row = row
-                .child(crumb)
-                .child(
-                    chrome::drag_spacer("title-spacer-l")
-                        .min_w(px(24.))
-                        .flex_grow(1.),
-                )
-                .child(cmd_center)
-                .child(
-                    chrome::drag_spacer("title-spacer-r")
-                        .min_w(px(24.))
-                        .flex_grow(1.),
-                );
+            row = row.child(crumb).child(
+                chrome::drag_spacer("title-spacer")
+                    .min_w(px(chrome::MIN_DRAG_W))
+                    .flex_shrink_0()
+                    .flex_grow(1.),
+            );
         } else {
             // "+" then the empty title-bar area (window drag / double-click maximize / Windows snap),
-            // then a compact Command Center trigger and window controls (Windows/Linux style, PRD 5.23)
-            let cmd_mini = div()
-                .id("title-cmd-mini")
-                .h(px(26.))
-                .px(px(8.))
-                .mr(px(4.))
-                .flex_shrink_0()
-                .rounded(px(ui::R_MD))
-                .bg(theme::input_bg())
-                .border_1()
-                .border_color(theme::input_border())
-                .cursor_pointer()
-                .hover(|s| {
-                    s.bg(theme::hover_bg())
-                        .border_color(theme::control_border())
-                })
-                .active(|s| s.bg(theme::selected_bg()))
-                .tooltip(ui::tip(crate::sidebar::action_tip(
-                    t("ui.command_palette"),
-                    &Action::CommandPalette.binding(),
-                )))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, w, cx| this.run(Action::CommandPalette, w, cx)))
-                .child(icon(IconName::Search, ui::IC_XS, c(th.overlay1)))
-                .child(ui::kbd(&Action::CommandPalette.binding()));
-
+            // then the window's own min / max / close buttons (Windows/Linux style, PRD 5.23)
             row = row
                 .child(tabbar)
                 .child(
@@ -5671,9 +5600,22 @@ impl Render for Root {
                         .min_w(px(chrome::MIN_DRAG_W))
                         .flex_shrink_0()
                         .flex_grow(1.),
-                )
-                .child(cmd_mini);
+                );
         }
+        row = row.child(
+            ui::icon_button(
+                "title-palette",
+                IconName::Command,
+                ui::IconBtn::Lg,
+                crate::sidebar::action_tip(
+                    t("ui.command_palette"),
+                    &Action::CommandPalette.binding(),
+                ),
+            )
+            .mr(px(2.))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, w, cx| this.run(Action::CommandPalette, w, cx))),
+        );
         let clean_on = s.appearance.clean_mode;
         row = row.child(
             ui::icon_button_state(
