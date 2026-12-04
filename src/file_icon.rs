@@ -211,28 +211,92 @@ const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/agent.svg"),
     ),
     (
+        "shellax/agents/question.svg",
+        include_bytes!("../assets/icons/agents/question.svg"),
+    ),
+    (
         "shellax/agents/claude.svg",
         include_bytes!("../assets/icons/agents/claude.svg"),
+    ),
+    (
+        "shellax/agents/claude_highlight.svg",
+        include_bytes!("../assets/icons/agents/claude_highlight.svg"),
+    ),
+    (
+        "shellax/agents/claude_eyes.svg",
+        include_bytes!("../assets/icons/agents/claude_eyes.svg"),
     ),
     (
         "shellax/agents/antigravity.svg",
         include_bytes!("../assets/icons/agents/antigravity.svg"),
     ),
     (
+        "shellax/agents/antigravity_red.svg",
+        include_bytes!("../assets/icons/agents/antigravity_red.svg"),
+    ),
+    (
+        "shellax/agents/antigravity_yellow.svg",
+        include_bytes!("../assets/icons/agents/antigravity_yellow.svg"),
+    ),
+    (
+        "shellax/agents/antigravity_green.svg",
+        include_bytes!("../assets/icons/agents/antigravity_green.svg"),
+    ),
+    (
         "shellax/agents/codex.svg",
         include_bytes!("../assets/icons/agents/codex.svg"),
+    ),
+    (
+        "shellax/agents/codex_a.svg",
+        include_bytes!("../assets/icons/agents/codex_a.svg"),
+    ),
+    (
+        "shellax/agents/codex_b.svg",
+        include_bytes!("../assets/icons/agents/codex_b.svg"),
     ),
     (
         "shellax/agents/gemini.svg",
         include_bytes!("../assets/icons/agents/gemini.svg"),
     ),
     (
+        "shellax/agents/gemini_tl.svg",
+        include_bytes!("../assets/icons/agents/gemini_tl.svg"),
+    ),
+    (
+        "shellax/agents/gemini_bl.svg",
+        include_bytes!("../assets/icons/agents/gemini_bl.svg"),
+    ),
+    (
+        "shellax/agents/gemini_br.svg",
+        include_bytes!("../assets/icons/agents/gemini_br.svg"),
+    ),
+    (
         "shellax/agents/grok.svg",
         include_bytes!("../assets/icons/agents/grok.svg"),
     ),
     (
+        "shellax/agents/grok_ring.svg",
+        include_bytes!("../assets/icons/agents/grok_ring.svg"),
+    ),
+    (
+        "shellax/agents/grok_slash.svg",
+        include_bytes!("../assets/icons/agents/grok_slash.svg"),
+    ),
+    (
         "shellax/agents/opencode.svg",
         include_bytes!("../assets/icons/agents/opencode.svg"),
+    ),
+    (
+        "shellax/agents/opencode_frame.svg",
+        include_bytes!("../assets/icons/agents/opencode_frame.svg"),
+    ),
+    (
+        "shellax/agents/opencode_chevron.svg",
+        include_bytes!("../assets/icons/agents/opencode_chevron.svg"),
+    ),
+    (
+        "shellax/agents/opencode_cursor.svg",
+        include_bytes!("../assets/icons/agents/opencode_cursor.svg"),
     ),
     (
         "shellax/db/docker.svg",
@@ -586,6 +650,7 @@ pub fn db_glyph(kind: &str, size: f32, color: gpui::Hsla) -> gpui::Svg {
 }
 
 /// Embedded brand SVG path for a coding agent CLI (`claude`, `agy`/`antigravity`, `codex`, etc.).
+#[allow(dead_code)]
 pub fn agent_glyph_path(agent_id: &str) -> Option<&'static str> {
     match agent_id.to_ascii_lowercase().as_str() {
         "claude" => Some("shellax/agents/claude.svg"),
@@ -596,6 +661,82 @@ pub fn agent_glyph_path(agent_id: &str) -> Option<&'static str> {
         "opencode" => Some("shellax/agents/opencode.svg"),
         _ => None,
     }
+}
+
+/// Layered multi-color brand icon specification `(svg_path, 0xRRGGBB)` for a coding agent CLI.
+fn agent_color_layers(agent_id: &str, dark: bool) -> Option<&'static [(&'static str, u32)]> {
+    const CLAUDE_DARK: &[(&str, u32)] = &[
+        ("shellax/agents/claude.svg", 0xe07850),
+        ("shellax/agents/claude_highlight.svg", 0xf5a480),
+        ("shellax/agents/claude_eyes.svg", 0x1b1412),
+    ];
+    const CLAUDE_LIGHT: &[(&str, u32)] = &[
+        ("shellax/agents/claude.svg", 0xd96b43),
+        ("shellax/agents/claude_highlight.svg", 0xf09572),
+        ("shellax/agents/claude_eyes.svg", 0x261a16),
+    ];
+    const AGY: &[(&str, u32)] = &[
+        ("shellax/agents/antigravity.svg", 0x4285f4),
+        ("shellax/agents/antigravity_red.svg", 0xea4335),
+        ("shellax/agents/antigravity_yellow.svg", 0xfbbc04),
+        ("shellax/agents/antigravity_green.svg", 0x34a853),
+    ];
+    const CODEX_DARK: &[(&str, u32)] = &[
+        ("shellax/agents/codex_a.svg", 0x10a37f),
+        ("shellax/agents/codex_b.svg", 0x34d399),
+    ];
+    const CODEX_LIGHT: &[(&str, u32)] = &[
+        ("shellax/agents/codex_a.svg", 0x0d8a6a),
+        ("shellax/agents/codex_b.svg", 0x10b981),
+    ];
+    const GEMINI: &[(&str, u32)] = &[
+        ("shellax/agents/gemini.svg", 0x4285f4),
+        ("shellax/agents/gemini_tl.svg", 0xf472b6),
+        ("shellax/agents/gemini_bl.svg", 0x8b5cf6),
+        ("shellax/agents/gemini_br.svg", 0x22d3ee),
+    ];
+    const GROK_DARK: &[(&str, u32)] = &[
+        ("shellax/agents/grok_ring.svg", 0xd8dee9),
+        ("shellax/agents/grok_slash.svg", 0xfb923c),
+    ];
+    const GROK_LIGHT: &[(&str, u32)] = &[
+        ("shellax/agents/grok_ring.svg", 0x334155),
+        ("shellax/agents/grok_slash.svg", 0xea580c),
+    ];
+    const OPENCODE: &[(&str, u32)] = &[
+        ("shellax/agents/opencode_frame.svg", 0x818cf8),
+        ("shellax/agents/opencode_chevron.svg", 0x22d3ee),
+        ("shellax/agents/opencode_cursor.svg", 0xfbbf24),
+    ];
+
+    match agent_id.to_ascii_lowercase().as_str() {
+        "claude" => Some(if dark { CLAUDE_DARK } else { CLAUDE_LIGHT }),
+        "agy" | "antigravity" => Some(AGY),
+        "codex" => Some(if dark { CODEX_DARK } else { CODEX_LIGHT }),
+        "gemini" => Some(GEMINI),
+        "grok" => Some(if dark { GROK_DARK } else { GROK_LIGHT }),
+        "opencode" => Some(OPENCODE),
+        _ => None,
+    }
+}
+
+/// Multi-color brand icon for a coding agent CLI (`claude`, `agy`, `codex`, `gemini`, `grok`, `opencode`).
+/// Falls back to a colored terminal icon for unknown agent IDs.
+pub fn agent_color_icon(agent_id: &str, size: f32) -> AnyElement {
+    let dark = crate::theme::cur().appearance == crate::theme::Appearance::Dark;
+    if let Some(layers) = agent_color_layers(agent_id, dark) {
+        let mut stack = div().relative().size(px(size)).flex_shrink_0();
+        for &(path, hex) in layers {
+            stack = stack.child(layer(path, size, gpui::Hsla::from(rgb(hex))));
+        }
+        return stack.into_any_element();
+    }
+    crate::ui::icon(
+        crate::ui::IconName::Terminal,
+        size,
+        crate::theme::c(crate::theme::cur().accent),
+    )
+    .into_any_element()
 }
 
 #[cfg(test)]
@@ -614,6 +755,13 @@ mod db_glyph_tests {
         for aid in ["claude", "agy", "antigravity", "codex", "gemini", "grok", "opencode"] {
             let p = agent_glyph_path(aid).expect("agent glyph path");
             assert!(FILES.iter().any(|(f, _)| *f == p), "{aid}");
+            for dark in [true, false] {
+                let layers = agent_color_layers(aid, dark).expect("agent color layers");
+                assert!(layers.len() >= 2, "{aid} should have multi-color layers");
+                for &(lp, _) in layers {
+                    assert!(FILES.iter().any(|(f, _)| *f == lp), "missing layer {lp}");
+                }
+            }
         }
         for (p, b) in FILES {
             assert!(std::str::from_utf8(b).unwrap().starts_with("<svg"), "{p}");

@@ -5555,11 +5555,9 @@ impl Render for Root {
                 let agent_ic: AnyElement = active_tab
                     .and_then(|t| {
                         let fv = t.focused.read(cx);
-                        fv.agent_id()
-                            .or_else(|| fv.resolved_agent_id())
-                            .and_then(|aid| file_icon::agent_glyph_path(&aid))
+                        fv.agent_id().or_else(|| fv.resolved_agent_id())
                     })
-                    .map(|p| ui::icon_svg(p, ui::IC_SM, c(th.accent)).into_any_element())
+                    .map(|aid| file_icon::agent_color_icon(&aid, ui::IC_SM))
                     .unwrap_or_else(|| {
                         ui::icon_svg("shellax/agent.svg", ui::IC_SM, c(th.accent))
                             .into_any_element()
