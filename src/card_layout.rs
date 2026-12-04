@@ -6,8 +6,13 @@ use gpui::{div, prelude::*, px, Div};
 /// Height of a tab pill inside the title/tab row.
 pub const TAB_PILL_H: f32 = 28.;
 /// Gap between the tab row's top edge and the tab pills; the card keeps the same gap below the
-/// tab row (implicitly, the row's lower half) and above the status bar.
+/// tab row (implicitly, the row's lower half) and above the status bar (implicitly, the bar's upper half).
 pub const EDGE_GAP: f32 = (crate::chrome::TAB_H - TAB_PILL_H) / 2.;
+/// Height of interactive pills/buttons inside the bottom status bar.
+pub const STATUS_BTN_H: f32 = 19.;
+/// Height of the bottom status bar: symmetric `EDGE_GAP` above and below its `STATUS_BTN_H` pills,
+/// mirroring the top tab row (`EDGE_GAP + TAB_PILL_H + EDGE_GAP`).
+pub const STATUS_H: f32 = STATUS_BTN_H + 2. * EDGE_GAP;
 /// Horizontal gap between cards (sidebar card, content card, right dock, icon strip).
 pub const CARD_GAP: f32 = 3.;
 /// 模块内容区（终端、SFTP、数据库等）与内容卡片边缘的间距，也是卡片内子卡片之间的间隙。内容卡片本身不带内边距，
@@ -68,6 +73,7 @@ mod tests {
         // gap above the card equals the gap above the tab pills, and the status-bar gap matches it
         assert_eq!(EDGE_GAP, 4.);
         assert!(EDGE_GAP + TAB_PILL_H * 1. + EDGE_GAP == crate::chrome::TAB_H);
+        assert_eq!(EDGE_GAP + STATUS_BTN_H + EDGE_GAP, STATUS_H);
         // inter-island gutter stays tighter than inner module padding, and module padding fits inside the corner radius
         assert!(CARD_GAP <= EDGE_GAP && CARD_GAP <= CARD_PAD);
         assert!(CARD_PAD * 2. >= CARD_RADIUS && SUB_RADIUS <= CARD_RADIUS);

@@ -5915,20 +5915,11 @@ impl Render for Root {
         } else {
             theme::display_name(&th.name)
         };
-        let org = ssh_term_proto::managed::get();
-        let mode = org
-            .as_ref()
-            .map_or(s.permissions.mode, |m| m.clamp_mode(s.permissions.mode));
-        let mode_col = match mode {
-            Mode::Ask => c(th.accent),
-            Mode::Plan => c(th.info),
-            Mode::Auto => c(th.warning),
-        };
         let sb_btn = |id: &'static str| {
             div()
                 .id(id)
                 .px(px(6.))
-                .h(px(19.))
+                .h(px(card_layout::STATUS_BTN_H))
                 .rounded(px(ui::R_SM))
                 .flex()
                 .items_center()
@@ -5943,11 +5934,14 @@ impl Render for Root {
                 .bg(c(th.overlay0).opacity(0.45))
                 .flex_shrink_0()
         };
-        // 状态栏：24px 极简静默底栏（无多余顶框与竖线干扰，保持岛卡片悬浮呼吸感）
+        // 状态栏：极简静默底栏，自身上下各含 EDGE_GAP (4px) 对称留白（与顶部标签栏对称）
         let statusbar = show_statusbar.then(|| {
             div()
-                .h(px(24.))
-                .px_3()
+                .id("statusbar")
+                .group("statusbar")
+                .h(px(card_layout::STATUS_H))
+                .pl_3()
+                .pr_2()
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -5997,24 +5991,11 @@ impl Render for Root {
                         .child(theme_label),
                 )
                 .child(
-                    sb_btn("mode-btn")
-                        .rounded_full()
-                        .px(px(7.))
-                        .bg(mode_col.opacity(0.11))
-                        .text_color(mode_col)
-                        .font_weight(FontWeight::MEDIUM)
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            this.run(Action::CyclePermissionMode, w, cx)
-                        }))
-                        .child(icon(IconName::Shield, ui::IC_XS, mode_col))
-                        .child(tf("main.perm_status", &[("mode", &mode.label())]))
-                        .when(org.is_some(), |d| {
-                            d.child(div().pl_1().child(t("main.org_badge")))
-                        }),
-                )
-                .child(
                     sb_btn("sb-hide")
+                        .ml(px(-4.))
                         .px(px(3.))
+                        .invisible()
+                        .group_hover("statusbar", |s| s.visible())
                         .tooltip(crate::ui::tip(t("ui.hide_bar")))
                         .on_click(cx.listener(|this, _, _w, cx| {
                             this.report(config::update(|s| s.terminal.show_statusbar = false), cx);
@@ -6123,7 +6104,7 @@ impl Render for Root {
                             .flex_shrink_0()
                             .flex()
                             .flex_col()
-                            .pb(px(card_layout::EDGE_GAP))
+                            .when(!show_statusbar, |d| d.pb(px(card_layout::EDGE_GAP)))
                             .child(sb),
                     );
                 }
@@ -6163,6 +6144,13 @@ impl Render for Root {
                 self.dock_shown = false;
             }
         }
+        let work_pb = if show_bottom {
+            card_layout::CARD_GAP
+        } else if !show_statusbar {
+            card_layout::EDGE_GAP
+        } else {
+            0.
+        };
         let work_row = div()
             .flex_1()
             .min_h_0()
@@ -6170,7 +6158,7 @@ impl Render for Root {
             .flex()
             .flex_row()
             .items_stretch()
-            .pb(px(card_layout::EDGE_GAP))
+            .when(work_pb > 0., |d| d.pb(px(work_pb)))
             .when(!show_right_rail, |d| d.pr(px(card_layout::EDGE_GAP)))
             .child(work)
             .when(show_right_rail, |d| d.child(self.tool_rail(cx)));
@@ -6204,7 +6192,7 @@ impl Render for Root {
                         } else {
                             card_layout::EDGE_GAP
                         }))
-                        .pb(px(card_layout::EDGE_GAP))
+                        .when(!show_statusbar, |d| d.pb(px(card_layout::EDGE_GAP)))
                         .child(self.bottom_panel(cx));
                     match self.bottom_anim {
                         Some((show, seq)) => motion::slide(
