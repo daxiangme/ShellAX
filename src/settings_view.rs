@@ -4913,12 +4913,6 @@ impl Render for SettingsView {
         // The settings view is a tab page, so it fills the tab body instead of a fixed-size card.
         // `compact` keeps the category rail from squeezing the form in a narrow window.
         let compact = f32::from(window.viewport_size().width) < 980.0;
-        // When liquid-glass transparency is active, never stack an extra sheet fill over `content_card`.
-        let sheet = if crate::theme::glass_enabled() {
-            gpui::transparent_black()
-        } else {
-            c(th.base)
-        };
         let query = self.search.read(cx).value().to_string().to_lowercase();
         let mut rows = self.rows();
         // light / dark theme pickers only matter when following the system appearance
@@ -4947,6 +4941,7 @@ impl Render for SettingsView {
             .gap(px(1.))
             .p(px(10.))
             .bg(crate::theme::settings_nav_bg())
+            .rounded_bl(px(crate::card_layout::CARD_RADIUS - 1.))
             .border_r_1()
             .border_color(crate::theme::divider())
             .child(div().pb_2().child(ui::search_field(&self.search, false)));
@@ -5106,12 +5101,12 @@ impl Render for SettingsView {
                 let _ = me_close.update(cx, |_, cx| cx.emit(SettingsEvent::Close));
             })),
         );
+        // 背景统一由外层圆角 `content_card` 绘制，避免 GPUI 矩形 overflow 裁切导致无圆角子节点在四角露底。
         div()
             .size_full()
             .min_w_0()
             .flex()
             .flex_col()
-            .bg(sheet)
             .child(header)
             .child(
                 div()

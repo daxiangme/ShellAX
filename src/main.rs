@@ -4373,7 +4373,13 @@ impl Root {
             Action::SplitAuto => self.split(None, window, cx),
             Action::SplitRight => self.split(Some(Dir::Vertical), window, cx),
             Action::SplitDown => self.split(Some(Dir::Horizontal), window, cx),
-            Action::ClosePane => self.close_pane(window, cx),
+            Action::ClosePane => {
+                if self.settings_active() {
+                    self.close_settings(window, cx);
+                } else {
+                    self.close_pane(window, cx);
+                }
+            }
             Action::NextTab | Action::PrevTab => {
                 // cycles inside the current module's tabs
                 if self.settings_active() {
@@ -5012,19 +5018,22 @@ impl Render for Root {
             .flex()
             .items_center()
             .overflow_hidden();
+        let show_left_col = !settings_on;
         let hide_left_strip = s.left_strip_auto_hide();
-        let show_right_rail = !s.right_rail_hidden();
-        let show_statusbar = s.statusbar_visible();
-        // 侧栏收起后标签栏左移贴近红黄绿按钮：仅在左侧活动栏仍保留时扣除其宽度，否则留出完整红绿灯宽度
-        let collapsed_pad = if hide_left_strip {
+        let show_right_rail = !settings_on && !s.right_rail_hidden();
+        let show_statusbar = !settings_on && s.statusbar_visible();
+        let show_bottom = !settings_on && self.bottom_open;
+        // 侧栏收起后标签栏左移贴近红黄绿按钮：仅在左侧活动栏仍保留时扣除其宽度，否则留出完整红绿灯宽度；
+        // 打开设置时左侧工作区壳层整体隐藏，顶栏同样让出完整红绿灯宽度。
+        let collapsed_pad = if !show_left_col || hide_left_strip {
             chrome::LIGHTS_W
         } else {
             (chrome::LIGHTS_W - activity::STRIP_W - CARD_GAP).max(4.)
         };
-        row = if mac && !chrome::NATIVE_LIGHTS && !self.sidebar_visible {
+        row = if mac && !chrome::NATIVE_LIGHTS && (!show_left_col || !self.sidebar_visible) {
             row.child(self.lights(window, cx))
         } else if mac && chrome::NATIVE_LIGHTS {
-            let p_sb = if self.sidebar_visible {
+            let p_sb = if show_left_col && self.sidebar_visible {
                 self.sb_reveal
                     .as_ref()
                     .map_or(1., |r| r.progress())
@@ -5033,7 +5042,7 @@ impl Render for Root {
                 0.
             };
             row.pl(px(2. + (collapsed_pad - 2.) * (1. - p_sb)))
-        } else if hide_left_strip && !self.sidebar_visible {
+        } else if !show_left_col || (hide_left_strip && !self.sidebar_visible) {
             row.pl(px(card_layout::EDGE_GAP))
         } else {
             row.pl(px(4.))
@@ -5755,7 +5764,15 @@ impl Render for Root {
             )
             .mr(px(4.))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, w, cx| this.run(Action::OpenSettings, w, cx))),
+            .on_click(cx.listener(|this, _, w, cx| {
+                if this.settings_active() {
+                    this.leave_settings();
+                    this.focus_active(w, cx);
+                    cx.notify();
+                } else {
+                    this.run(Action::OpenSettings, w, cx);
+                }
+            })),
         );
         row = match win_ctl {
             Some(wc) => row.child(wc),
@@ -5802,9 +5819,7 @@ impl Render for Root {
             .when_some(self.freeze_w, |d, w| d.w(px(w)).flex_shrink_0())
             .child(workspace);
         let center = card_layout::content_card("center")
-            .when(settings_on && theme::glass_enabled(), |d| {
-                d.bg(theme::settings_card_bg())
-            })
+            .when(settings_on, |d| d.bg(theme::settings_card_bg()))
             .child(
                 div()
                     .flex_1()
@@ -6018,11 +6033,11 @@ impl Render for Root {
             .flex_row()
             .items_stretch()
             .gap(px(CARD_GAP));
-        let strip = self.activity_strip(cx).into_any_element();
         if self.sb_reveal.is_some() {
             window.request_animation_frame();
         }
-        {
+        if show_left_col {
+            let strip = self.activity_strip(cx).into_any_element();
             // 宽度跟着进度从 0（隐藏图标栏时）或 STRIP_W 收到面板全宽，内容保持全宽被裁切（不淡入淡出），旁边的内容区一起让位。
             // 展开状态与动画中图标栏结构完全一致，收起且开启隐藏图标栏时连同 36px 活动栏一起让出空间。
             // 「ShellAX」只放在面板上方，随面板一起被裁掉。
@@ -6127,6 +6142,9 @@ impl Render for Root {
             } else {
                 content = content.pl(px(card_layout::EDGE_GAP));
             }
+        } else {
+            let _ = crate::attention::summary_and_sync_badge(self, cx);
+            content = content.pl(px(card_layout::EDGE_GAP));
         }
         // 右侧栏自己带左侧间隙，并让间隙跟着栏宽一起收掉，避免收起结束时缝突然消失
         let mut work = div()
@@ -6136,12 +6154,14 @@ impl Render for Root {
             .flex()
             .flex_row()
             .child(center);
-        if !self.clean_docks_hidden {
-            if let Some(col) = self.dock_column(window, cx) {
-                work = work.child(col);
+        if !settings_on {
+            if !self.clean_docks_hidden {
+                if let Some(col) = self.dock_column(window, cx) {
+                    work = work.child(col);
+                }
+            } else {
+                self.dock_shown = false;
             }
-        } else {
-            self.dock_shown = false;
         }
         let work_row = div()
             .flex_1()
@@ -6163,7 +6183,7 @@ impl Render for Root {
             .flex_col()
             .child(row)
             .child(work_row);
-        if self.bottom_open {
+        if show_bottom {
             right = right
                 .on_drag_move(cx.listener(
                     |this, ev: &gpui::DragMoveEvent<activity::BottomResize>, _w, cx| {
