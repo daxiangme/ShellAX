@@ -837,6 +837,9 @@ pub struct Sidebar {
     /// 是否在导航型模块（Agent、Homebrew、工具箱、端口）中强制显示顶部标签。
     #[serde(default)]
     pub show_nav_tabs: bool,
+    /// 进入纯净模式前左侧栏的展开状态；退出纯净模式时据此完整还原（跨重启保持一致）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_prev_sidebar: Option<bool>,
     /// 两张卡片展开时上方卡片占的高度比例（0.15–0.85）。
     pub dock_split: f32,
     /// 工具箱里输入与输出两个大文本区的分配比例（输入占的份额，0.2–0.8），所有工具共用一个值。
@@ -864,6 +867,7 @@ impl Default for Sidebar {
             dock_open_by_tool: BTreeMap::new(),
             dock_min_by_tool: BTreeMap::new(),
             show_nav_tabs: false,
+            clean_prev_sidebar: None,
             dock_split: 0.5,
             tools_split: 0.5,
         }
@@ -1838,11 +1842,15 @@ mod tests {
         assert!(s.pane_actions_visible());
 
         s.appearance.clean_mode = true;
+        s.sidebar.clean_prev_sidebar = Some(true);
         assert!(s.left_strip_auto_hide());
         assert!(s.right_rail_hidden());
         assert!(!s.cwd_bar_visible());
         assert!(!s.statusbar_visible());
         assert!(!s.pane_actions_visible());
+        let text = toml::to_string_pretty(&s).unwrap();
+        let parsed = Settings::parse(&text).unwrap();
+        assert_eq!(parsed.sidebar.clean_prev_sidebar, Some(true));
     }
     #[test]
     fn per_module_dock_persistence_and_fallback() {

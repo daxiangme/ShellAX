@@ -436,6 +436,10 @@ pub(crate) struct Root {
     dock_min: HashSet<&'static str>,
     /// 右侧栏已打开卡片的打开顺序（最后一个最近打开），单卡片模式据此保留最近一张，并随配置保存。
     dock_order: Vec<&'static str>,
+    /// 纯净模式下临时隐藏右侧卡片（不改动各模块已打开卡片配置，退出纯净模式立即恢复）。
+    clean_docks_hidden: bool,
+    /// 进入纯净模式前底部工具面板是否打开；退出纯净模式时还原。
+    clean_prev_bottom: Option<bool>,
     /// 左侧主机列表中已折叠的分区（只存内存）
     sb_fold: HashSet<&'static str>,
     /// Share of the right column given to the top card when two or more are expanded.
@@ -656,7 +660,20 @@ impl Root {
             Some(r) => !r.expanding(),
             None => !self.sidebar_visible,
         };
+        self.set_sidebar_visible(want_open, cx);
+    }
+
+    /// Animate and persist the left sidebar to the target `want_open` state.
+    pub(crate) fn set_sidebar_visible(&mut self, want_open: bool, cx: &mut Context<Self>) {
+        let cur_open = match &self.sb_reveal {
+            Some(r) => r.expanding(),
+            None => self.sidebar_visible,
+        };
         let _ = config::update(|s| s.sidebar.panel_hidden = !want_open);
+        if cur_open == want_open {
+            cx.notify();
+            return;
+        }
         if motion::reduced() {
             self.sidebar_visible = want_open;
             self.sb_reveal = None;
@@ -689,6 +706,57 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// Enter or exit Clean Mode, snapshotting pre-clean layout state on entry and restoring
+    /// left sidebar, right dock cards, and bottom panel cleanly on exit.
+    pub(crate) fn apply_clean_mode(&mut self, enable: bool, cx: &mut Context<Self>) {
+        let sb_open_now = match &self.sb_reveal {
+            Some(r) => r.expanding(),
+            None => self.sidebar_visible,
+        };
+        if enable {
+            self.report(
+                config::update(|s| {
+                    s.appearance.clean_mode = true;
+                    if s.sidebar.clean_prev_sidebar.is_none() {
+                        s.sidebar.clean_prev_sidebar = Some(sb_open_now);
+                    }
+                }),
+                cx,
+            );
+            self.clean_docks_hidden = true;
+            if self.clean_prev_bottom.is_none() {
+                self.clean_prev_bottom = Some(self.bottom_open);
+            }
+            if self.bottom_open {
+                self.bottom_open = false;
+                self.bottom_anim = None;
+            }
+            if sb_open_now {
+                self.set_sidebar_visible(false, cx);
+            }
+        } else {
+            let prev_sb = config::get().sidebar.clean_prev_sidebar;
+            let prev_bottom_cfg = config::get().sidebar.bottom_open;
+            self.report(
+                config::update(|s| {
+                    s.appearance.clean_mode = false;
+                    s.sidebar.clean_prev_sidebar = None;
+                }),
+                cx,
+            );
+            self.clean_docks_hidden = false;
+            let want_bottom = self.clean_prev_bottom.take().unwrap_or(prev_bottom_cfg);
+            if want_bottom && !self.bottom_open {
+                self.bottom_open = true;
+                self.bottom_anim = None;
+            }
+            if let Some(want_sb) = prev_sb {
+                self.set_sidebar_visible(want_sb, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn default_toast_dur(kind: ToastKind) -> std::time::Duration {
@@ -945,6 +1013,7 @@ impl Root {
     /// 右侧栏打开卡片的唯一登记入口（切换、主机工具、AI、「保存为常用命令」都经此）：
     /// 在调用方置好自己的打开标志后调用；记录打开顺序、展开该卡片，单卡片模式下关掉其余卡片，并保存到配置。
     pub(crate) fn open_dock_exclusive(&mut self, id: &'static str) {
+        self.clean_docks_hidden = false;
         self.dock_min.remove(id);
         self.dock_order.retain(|x| *x != id);
         self.dock_order.push(id);
@@ -4168,11 +4237,9 @@ impl Root {
                     }
                     SettingsEvent::Changed(path) => {
                         this.settings_dirty.push(path.clone());
-                        if path == "appearance.clean_mode"
-                            && config::get().appearance.clean_mode
-                            && this.sidebar_visible
-                        {
-                            this.toggle_sidebar(cx);
+                        if path == "appearance.clean_mode" {
+                            let on = config::get().appearance.clean_mode;
+                            this.apply_clean_mode(on, cx);
                         }
                         if path == "sidebar.dock_multi" && !config::get().sidebar.dock_multi {
                             this.collapse_docks_to_latest(window, cx);
@@ -4397,10 +4464,7 @@ impl Root {
             Action::ToggleSidebar => self.toggle_sidebar(cx),
             Action::ToggleCleanMode => {
                 let next = !config::get().appearance.clean_mode;
-                self.report(config::update(|s| s.appearance.clean_mode = next), cx);
-                if next && self.sidebar_visible {
-                    self.toggle_sidebar(cx);
-                }
+                self.apply_clean_mode(next, cx);
             }
             Action::ToggleRightRail => {
                 self.report(
@@ -5695,7 +5759,7 @@ impl Render for Root {
         let cwd_bar = if settings_on {
             None
         } else if self.tool == activity::Tool::Agents {
-            Some(self.agent_center_bar(cx))
+            (!s.appearance.clean_mode).then(|| self.agent_center_bar(cx))
         } else {
             self.cwd_bar(window, cx)
         };
@@ -6059,8 +6123,12 @@ impl Render for Root {
             .flex()
             .flex_row()
             .child(center);
-        if let Some(col) = self.dock_column(window, cx) {
-            work = work.child(col);
+        if !self.clean_docks_hidden {
+            if let Some(col) = self.dock_column(window, cx) {
+                work = work.child(col);
+            }
+        } else {
+            self.dock_shown = false;
         }
         let work_row = div()
             .flex_1()
@@ -7375,6 +7443,8 @@ fn open_main(
                     dock_host: None,
                     dock_min: HashSet::new(),
                     dock_order: vec![],
+                    clean_docks_hidden: config::get().appearance.clean_mode,
+                    clean_prev_bottom: None,
                     sb_fold: HashSet::new(),
                     dock_split: config::get().sidebar.dock_split.clamp(0.15, 0.85),
                     dock_reveal: None,
@@ -7411,7 +7481,8 @@ fn open_main(
                     ws_seen: None,
                     ws_last: HashMap::new(),
                     tool: activity::Tool::from_id(&config::get().sidebar.tool),
-                    bottom_open: config::get().sidebar.bottom_open,
+                    bottom_open: !config::get().appearance.clean_mode
+                        && config::get().sidebar.bottom_open,
                     bottom_tab: activity::Bottom::from_id(&config::get().sidebar.bottom_tab),
                     bottom_h: config::get().sidebar.bottom_height.clamp(120., 600.),
                     exec_log: Default::default(),
