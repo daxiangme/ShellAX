@@ -21,14 +21,18 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollWheelEvent, ShapedLine, SharedString,
     StrikethroughStyle, StyleRefinement, Subscription, TextAlign, TextRun, UnderlineStyle, Window,
 };
+use gpui_component::input::{InputEvent, InputState};
 use ssh_term_proto::agent::{self, AgentState, DetectionInput, Manifest};
 use ssh_term_proto::boxdraw;
 use ssh_term_proto::policy::{self, Effect, Risk};
 use ssh_term_proto::ssh::SshTarget;
 use ssh_term_proto::suggest::{
-    cwd_matches, DirFile, History, InputTracker, Key, MatchSource, SuggestCtx,
+    cwd_matches, DirFile, History, InputTracker, Key, MatchSource, SnippetCandidate, SuggestCtx,
+    SuggestOptions,
 };
-use ssh_term_proto::term::{Session, Size};
+use ssh_term_proto::term::{
+    CommandMark, HintItem, PathHit, SearchMatch, SearchOpts, Session, Size,
+};
 
 use crate::theme::{c, cur, scheme, term_color, Scheme, Theme};
 use crate::ui;
@@ -140,6 +144,7 @@ pub struct PaintState {
     /// Debounces / freezes PTY resizes during animations and drags.
     pub gate: crate::motion::SizeGate,
     pub cell_w: f32,
+    pub pad: f32,
     pub origin: gpui::Point<Pixels>,
     pub bounds: Bounds<Pixels>,
     pub focused: bool,
@@ -151,6 +156,9 @@ pub struct PaintState {
     /// rectangular (Alt+drag) selection
     pub sel_block: bool,
     pub hover_link: Option<(i32, usize, usize)>,
+    /// Full-buffer terminal search matches and active match index for grid & scrollbar painting.
+    pub search_matches: Vec<SearchMatch>,
+    pub search_cur: Option<usize>,
 }
 
 // ---------------------------------------------------------------- grid layer (cached)
@@ -256,6 +264,7 @@ impl Render for GridLayer {
                 let reserve = scrollbar_reserve(pad, history);
                 let mut s = st.borrow_mut();
                 s.cell_w = cw;
+                s.pad = pad;
                 s.bounds = bounds;
                 s.origin = bounds.origin + point(px(pad), px(pad));
                 let cols = ((f32::from(bounds.size.width) - 2.0 * pad - reserve) / cw)
@@ -291,17 +300,25 @@ impl Render for GridLayer {
                 let _ = bounds;
                 let Some(s) = session else { return };
                 let st = st2.borrow();
-                let (cw, origin, sel, block, hover) =
-                    (st.cell_w, st.origin, st.sel, st.sel_block, st.hover_link);
+                let (cw, origin, sel, block, hover, search_matches, search_cur) = (
+                    st.cell_w,
+                    st.origin,
+                    st.sel,
+                    st.sel_block,
+                    st.hover_link,
+                    st.search_matches.clone(),
+                    st.search_cur,
+                );
                 drop(st);
                 let mut term = s.term.lock().unwrap();
-                let (ncols, nrows, offset, history) = {
+                let (ncols, nrows, offset, history, in_alt) = {
                     let g = term.grid();
                     (
                         g.columns(),
                         g.screen_lines(),
                         g.display_offset(),
                         g.history_size(),
+                        term.mode().contains(TermMode::ALT_SCREEN),
                     )
                 };
                 let key = CacheKey {
@@ -361,6 +378,30 @@ impl Render for GridLayer {
                             col,
                         ));
                     }
+                    if !search_matches.is_empty() {
+                        let line = l as i32 - offset as i32;
+                        let mut mi = search_matches.partition_point(|m| m.start.0 < line);
+                        while mi < search_matches.len() && search_matches[mi].start.0 == line {
+                            let m = search_matches[mi];
+                            let col_start = m.start.1.min(ncols);
+                            let col_end = (m.end.1 + 1).min(ncols);
+                            if col_end > col_start {
+                                let hl_col = if search_cur == Some(mi) {
+                                    c(th.warning).opacity(0.62)
+                                } else {
+                                    c(th.warning).opacity(0.26)
+                                };
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(origin.x + px(col_start as f32 * cw), y),
+                                        size(px((col_end - col_start) as f32 * cw), px(lh)),
+                                    ),
+                                    hl_col,
+                                ));
+                            }
+                            mi += 1;
+                        }
+                    }
                     if let Some(t) = &row.text {
                         let _ = t.paint(
                             point(origin.x, y),
@@ -392,6 +433,46 @@ impl Render for GridLayer {
                             lh,
                             color,
                         );
+                    }
+                }
+                // OSC 133 command status dots in the left padding gutter for completed prompts (normal screen only).
+                let gutter_margin = f32::from(origin.x - bounds.origin.x);
+                let dot_sz = 4.0f32;
+                if !in_alt && gutter_margin >= dot_sz {
+                    let vis_top_abs = history.saturating_sub(offset);
+                    let vis_end_abs = vis_top_abs.saturating_add(nrows);
+                    let dots: Vec<(usize, bool)> = {
+                        let marks = s.cmd_marks.lock().unwrap();
+                        marks
+                            .iter()
+                            .filter_map(|m| {
+                                let code = m.exit_code?;
+                                if m.prompt_abs_line >= vis_top_abs
+                                    && m.prompt_abs_line < vis_end_abs
+                                {
+                                    Some((m.prompt_abs_line - vis_top_abs, code == 0))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    };
+                    if !dots.is_empty() {
+                        let dot_x = bounds.origin.x + px((gutter_margin - dot_sz) * 0.5);
+                        for (row_idx, ok) in dots {
+                            let dot_y = origin.y + px(row_idx as f32 * lh + (lh - dot_sz) * 0.5);
+                            let dot_col = if ok { c(th.success) } else { c(th.error) }.opacity(0.85);
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        point(dot_x, dot_y),
+                                        size(px(dot_sz), px(dot_sz)),
+                                    ),
+                                    dot_col,
+                                )
+                                .corner_radii(px(dot_sz * 0.5)),
+                            );
+                        }
                     }
                 }
                 // Inline Sixel/Kitty images at their anchored rows (natural pixel size).
@@ -426,11 +507,35 @@ impl Render for GridLayer {
                 }
                 // scrollbar (only when there is scrollback)
                 if history > 0 {
-                    let track_h = f32::from(bounds.size.height) - 8.0;
-                    let total = (history + nrows) as f32;
+                    let track_h = (f32::from(bounds.size.height) - 8.0).max(1.0);
+                    let total = (history + nrows).max(1) as f32;
                     let thumb_h = (nrows as f32 / total * track_h).max(24.0);
                     let top = (history - offset) as f32 / history as f32 * (track_h - thumb_h);
                     let x = bounds.origin.x + bounds.size.width - px(SCROLLBAR_W);
+                    // subtle search match ticks on the scrollbar track
+                    if !search_matches.is_empty() {
+                        let cur_line = search_cur
+                            .and_then(|i| search_matches.get(i))
+                            .map(|m| m.start.0);
+                        let mut last_line = None;
+                        for m in &search_matches {
+                            if last_line == Some(m.start.0) {
+                                continue;
+                            }
+                            last_line = Some(m.start.0);
+                            let abs_line = (m.start.0 + history as i32).max(0) as f32;
+                            let frac = (abs_line / total).clamp(0.0, 1.0);
+                            let ty = bounds.origin.y + px(4.0 + frac * (track_h - 2.0).max(0.0));
+                            let is_cur = cur_line == Some(m.start.0);
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(x + px(1.), ty),
+                                    size(px(SCROLLBAR_W - 3.), px(2.)),
+                                ),
+                                c(th.warning).opacity(if is_cur { 0.95 } else { 0.55 }),
+                            ));
+                        }
+                    }
                     let alpha = if offset > 0 { 0.75 } else { 0.35 };
                     window.paint_quad(
                         fill(
@@ -867,16 +972,31 @@ struct HistPop {
 enum PopKey {
     Select(usize),
     Accept(usize),
+    Delete(usize),
     Close,
     CloseAndPass,
     Pass,
 }
 
+fn is_deletable_source(src: MatchSource) -> bool {
+    matches!(
+        src,
+        MatchSource::DirHistory | MatchSource::ProjectHistory | MatchSource::GlobalHistory
+    )
+}
+
 /// Key handling for the dropdown: nothing is selected when it opens; Up/Down select, Enter/Tab
-/// fill the selected row; Enter with nothing selected closes it and runs the typed line; Esc closes.
-fn pop_key(sel: Option<usize>, n: usize, key: &str) -> PopKey {
+/// fill the selected row; Shift+Delete/Shift+Backspace remove the selected row; Enter with
+/// nothing selected closes it and runs the typed line; Esc closes.
+fn pop_key(sel: Option<usize>, n: usize, key: &str, shift: bool) -> PopKey {
     if n == 0 {
         return PopKey::Pass;
+    }
+    if shift {
+        return match (key, sel) {
+            ("delete" | "backspace", Some(i)) => PopKey::Delete(i.min(n - 1)),
+            _ => PopKey::Pass,
+        };
     }
     match (key, sel) {
         ("down", None) => PopKey::Select(0),
@@ -918,6 +1038,14 @@ struct DirCmdCache {
     files: Vec<DirFile>,
     fetched_at: Instant,
     in_flight: bool,
+}
+
+struct PendingHistCmd {
+    cmd: String,
+    cwd: Option<String>,
+    started_at: Instant,
+    start_abs_line: usize,
+    seq: u64,
 }
 
 pub struct TermView {
@@ -996,8 +1124,12 @@ pub struct TermView {
     /// (text, press Enter, approved_by, capture channel).
     pty_ask: Option<(String, bool, String, Option<flume::Sender<StepOutput>>)>,
     pty_write_ok: bool,
-    /// terminal search (Ctrl+Shift+F): query, current match, last result
+    /// terminal search (Cmd+F / Ctrl+Shift+F): real InputState, options, matches
     pub search: Option<SearchBar>,
+    /// Quick-select keyboard hints overlay (Ctrl+Shift+H).
+    quick_select: Option<QuickSelect>,
+    /// New terminal output arrived while scrolled up (`display_offset > 0`).
+    unread_while_scrolled: bool,
     /// Last command failed (OSC 133;D non-zero): (command, exit code) → "Explain" button.
     pub failed: Option<(String, i32)>,
     exit_seen: u64,
@@ -1006,6 +1138,13 @@ pub struct TermView {
     hist_pop: Option<HistPop>,
     hist_pop_seq: u64,
     dir_cache: Option<DirCmdCache>,
+    snippet_cache: Vec<SnippetCandidate>,
+    snippets_fetched_at: Option<Instant>,
+    snippets_loading: bool,
+    pending_hist: Option<PendingHistCmd>,
+    pending_hist_seq: u64,
+    last_ok_cmd: Option<String>,
+    osc133_seen: bool,
     /// Enter already written to the PTY in this key handler.
     enter_sent: bool,
     /// Input the dropdown was closed for (Esc / accepted); it reopens once the input changes.
@@ -1079,13 +1218,21 @@ struct LineState {
     at_eol: bool,
     prompt_col: Option<usize>,
     alt_screen: bool,
+    abs_cursor_line: usize,
 }
 
-#[derive(Default, Clone)]
 pub struct SearchBar {
-    pub query: String,
-    pub cur: Option<(BPoint, BPoint)>,
-    pub found: Option<bool>,
+    pub input: Entity<InputState>,
+    pub opts: SearchOpts,
+    pub matches: Vec<SearchMatch>,
+    pub cur_idx: Option<usize>,
+    pub regex_err: Option<String>,
+    _sub: Subscription,
+}
+
+struct QuickSelect {
+    hints: Vec<HintItem>,
+    typed: String,
 }
 
 /// Result of one executed AI plan step (already redacted / withheld per policy).
@@ -1346,6 +1493,7 @@ impl TermView {
         };
         let st = Rc::new(RefCell::new(PaintState {
             cell_w: 8.0,
+            pad: crate::term_pad(),
             blink_on: true,
             ..Default::default()
         }));
@@ -1481,6 +1629,8 @@ impl TermView {
             pty_ask: None,
             pty_write_ok: false,
             search: None,
+            quick_select: None,
+            unread_while_scrolled: false,
             last_agent: None,
             failed: None,
             exit_seen: 0,
@@ -1488,6 +1638,13 @@ impl TermView {
             hist_pop: None,
             hist_pop_seq: 0,
             dir_cache: None,
+            snippet_cache: Vec::new(),
+            snippets_fetched_at: None,
+            snippets_loading: false,
+            pending_hist: None,
+            pending_hist_seq: 0,
+            last_ok_cmd: None,
+            osc133_seen: false,
             enter_sent: false,
             hist_pop_dismissed: None,
             ai_inline: None,
@@ -1577,65 +1734,361 @@ impl TermView {
         }
     }
 
-    /// Search bar input: typing edits the query (incremental), Enter / Shift+Enter = next / previous,
-    /// Escape closes. Matches are shown as the selection and scrolled into view.
-    fn search_key(&mut self, k: &gpui::Keystroke, cx: &mut Context<Self>) {
+    /// Open (or focus) the terminal search bar backed by a real GPUI `InputState` (paste + IME).
+    pub fn open_search(
+        &mut self,
+        initial: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hist_pop = None;
+        self.quick_select = None;
+        if let Some(bar) = &self.search {
+            let input = bar.input.clone();
+            if let Some(q) = initial {
+                input.update(cx, |s, cx| {
+                    s.set_value(q, window, cx);
+                    s.focus(window, cx);
+                    s.select_all(window, cx);
+                });
+                self.run_search(cx);
+            } else {
+                input.update(cx, |s, cx| {
+                    s.focus(window, cx);
+                    s.select_all(window, cx);
+                });
+            }
+            cx.notify();
+            return;
+        }
+        let input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(t("term.search_placeholder"));
+            if let Some(q) = &initial {
+                s.set_value(q.clone(), window, cx);
+            }
+            s
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _w, cx| match ev {
+            InputEvent::Change => this.run_search(cx),
+            InputEvent::PressEnter { shift, .. } => this.search_step(!*shift, cx),
+            _ => {}
+        });
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.search = Some(SearchBar {
+            input,
+            opts: SearchOpts::default(),
+            matches: Vec::new(),
+            cur_idx: None,
+            regex_err: None,
+            _sub: sub,
+        });
+        if initial.as_deref().is_some_and(|q| !q.is_empty()) {
+            self.run_search(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Close the terminal search bar, clear match highlights, and restore focus to the terminal.
+    pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search = None;
+        {
+            let mut st = self.st.borrow_mut();
+            st.search_matches.clear();
+            st.search_cur = None;
+        }
+        window.focus(&self.focus, cx);
+        self.repaint_grid(cx);
+        cx.notify();
+    }
+
+    fn toggle_search_opt(&mut self, which: u8, cx: &mut Context<Self>) {
         let Some(bar) = self.search.as_mut() else {
             return;
         };
-        let forward = match k.key.as_str() {
-            "escape" => {
-                self.search = None;
-                cx.notify();
-                return;
-            }
-            "enter" => !k.modifiers.shift,
-            "backspace" => {
-                bar.query.pop();
-                bar.cur = None;
-                false
-            }
-            _ => {
-                let Some(ch) = k
-                    .key_char
-                    .as_ref()
-                    .filter(|_| !k.modifiers.control && !k.modifiers.platform)
-                else {
-                    return;
-                };
-                bar.query.push_str(ch);
-                bar.cur = None;
-                false
-            }
-        };
-        self.search_step(forward, cx);
+        match which {
+            0 => bar.opts.case_sensitive = !bar.opts.case_sensitive,
+            1 => bar.opts.regex = !bar.opts.regex,
+            2 => bar.opts.whole_word = !bar.opts.whole_word,
+            _ => return,
+        }
+        self.run_search(cx);
     }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.session.clone() else {
+            return;
+        };
+        let Some((query, opts)) = self
+            .search
+            .as_ref()
+            .map(|b| (b.input.read(cx).value().to_string(), b.opts))
+        else {
+            return;
+        };
+        if query.is_empty() {
+            if let Some(bar) = self.search.as_mut() {
+                bar.matches.clear();
+                bar.cur_idx = None;
+                bar.regex_err = None;
+            }
+            {
+                let mut st = self.st.borrow_mut();
+                st.search_matches.clear();
+                st.search_cur = None;
+            }
+            self.repaint_grid(cx);
+            cx.notify();
+            return;
+        }
+        let mut t = s.term.lock().unwrap();
+        let res = ssh_term_proto::term::search_all(&*t, &query, opts, 5000);
+        match res {
+            Ok(matches) => {
+                let g = t.grid();
+                let vp_bottom = (g.screen_lines() as i32 - 1) - g.display_offset() as i32;
+                let cur_idx = pick_initial_search_match(&matches, vp_bottom);
+                if let Some(idx) = cur_idx {
+                    scroll_grid_to_line(&mut t, matches[idx].start.0);
+                }
+                let at_bottom = t.grid().display_offset() == 0;
+                drop(t);
+                if at_bottom {
+                    self.unread_while_scrolled = false;
+                }
+                {
+                    let mut st = self.st.borrow_mut();
+                    st.search_matches = matches.clone();
+                    st.search_cur = cur_idx;
+                }
+                if let Some(bar) = self.search.as_mut() {
+                    bar.matches = matches;
+                    bar.cur_idx = cur_idx;
+                    bar.regex_err = None;
+                }
+            }
+            Err(err) => {
+                drop(t);
+                {
+                    let mut st = self.st.borrow_mut();
+                    st.search_matches.clear();
+                    st.search_cur = None;
+                }
+                if let Some(bar) = self.search.as_mut() {
+                    bar.matches.clear();
+                    bar.cur_idx = None;
+                    bar.regex_err = Some(err);
+                }
+            }
+        }
+        self.repaint_grid(cx);
+        cx.notify();
+    }
+
     pub fn search_step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(s) = self.session.clone() else {
             return;
         };
+        let need_run = self
+            .search
+            .as_ref()
+            .is_some_and(|b| b.matches.is_empty() && b.regex_err.is_none());
+        if need_run {
+            self.run_search(cx);
+            return;
+        }
         let Some(bar) = self.search.as_mut() else {
             return;
         };
-        let mut t = s.term.lock().unwrap();
-        // a fresh query searches backwards from the bottom (newest output first)
-        let m = ssh_term_proto::term::search(&*t, &bar.query, bar.cur.map(|c| c.0), forward);
-        bar.found = (!bar.query.is_empty()).then_some(m.is_some());
-        if let Some((a, b)) = m {
-            bar.cur = Some((a, b));
-            t.scroll_to_point(alacritty_terminal::index::Point::new(
-                Line(a.0),
-                Column(a.1),
-            ));
-            drop(t);
-            let mut st = self.st.borrow_mut();
-            st.sel = Some((a, b));
-            st.sel_block = false;
+        let n = bar.matches.len();
+        if n == 0 {
+            return;
+        }
+        let next_idx = if forward {
+            bar.cur_idx.map(|i| (i + 1) % n).unwrap_or(0)
         } else {
-            drop(t);
+            bar.cur_idx.map(|i| (i + n - 1) % n).unwrap_or(n - 1)
+        };
+        bar.cur_idx = Some(next_idx);
+        let m = bar.matches[next_idx];
+        {
+            let mut t = s.term.lock().unwrap();
+            scroll_grid_to_line(&mut t, m.start.0);
+            if t.grid().display_offset() == 0 {
+                self.unread_while_scrolled = false;
+            }
+        }
+        self.st.borrow_mut().search_cur = Some(next_idx);
+        self.repaint_grid(cx);
+        cx.notify();
+    }
+
+    /// Jump viewport to the nearest earlier (`prev == true`) or later (`prev == false`) OSC 133 command prompt.
+    pub fn jump_command(&mut self, prev: bool, cx: &mut Context<Self>) {
+        let Some(s) = self.session.clone() else {
+            return;
+        };
+        if self.in_alt_screen() {
+            return;
+        }
+        let marks: Vec<CommandMark> = s.cmd_marks.lock().unwrap().iter().cloned().collect();
+        let mut t = s.term.lock().unwrap();
+        let g = t.grid();
+        let history = g.history_size();
+        let cur_offset = g.display_offset();
+        let Some(target_offset) = compute_jump_command_target(&marks, history, cur_offset, prev)
+        else {
+            return;
+        };
+        if target_offset != cur_offset {
+            t.scroll_display(Scroll::Delta(target_offset as i32 - cur_offset as i32));
+        }
+        let now_offset = t.grid().display_offset();
+        drop(t);
+        self.quick_select = None;
+        if now_offset == 0 {
+            self.unread_while_scrolled = false;
         }
         self.repaint_grid(cx);
         cx.notify();
+    }
+
+    /// Copy the most recent OSC 133 command's output lines to the clipboard.
+    pub fn copy_last_output(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.session.clone() else {
+            return;
+        };
+        let marks: Vec<CommandMark> = s.cmd_marks.lock().unwrap().iter().cloned().collect();
+        let text = {
+            let t = s.term.lock().unwrap();
+            let g = t.grid();
+            let history = g.history_size();
+            let cur_abs = (history as i64 + g.cursor.point.line.0 as i64).max(0) as usize;
+            marks.iter().rev().find_map(|m| {
+                if m.output_start_abs_line.is_none() && m.end_abs_line.is_none() {
+                    return None;
+                }
+                let start = m
+                    .output_start_abs_line
+                    .unwrap_or_else(|| m.prompt_abs_line.saturating_add(1));
+                let end = m.end_abs_line.unwrap_or(cur_abs);
+                let out = extract_abs_lines(g, start, end);
+                (!out.is_empty()).then_some(out)
+            })
+        };
+        match text {
+            Some(out) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(out));
+                cx.emit(TermEvent::Toast(t("term.copied_output").to_string()));
+            }
+            None => {
+                cx.emit(TermEvent::Toast(t("term.no_cmd_output").to_string()));
+            }
+        }
+    }
+
+    /// Clear scrollback history, visible viewport, search highlights, and redraw prompt cleanly.
+    pub fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.session.clone() else {
+            return;
+        };
+        let alt = self.in_alt_screen();
+        s.clear_scrollback();
+        {
+            let mut st = self.st.borrow_mut();
+            st.sel = None;
+            st.search_matches.clear();
+            st.search_cur = None;
+        }
+        if let Some(bar) = self.search.as_mut() {
+            bar.matches.clear();
+            bar.cur_idx = None;
+        }
+        self.pending_hist = None;
+        self.failed = None;
+        self.unread_while_scrolled = false;
+        self.quick_select = None;
+        if !alt {
+            // `Session::clear_scrollback` clears the visible screen too; Ctrl+L immediately redraws the prompt.
+            s.write(vec![0x0c]);
+        }
+        self.repaint_grid(cx);
+        cx.notify();
+    }
+
+    /// Toggle keyboard-driven Quick Select hints for visible URLs, IPs, UUIDs, paths, and hashes.
+    pub fn toggle_quick_select(&mut self, cx: &mut Context<Self>) {
+        if self.quick_select.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let Some(s) = &self.session else {
+            return;
+        };
+        let visible_lines: Vec<String> = {
+            let t = s.term.lock().unwrap();
+            let g = t.grid();
+            let off = g.display_offset() as i32;
+            (0..g.screen_lines())
+                .map(|r| row_chars(g, r as i32 - off))
+                .collect()
+        };
+        let hints = ssh_term_proto::term::extract_hints(&visible_lines);
+        if hints.is_empty() {
+            cx.emit(TermEvent::Toast(t("term.quick_select_empty").to_string()));
+            return;
+        }
+        self.search = None;
+        {
+            let mut st = self.st.borrow_mut();
+            st.search_matches.clear();
+            st.search_cur = None;
+        }
+        self.hist_pop = None;
+        self.ctx_menu = None;
+        self.quick_select = Some(QuickSelect {
+            hints,
+            typed: String::new(),
+        });
+        self.repaint_grid(cx);
+        cx.notify();
+    }
+
+    fn quick_select_pick(&mut self, text: String, paste: bool, cx: &mut Context<Self>) {
+        self.quick_select = None;
+        if paste {
+            self.paste_text(text, cx);
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            let preview = truncate_caption(&text, 48);
+            cx.emit(TermEvent::Toast(tf(
+                "term.quick_select_copied",
+                &[("text", &preview)],
+            )));
+        }
+        cx.notify();
+    }
+
+    fn quick_select_key(&mut self, k: &gpui::Keystroke, cx: &mut Context<Self>) {
+        if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
+            return;
+        }
+        let Some(qs) = self.quick_select.as_mut() else {
+            return;
+        };
+        match step_quick_select_input(&qs.hints, &mut qs.typed, k.key.as_str()) {
+            QuickSelectStep::Cancel => {
+                self.quick_select = None;
+                cx.notify();
+            }
+            QuickSelectStep::Picked(text) => {
+                self.quick_select_pick(text, k.modifiers.shift, cx);
+            }
+            QuickSelectStep::Updated => {
+                cx.notify();
+            }
+            QuickSelectStep::Ignored => {}
+        }
     }
 
     fn repaint_grid(&self, cx: &mut Context<Self>) {
@@ -1687,7 +2140,31 @@ impl TermView {
             let seq = s.exit_seq.load(Ordering::Relaxed);
             if seq != self.exit_seen {
                 self.exit_seen = seq;
+                self.osc133_seen = true;
                 let code = *s.last_exit.lock().unwrap();
+                if let Some(p) = self.pending_hist.take() {
+                    let elapsed_ms = p.started_at.elapsed().as_millis() as u64;
+                    let keep = match code {
+                        Some(c) if config::get().suggest.ignore_failed => {
+                            ssh_term_proto::suggest::should_record_exit(&p.cmd, c, elapsed_ms)
+                        }
+                        _ => true,
+                    };
+                    if keep {
+                        if self.history.lock().unwrap().add_with_prev(
+                            &p.cmd,
+                            p.cwd.as_deref(),
+                            self.last_ok_cmd.as_deref(),
+                        ) {
+                            self.last_ok_cmd = Some(p.cmd);
+                        }
+                    } else if let Some(c) = code {
+                        self.history
+                            .lock()
+                            .unwrap()
+                            .penalize_or_evict_failed(&p.cmd, c);
+                    }
+                }
                 if let Some((t0, cmd)) = self.cmd_started.take() {
                     let secs = t0.elapsed().as_secs();
                     let lim = config::get().notify.long_command_secs;
@@ -1711,9 +2188,21 @@ impl TermView {
                 self.maybe_refresh_dir_cache(true, cx);
             }
         }
+        if self.offset() > 0 {
+            if !self.unread_while_scrolled {
+                self.unread_while_scrolled = true;
+                cx.notify();
+            }
+        } else if self.unread_while_scrolled {
+            self.unread_while_scrolled = false;
+            cx.notify();
+        }
         self.last_activity = Instant::now();
         self.st.borrow_mut().blink_on = true;
         if let Some(ls) = self.line_state() {
+            if ls.prompt_col.is_some() {
+                self.osc133_seen = true;
+            }
             if !ls.alt_screen && ls.prompt_col.is_none() {
                 self.tracker.observe_screen(&ls.before_cursor);
             }
@@ -2063,10 +2552,6 @@ impl TermView {
         String::new()
     }
 
-    pub fn agent_started(&self) -> Option<Instant> {
-        self.agent_started
-    }
-
     pub fn agent_label(&self) -> Option<(String, AgentState)> {
         self.agent
             .map(|(i, st)| (agent::display_name(&self.manifests[i].id).to_string(), st))
@@ -2317,11 +2802,13 @@ fn clip_caption(s: &str) -> String {
             let ch = row[Column(col)].c;
             ch == ' ' || ch == '\0'
         });
+        let abs_cursor_line = (cur.line.0 - g.topmost_line().0).max(0) as usize;
         Some(LineState {
             before_cursor: before,
             at_eol,
             prompt_col,
             alt_screen: t.mode().contains(TermMode::ALT_SCREEN),
+            abs_cursor_line,
         })
     }
 
@@ -2437,7 +2924,166 @@ fn clip_caption(s: &str) -> String {
             .map(|c| c.files.as_slice())
             .unwrap_or(&[])
     }
+    fn has_shell_integration(&self) -> bool {
+        if self.osc133_seen {
+            return true;
+        }
+        self.session.as_ref().is_some_and(|s| {
+            s.exit_seq.load(Ordering::Relaxed) > 0 || s.prompt_mark.lock().unwrap().is_some()
+        })
+    }
+    fn in_alt_screen(&self) -> bool {
+        self.mode().contains(TermMode::ALT_SCREEN)
+    }
+    fn read_lines_between(&self, start_abs: usize, end_abs: usize) -> Vec<String> {
+        let Some(s) = &self.session else {
+            return vec![];
+        };
+        let t = s.term.lock().unwrap();
+        let g = t.grid();
+        let ncols = g.columns();
+        if ncols == 0 {
+            return vec![];
+        }
+        let top = g.topmost_line().0;
+        let total = (g.bottommost_line().0 - top + 1).max(0) as usize;
+        let end = end_abs.min(total);
+        let from = start_abs.min(end).max(end.saturating_sub(24));
+        if from >= end {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        for idx in from..end {
+            let row = &g[Line(top + idx as i32)];
+            for col in 0..ncols {
+                let cell = &row[Column(col)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                cur.push(if cell.c == '\0' { ' ' } else { cell.c });
+            }
+            if !row[Column(ncols - 1)].flags.contains(Flags::WRAPLINE) {
+                out.push(cur.trim_end().to_string());
+                cur.clear();
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur.trim_end().to_string());
+        }
+        out
+    }
+    fn commit_pending_by_output(&mut self, p: PendingHistCmd) {
+        let end_abs = self.abs_cursor_line();
+        let lines = if end_abs > p.start_abs_line.saturating_add(1) {
+            self.read_lines_between(p.start_abs_line.saturating_add(1), end_abs)
+        } else {
+            let recent = self.read_lines_between(end_abs.saturating_sub(24), end_abs);
+            extract_output_after_cmd(&recent, &p.cmd)
+        };
+        if ssh_term_proto::suggest::output_looks_failed(&lines) {
+            self.history
+                .lock()
+                .unwrap()
+                .penalize_or_evict_failed(&p.cmd, 127);
+        } else if self.history.lock().unwrap().add_with_prev(
+            &p.cmd,
+            p.cwd.as_deref(),
+            self.last_ok_cmd.as_deref(),
+        ) {
+            self.last_ok_cmd = Some(p.cmd);
+        }
+    }
+    fn schedule_pending_hist_settle(&self, seq: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for _ in 0..3 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(750))
+                    .await;
+                let Ok(done) = this.update(cx, |v, _| {
+                    if v.pending_hist.as_ref().is_none_or(|p| p.seq != seq)
+                        || v.has_shell_integration()
+                    {
+                        return true;
+                    }
+                    if v.in_alt_screen() {
+                        return false;
+                    }
+                    if v.last_activity.elapsed() >= Duration::from_millis(400) {
+                        if let Some(p) = v.pending_hist.take() {
+                            v.commit_pending_by_output(p);
+                        }
+                        return true;
+                    }
+                    false
+                }) else {
+                    return;
+                };
+                if done {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+    fn maybe_refresh_snippets(&mut self, cx: &mut Context<Self>) {
+        let cfg = config::get();
+        if !cfg.suggest.enabled || !cfg.suggest.include_snippets || self.snippets_loading {
+            return;
+        }
+        if self
+            .snippets_fetched_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+        {
+            return;
+        }
+        self.snippets_loading = true;
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async {
+                    ssh_term_proto::snippets::load()
+                        .into_iter()
+                        .filter_map(|sn| {
+                            let body = sn.body.trim();
+                            if body.is_empty() || body.contains('\n') || body.contains('\r') {
+                                return None;
+                            }
+                            Some(SnippetCandidate {
+                                cmd: body.to_string(),
+                                name: sn.name,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.snippets_loading = false;
+                v.snippets_fetched_at = Some(Instant::now());
+                let changed = v.snippet_cache != loaded;
+                v.snippet_cache = loaded;
+                if changed {
+                    if let Some(input) = v.hist_pop.as_ref().map(|p| p.input.clone()) {
+                        let items = v.hist_pop_items(&input);
+                        if items.is_empty() {
+                            v.hist_pop = None;
+                        } else if let Some(p) = v.hist_pop.as_mut() {
+                            let max_idx = items.len().saturating_sub(1);
+                            p.items = items;
+                            p.sel = p.sel.map(|i| i.min(max_idx));
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
     fn maybe_refresh_dir_cache(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.maybe_refresh_snippets(cx);
         let cfg = config::get();
         if !cfg.suggest.enabled || (!cfg.suggest.dir_files && !cfg.suggest.dir_aware) {
             return;
@@ -2513,17 +3159,23 @@ fn clip_caption(s: &str) -> String {
         let cwd = self.shell_cwd();
         let home = self.suggest_home();
         let files = self.cached_dir_files(cwd.as_deref(), home.as_deref());
-        let ctx = SuggestCtx {
-            cwd: cwd.as_deref(),
-            home: home.as_deref(),
-            dir_files: files,
-            dir_aware: cfg.suggest.dir_aware,
-            include_dir_files: cfg.suggest.dir_files,
+        let opts = SuggestOptions {
+            base: SuggestCtx {
+                cwd: cwd.as_deref(),
+                home: home.as_deref(),
+                dir_files: files,
+                dir_aware: cfg.suggest.dir_aware,
+                include_dir_files: cfg.suggest.dir_files,
+            },
+            prev_cmd: self.last_ok_cmd.as_deref(),
+            snippets: &self.snippet_cache,
+            include_snippets: cfg.suggest.include_snippets,
+            now_ts: None,
         };
         self.history
             .lock()
             .unwrap()
-            .matches_in(input, &ctx, HIST_POP_MAX)
+            .matches_rich(input, &opts, HIST_POP_MAX)
     }
     /// Keep the dropdown in step with the prompt line. While open it updates at once (no
     /// flicker); opening waits briefly so fast typing does not flash it.
@@ -2535,6 +3187,7 @@ fn clip_caption(s: &str) -> String {
             }
             return;
         };
+        self.maybe_refresh_snippets(cx);
         if self.hist_pop.as_ref().is_some_and(|p| p.input == input) {
             return;
         }
@@ -2610,12 +3263,37 @@ fn clip_caption(s: &str) -> String {
         self.scroll_to_bottom(cx);
         cx.notify();
     }
+    /// Remove one history entry from the dropdown and refresh candidates + ghost suggestion.
+    fn hist_pop_delete(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some((input, cmd, prev_sel)) = self.hist_pop.as_ref().and_then(|p| {
+            let item = p.items.get(i)?;
+            if !is_deletable_source(item.source) {
+                return None;
+            }
+            Some((p.input.clone(), item.cmd.clone(), p.sel))
+        }) else {
+            return;
+        };
+        self.history.lock().unwrap().remove(&cmd);
+        let items = self.hist_pop_items(&input);
+        if items.is_empty() {
+            self.hist_pop = None;
+        } else if let Some(p) = self.hist_pop.as_mut() {
+            let max_idx = items.len().saturating_sub(1);
+            p.items = items;
+            p.sel = prev_sel.map(|s| s.min(max_idx));
+        }
+        let sug = self.compute_suggestion();
+        self.st.borrow_mut().suggestion = sug.or_else(|| self.ai_suggestion());
+        self.repaint_grid(cx);
+        cx.notify();
+    }
     /// Keys while the dropdown is open. Returns true when consumed.
-    fn hist_pop_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+    fn hist_pop_key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) -> bool {
         let Some(p) = self.hist_pop.as_mut() else {
             return false;
         };
-        match pop_key(p.sel, p.items.len(), key) {
+        match pop_key(p.sel, p.items.len(), key, shift) {
             PopKey::Select(i) => {
                 p.sel = Some(i);
                 p.scroll.scroll_to_item(i);
@@ -2624,6 +3302,10 @@ fn clip_caption(s: &str) -> String {
             }
             PopKey::Accept(i) => {
                 self.hist_pop_accept(i, cx);
+                true
+            }
+            PopKey::Delete(i) => {
+                self.hist_pop_delete(i, cx);
                 true
             }
             PopKey::Close => {
@@ -2675,6 +3357,21 @@ fn clip_caption(s: &str) -> String {
             (gpui::Anchor::TopLeft, point(x, below))
         };
         let mono = SharedString::from(config::get().font.family.clone());
+        let badge = |label: SharedString, fg: Hsla, bg: Hsla| {
+            div()
+                .flex_shrink_0()
+                .px(px(5.))
+                .h(px(16.))
+                .rounded(px(ui::R_SM))
+                .bg(bg)
+                .flex()
+                .items_center()
+                .text_size(px(ui::fs_caption()))
+                .line_height(px(ui::lh(ui::fs_caption())))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(label)
+        };
         let mut list = div()
             .id("hist-pop-list")
             .track_scroll(&p.scroll)
@@ -2684,6 +3381,7 @@ fn clip_caption(s: &str) -> String {
             .flex_col();
         for (i, m) in p.items.iter().enumerate() {
             let selected = p.sel == Some(i);
+            let row_group = SharedString::from(format!("hist-pop-row-{i}"));
             let hl: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> =
                 char_to_byte_ranges(&m.cmd, &m.hl)
                     .into_iter()
@@ -2699,9 +3397,99 @@ fn clip_caption(s: &str) -> String {
                     })
                     .collect();
             let text = gpui::StyledText::new(SharedString::from(m.cmd.clone())).with_highlights(hl);
+            let (ic, ic_col) = match m.source {
+                MatchSource::DirHistory => (crate::ui::IconName::Folder, c(th.accent)),
+                MatchSource::ProjectHistory => (crate::ui::IconName::FolderTree, c(th.info)),
+                MatchSource::Snippet => (crate::ui::IconName::Bookmark, c(th.success)),
+                MatchSource::DirFile => (crate::ui::IconName::FileCode, c(th.overlay1)),
+                MatchSource::GlobalHistory => (crate::ui::IconName::Clock, c(th.overlay1)),
+            };
+            let meta_el = match m.source {
+                MatchSource::Snippet => m
+                    .meta
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|name| {
+                        div()
+                            .max_w(px(120.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(ui::fs_caption()))
+                            .text_color(c(th.overlay1))
+                            .child(SharedString::from(name.to_string()))
+                    }),
+                MatchSource::DirHistory | MatchSource::ProjectHistory => m
+                    .meta
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|freq| {
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(ui::fs_caption()))
+                            .text_color(c(th.overlay1))
+                            .child(SharedString::from(freq.to_string()))
+                    }),
+                _ => None,
+            };
+            let pill_el = match m.source {
+                MatchSource::DirHistory => Some(badge(
+                    t("suggest.src_dir").into(),
+                    c(th.accent),
+                    crate::theme::accent_bg(),
+                )),
+                MatchSource::ProjectHistory => Some(badge(
+                    t("suggest.src_project").into(),
+                    c(th.info),
+                    c(th.info).opacity(0.14),
+                )),
+                MatchSource::Snippet => Some(badge(
+                    t("suggest.src_snippet").into(),
+                    c(th.success),
+                    c(th.success).opacity(0.14),
+                )),
+                MatchSource::DirFile => Some(badge(
+                    t("suggest.src_file").into(),
+                    c(th.subtext),
+                    crate::theme::hover_bg(),
+                )),
+                MatchSource::GlobalHistory => m
+                    .meta
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|freq| {
+                        badge(
+                            SharedString::from(freq.to_string()),
+                            c(th.subtext),
+                            crate::theme::hover_bg(),
+                        )
+                    }),
+            };
+            let del_el = is_deletable_source(m.source).then(|| {
+                ui::row_actions(row_group.clone())
+                    .when(selected, |d| d.visible())
+                    .child(
+                        ui::icon_button_state(
+                            ("hist-pop-del", i),
+                            crate::ui::IconName::X,
+                            ui::IconBtn::Sm,
+                            t("suggest.delete_item"),
+                            false,
+                            true,
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            cx.stop_propagation();
+                            v.hist_pop_delete(i, cx);
+                        })),
+                    )
+            });
             list = list.child(
                 div()
                     .id(("hist-pop", i))
+                    .group(row_group)
                     .h(px(HIST_POP_ROW))
                     .flex_shrink_0()
                     .px_2()
@@ -2712,9 +3500,9 @@ fn clip_caption(s: &str) -> String {
                     .gap_2()
                     .cursor_pointer()
                     .text_color(c(th.text))
-                    .when(selected, |d| d.bg(crate::theme::menu_sel_bg()))
+                    .when(selected, |d| d.bg(crate::theme::selected_bg()))
                     .when(!selected, |d| {
-                        d.hover(|d| d.bg(crate::theme::menu_sel_bg()))
+                        d.hover(|d| d.bg(crate::theme::hover_bg()))
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2723,16 +3511,7 @@ fn clip_caption(s: &str) -> String {
                             v.hist_pop_accept(i, cx);
                         }),
                     )
-                    .child({
-                        let (ic, ic_col) = match m.source {
-                            MatchSource::DirFile => (crate::ui::IconName::FileCode, c(th.accent)),
-                            MatchSource::DirHistory => (crate::ui::IconName::Clock, c(th.accent)),
-                            MatchSource::GlobalHistory => {
-                                (crate::ui::IconName::Clock, c(th.overlay1))
-                            }
-                        };
-                        crate::ui::icon(ic, ui::IC_SM, ic_col)
-                    })
+                    .child(crate::ui::icon(ic, ui::IC_SM, ic_col))
                     .child(
                         div()
                             .min_w_0()
@@ -2743,7 +3522,10 @@ fn clip_caption(s: &str) -> String {
                             .font_family(mono.clone())
                             .text_size(px(ui::fs_body()))
                             .child(text),
-                    ),
+                    )
+                    .children(meta_el)
+                    .children(pill_el)
+                    .children(del_el),
             );
         }
         let pop = ui::popover()
@@ -2786,14 +3568,20 @@ fn clip_caption(s: &str) -> String {
         let cwd = self.shell_cwd();
         let home = self.suggest_home();
         let files = self.cached_dir_files(cwd.as_deref(), home.as_deref());
-        let ctx = SuggestCtx {
-            cwd: cwd.as_deref(),
-            home: home.as_deref(),
-            dir_files: files,
-            dir_aware: cfg.suggest.dir_aware,
-            include_dir_files: cfg.suggest.dir_files,
+        let opts = SuggestOptions {
+            base: SuggestCtx {
+                cwd: cwd.as_deref(),
+                home: home.as_deref(),
+                dir_files: files,
+                dir_aware: cfg.suggest.dir_aware,
+                include_dir_files: cfg.suggest.dir_files,
+            },
+            prev_cmd: self.last_ok_cmd.as_deref(),
+            snippets: &self.snippet_cache,
+            include_snippets: cfg.suggest.include_snippets,
+            now_ts: None,
         };
-        self.history.lock().unwrap().suggest_in(&input, &ctx)
+        self.history.lock().unwrap().suggest_rich(&input, &opts)
     }
 
     fn mode(&self) -> TermMode {
@@ -2803,14 +3591,25 @@ fn clip_caption(s: &str) -> String {
             .unwrap_or(TermMode::empty())
     }
 
-    fn scroll_to_bottom(&self, cx: &mut Context<Self>) {
+    pub(crate) fn bracketed_paste_enabled(&self) -> bool {
+        self.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
         if let Some(s) = &self.session {
             let mut t = s.term.lock().unwrap();
             if t.grid().display_offset() != 0 {
                 t.scroll_display(Scroll::Bottom);
                 drop(t);
+                self.unread_while_scrolled = false;
                 self.repaint_grid(cx);
+                cx.notify();
+                return;
             }
+        }
+        if self.unread_while_scrolled {
+            self.unread_while_scrolled = false;
+            cx.notify();
         }
     }
 
@@ -2970,6 +3769,9 @@ fn clip_caption(s: &str) -> String {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.focus.is_focused(window) {
+            return;
+        }
         let k = &ev.keystroke;
         let m = &k.modifiers;
         let bare_tab = k.key == "tab" && !m.control && !m.alt && !m.platform;
@@ -2980,6 +3782,11 @@ fn clip_caption(s: &str) -> String {
             return;
         };
         self.kick_blink(window, cx);
+        if self.quick_select.is_some() {
+            self.quick_select_key(k, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.ai.is_some() && !m.control && !m.alt && !m.platform {
             match k.key.as_str() {
                 "escape" => {
@@ -3007,17 +3814,32 @@ fn clip_caption(s: &str) -> String {
             cx.stop_propagation();
             return;
         }
-        if self.search.is_some() {
-            self.search_key(k, cx);
+        if self.search.is_some() && k.key == "escape" {
+            self.close_search(window, cx);
             cx.stop_propagation();
             return;
+        }
+        // macOS Cmd+F opens terminal search; Cmd+K clears screen & scrollback
+        if cfg!(target_os = "macos") && m.platform && !m.control && !m.alt && !m.shift {
+            match k.key.to_ascii_lowercase().as_str() {
+                "f" => {
+                    self.open_search(None, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "k" => {
+                    self.clear_scrollback(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
         }
         // app shortcuts
         if m.control && m.shift && !m.alt {
             match k.key.to_ascii_lowercase().as_str() {
                 "f" => {
-                    self.search = Some(SearchBar::default());
-                    cx.notify();
+                    self.open_search(None, window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -3074,16 +3896,29 @@ fn clip_caption(s: &str) -> String {
             && !self.mode().contains(TermMode::ALT_SCREEN)
         {
             let rows = s.size().rows as i32 - 1;
-            s.term
-                .lock()
-                .unwrap()
-                .scroll_display(Scroll::Delta(if k.key == "pageup" { rows } else { -rows }));
+            let (was_scrolled, now_scrolled) = {
+                let mut t = s.term.lock().unwrap();
+                let before = t.grid().display_offset() > 0;
+                t.scroll_display(Scroll::Delta(if k.key == "pageup" { rows } else { -rows }));
+                (before, t.grid().display_offset() > 0)
+            };
+            if !now_scrolled {
+                self.unread_while_scrolled = false;
+            }
             self.repaint_grid(cx);
+            if was_scrolled != now_scrolled {
+                cx.notify();
+            }
             cx.stop_propagation();
             return;
         }
         let plain = !m.control && !m.alt && !m.platform && !m.shift;
-        if plain && self.hist_pop.is_some() && self.hist_pop_key(k.key.as_str(), cx) {
+        if !m.control
+            && !m.alt
+            && !m.platform
+            && self.hist_pop.is_some()
+            && self.hist_pop_key(k.key.as_str(), m.shift, cx)
+        {
             cx.stop_propagation();
             return;
         }
@@ -3144,16 +3979,52 @@ fn clip_caption(s: &str) -> String {
                 fanout(&s, bytes.clone());
                 self.enter_sent = true;
                 if let Some(ls) = ls {
+                    if ls.prompt_col.is_some() {
+                        self.osc133_seen = true;
+                    }
                     if !ls.alt_screen {
                         if let Some(cmd) = self
                             .tracker
                             .submitted_input(&ls.before_cursor, ls.prompt_col)
+                            .filter(|c| !c.trim().is_empty())
                         {
                             let cwd = self.shell_cwd();
-                            self.history
-                                .lock()
-                                .unwrap()
-                                .add_in(&cmd, cwd.as_deref());
+                            let ignore_failed = config::get().suggest.ignore_failed;
+                            if self.agent.is_none() && ignore_failed {
+                                if let Some(prev_pending) = self.pending_hist.take() {
+                                    self.commit_pending_by_output(prev_pending);
+                                }
+                                self.pending_hist_seq += 1;
+                                let seq = self.pending_hist_seq;
+                                self.pending_hist = Some(PendingHistCmd {
+                                    cmd: cmd.clone(),
+                                    cwd,
+                                    started_at: Instant::now(),
+                                    start_abs_line: ls.abs_cursor_line,
+                                    seq,
+                                });
+                                if !self.has_shell_integration() {
+                                    self.schedule_pending_hist_settle(seq, cx);
+                                }
+                            } else if !ignore_failed {
+                                if let Some(prev_pending) = self.pending_hist.take() {
+                                    if self.history.lock().unwrap().add_with_prev(
+                                        &prev_pending.cmd,
+                                        prev_pending.cwd.as_deref(),
+                                        self.last_ok_cmd.as_deref(),
+                                    ) {
+                                        self.last_ok_cmd = Some(prev_pending.cmd);
+                                    }
+                                }
+                                let recorded = self.history.lock().unwrap().add_with_prev(
+                                    &cmd,
+                                    cwd.as_deref(),
+                                    self.last_ok_cmd.as_deref(),
+                                );
+                                if recorded && self.agent.is_none() {
+                                    self.last_ok_cmd = Some(cmd.clone());
+                                }
+                            }
                             // remember the command word for agent identification over SSH (not while an agent runs)
                             if config::get().audit.log_commands {
                                 let _ = crate::audit_log().append(
@@ -3184,6 +4055,18 @@ fn clip_caption(s: &str) -> String {
                                 }
                                 cx.emit(TermEvent::AgentContextChange);
                             }
+                        } else if !self.has_shell_integration() || ls.prompt_col.is_some() {
+                            if let Some(prev_pending) = self.pending_hist.take() {
+                                if config::get().suggest.ignore_failed {
+                                    self.commit_pending_by_output(prev_pending);
+                                } else if self.history.lock().unwrap().add_with_prev(
+                                    &prev_pending.cmd,
+                                    prev_pending.cwd.as_deref(),
+                                    self.last_ok_cmd.as_deref(),
+                                ) {
+                                    self.last_ok_cmd = Some(prev_pending.cmd);
+                                }
+                            }
                         }
                     } else if self.agent.is_some() {
                         if let Some(slash) =
@@ -3205,6 +4088,16 @@ fn clip_caption(s: &str) -> String {
                 self.tracker.key(Key::Backspace);
             }
             _ if m.control && k.key == "c" => {
+                if !self.has_shell_integration() {
+                    if let Some(p) = &self.pending_hist {
+                        if p.started_at.elapsed() < Duration::from_secs(2) {
+                            self.pending_hist = None;
+                        } else {
+                            let seq = p.seq;
+                            self.schedule_pending_hist_settle(seq, cx);
+                        }
+                    }
+                }
                 self.tracker.key(Key::Interrupt);
                 self.ctx_pending = None;
                 self.ctx_confirm = None;
@@ -4239,13 +5132,23 @@ fn clip_caption(s: &str) -> String {
         let Some(s) = &self.session else { return };
         let b = self.st.borrow().bounds;
         let frac = (f32::from(p.y - b.origin.y) / f32::from(b.size.height)).clamp(0.0, 1.0);
-        let mut t = s.term.lock().unwrap();
-        let hist = t.grid().history_size();
-        let target = ((1.0 - frac) * hist as f32).round() as i32;
-        let cur_off = t.grid().display_offset() as i32;
-        t.scroll_display(Scroll::Delta(target - cur_off));
-        drop(t);
+        let (was_scrolled, now_scrolled) = {
+            let mut t = s.term.lock().unwrap();
+            let hist = t.grid().history_size();
+            let target = ((1.0 - frac) * hist as f32).round() as i32;
+            let cur_off = t.grid().display_offset() as i32;
+            let before = cur_off > 0;
+            t.scroll_display(Scroll::Delta(target - cur_off));
+            (before, t.grid().display_offset() > 0)
+        };
+        self.quick_select = None;
+        if !now_scrolled {
+            self.unread_while_scrolled = false;
+        }
         self.repaint_grid(cx);
+        if was_scrolled != now_scrolled {
+            cx.notify();
+        }
     }
 
     fn on_mouse_down(
@@ -4257,6 +5160,9 @@ fn clip_caption(s: &str) -> String {
     ) {
         window.focus(&self.focus, cx);
         self.kick_blink(window, cx);
+        if self.quick_select.take().is_some() {
+            cx.notify();
+        }
         if btn == MouseButton::Left
             && self.in_scrollbar(ev.position)
             && !self.mode().contains(TermMode::ALT_SCREEN)
@@ -4280,10 +5186,14 @@ fn clip_caption(s: &str) -> String {
         }
         match btn {
             MouseButton::Left => {
-                // Ctrl/Cmd+click opens OSC 8 hyperlinks
+                // Ctrl/Cmd+click opens OSC 8 hyperlinks, plain-text URLs, or file paths
                 if ev.modifiers.control || ev.modifiers.platform {
                     if let Some(uri) = self.link_at(cell) {
                         cx.open_url(&uri);
+                        return;
+                    }
+                    if let Some(hit) = self.path_hit_at(cell) {
+                        self.open_path_hit(hit, cx);
                         return;
                     }
                 }
@@ -4484,41 +5394,25 @@ fn clip_caption(s: &str) -> String {
             }
         };
         let key = crate::ctxmenu_view::host_key(self.ssh_target().as_ref());
-        self.ctx_menu = Some(crate::ctxmenu_view::build(
+        let mut menu = crate::ctxmenu_view::build(
             target,
             self.ctx_place(),
             &self.audit_host(),
             key,
             pos,
             note,
-        ));
-        if crate::chat_view::dock_open() {
-            if let Some(m) = &mut self.ctx_menu {
-                let group = m
-                    .menu
-                    .items
-                    .last()
-                    .map(|i| i.group.saturating_add(1))
-                    .unwrap_or(0);
-                m.menu.items.push(ssh_term_proto::ctxmenu::MenuItem {
-                    id: "ai_context".into(),
-                    label: t("cm.use_ai_context").into(),
-                    act: ssh_term_proto::ctxmenu::Act::UseAiContext,
-                    missing: vec![],
-                    hint: None,
-                    unknown: false,
-                    custom: false,
-                    group,
-                });
-            }
-        }
+        );
+        self.append_term_ctx_items(&mut menu);
+        self.ctx_menu = Some(menu);
         if let Some(rx) = crate::ctxmenu_view::ensure_probe(self.ssh_target()) {
             cx.spawn(async move |this, cx| {
                 let _ = rx.recv_async().await;
                 let _ = this.update(cx, |v, cx| {
                     if let Some(m) = &v.ctx_menu {
                         let (pl, h) = (v.ctx_place(), v.audit_host());
-                        v.ctx_menu = Some(m.rebuilt(pl, &h));
+                        let mut rebuilt = m.rebuilt(pl, &h);
+                        v.append_term_ctx_items(&mut rebuilt);
+                        v.ctx_menu = Some(rebuilt);
                         cx.notify();
                     }
                 });
@@ -4527,7 +5421,49 @@ fn clip_caption(s: &str) -> String {
         }
         cx.notify();
     }
-    fn ctx_pick(&mut self, i: usize, _w: &mut Window, cx: &mut Context<Self>) {
+    fn append_term_ctx_items(&self, m: &mut crate::ctxmenu_view::MenuState) {
+        let has_cmd_marks = self
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.cmd_marks.lock().unwrap().is_empty());
+        if has_cmd_marks {
+            let group = m
+                .menu
+                .items
+                .last()
+                .map(|i| i.group.saturating_add(1))
+                .unwrap_or(0);
+            m.menu.items.push(ssh_term_proto::ctxmenu::MenuItem {
+                id: "copy_last_output".into(),
+                label: t("ui.copy_last_output").into(),
+                act: ssh_term_proto::ctxmenu::Act::Copy(String::new()),
+                missing: vec![],
+                hint: None,
+                unknown: false,
+                custom: false,
+                group,
+            });
+        }
+        if crate::chat_view::dock_open() {
+            let group = m
+                .menu
+                .items
+                .last()
+                .map(|i| i.group.saturating_add(1))
+                .unwrap_or(0);
+            m.menu.items.push(ssh_term_proto::ctxmenu::MenuItem {
+                id: "ai_context".into(),
+                label: t("cm.use_ai_context").into(),
+                act: ssh_term_proto::ctxmenu::Act::UseAiContext,
+                missing: vec![],
+                hint: None,
+                unknown: false,
+                custom: false,
+                group,
+            });
+        }
+    }
+    fn ctx_pick(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         use ssh_term_proto::ctxmenu::Act;
         let Some(m) = self.ctx_menu.take() else {
             return;
@@ -4544,6 +5480,11 @@ fn clip_caption(s: &str) -> String {
                 item.custom
             ),
         ));
+        if item.id == "copy_last_output" {
+            self.copy_last_output(cx);
+            cx.notify();
+            return;
+        }
         match item.act {
             Act::Insert(cmd) => self.insert_command(&cmd, cx),
             Act::Copy(text) => {
@@ -4556,12 +5497,7 @@ fn clip_caption(s: &str) -> String {
             Act::CdNewTab(d) => cx.emit(TermEvent::CtxCdTab(d)),
             Act::OpenUrl(u) => cx.open_url(&u),
             Act::Search(q) => {
-                self.search = Some(SearchBar {
-                    query: q.replace('\n', " "),
-                    cur: None,
-                    found: None,
-                });
-                self.search_step(false, cx);
+                self.open_search(Some(q.replace('\n', " ")), w, cx);
             }
             Act::AiExplain(text) => cx.emit(TermEvent::CtxAiExplain(text)),
             Act::OpenTool(id, text) => cx.emit(TermEvent::CtxOpenTool(id, text)),
@@ -4843,15 +5779,82 @@ fn clip_caption(s: &str) -> String {
         ssh_term_proto::term::url_at(&row_chars(g, line), col).map(|(_, _, u)| u)
     }
 
+    fn path_hit_at(&self, (row, col): (usize, usize)) -> Option<PathHit> {
+        let s = self.session.as_ref()?;
+        let t = s.term.lock().unwrap();
+        let g = t.grid();
+        let line = row as i32 - g.display_offset() as i32;
+        if line < g.topmost_line().0 || line > g.bottommost_line().0 {
+            return None;
+        }
+        ssh_term_proto::term::path_at(&row_chars(g, line), col)
+    }
+
+    fn open_path_hit(&mut self, hit: PathHit, cx: &mut Context<Self>) {
+        match &self.spec {
+            Spec::Ssh(_) => {
+                let text = hit.path;
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                let preview = truncate_caption(&text, 48);
+                cx.emit(TermEvent::Toast(tf(
+                    "term.quick_select_copied",
+                    &[("text", &preview)],
+                )));
+            }
+            Spec::Local => {
+                let cwd = self.shell_cwd().or_else(|| self.initial_cwd.clone());
+                let raw_path = hit.path;
+                let resolved = resolve_local_path(&raw_path, cwd.as_deref());
+                cx.spawn(async move |this, cx| {
+                    let opened = cx
+                        .background_executor()
+                        .spawn(async move {
+                            if !resolved.exists() {
+                                return None;
+                            }
+                            if open_path_in_os(&resolved) {
+                                Some(resolved.to_string_lossy().into_owned())
+                            } else {
+                                None
+                            }
+                        })
+                        .await;
+                    let _ = this.update(cx, |_, cx| match opened {
+                        Some(p) => {
+                            let preview = truncate_caption(&p, 64);
+                            cx.emit(TermEvent::Toast(tf("term.path_opened", &[("path", &preview)])));
+                        }
+                        None => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(raw_path.clone()));
+                            let preview = truncate_caption(&raw_path, 48);
+                            cx.emit(TermEvent::Toast(tf(
+                                "term.quick_select_copied",
+                                &[("text", &preview)],
+                            )));
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
     fn link_span(&self, (row, col): (usize, usize)) -> Option<(i32, usize, usize)> {
         let s = self.session.as_ref()?;
         let t = s.term.lock().unwrap();
         let g = t.grid();
         let line = row as i32 - g.display_offset() as i32;
+        if line < g.topmost_line().0 || line > g.bottommost_line().0 {
+            return None;
+        }
         let r = &g[Line(line)];
         let Some(h) = r[Column(col)].hyperlink() else {
-            return ssh_term_proto::term::url_at(&row_chars(g, line), col)
-                .map(|(a, b, _)| (line, a, b));
+            let chars = row_chars(g, line);
+            if let Some((a, b, _)) = ssh_term_proto::term::url_at(&chars, col) {
+                return Some((line, a, b));
+            }
+            return ssh_term_proto::term::path_at(&chars, col)
+                .map(|hit| (line, hit.start, hit.end));
         };
         let same = |c: usize| r[Column(c)].hyperlink().is_some_and(|x| x == h);
         let mut a = col;
@@ -4985,8 +5988,20 @@ fn clip_caption(s: &str) -> String {
             };
             s.write(seq.repeat(n.unsigned_abs() as usize));
         } else {
-            s.term.lock().unwrap().scroll_display(Scroll::Delta(n));
+            let (was_scrolled, now_scrolled) = {
+                let mut t = s.term.lock().unwrap();
+                let before = t.grid().display_offset() > 0;
+                t.scroll_display(Scroll::Delta(n));
+                (before, t.grid().display_offset() > 0)
+            };
+            let qs_closed = self.quick_select.take().is_some();
+            if !now_scrolled {
+                self.unread_while_scrolled = false;
+            }
             self.repaint_grid(cx);
+            if was_scrolled != now_scrolled || qs_closed {
+                cx.notify();
+            }
         }
         cx.stop_propagation();
     }
@@ -5782,12 +6797,80 @@ impl Render for TermView {
                     ),
             );
         }
-        if let Some(bar) = self.search.clone() {
-            let status = match bar.found {
-                Some(true) => t("term.search_found"),
-                Some(false) => t("term.search_none"),
-                None => t("term.search_hint"),
+        if let Some(bar) = &self.search {
+            let query = bar.input.read(cx).value().to_string();
+            let has_err = bar.regex_err.is_some();
+            let opts = bar.opts;
+            let count_text: Option<(String, bool)> = if has_err {
+                Some((t("term.search_invalid_regex").to_string(), true))
+            } else if query.is_empty() {
+                None
+            } else if bar.matches.is_empty() {
+                Some((t("term.search_no_results").to_string(), true))
+            } else {
+                let cur_n = bar.cur_idx.map(|i| i + 1).unwrap_or(0);
+                Some((format!("{cur_n} / {}", bar.matches.len()), false))
             };
+            let opt_pill = |id: &'static str,
+                            label: &'static str,
+                            tip: &'static str,
+                            active: bool,
+                            which: u8,
+                            cx: &mut Context<Self>| {
+                div()
+                    .id(id)
+                    .h(px(22.))
+                    .px(px(5.))
+                    .flex_shrink_0()
+                    .rounded(px(ui::R_SM))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .font_family(ui::mono_family())
+                    .text_size(px(ui::fs_caption()))
+                    .when(active, |d| {
+                        d.bg(crate::theme::selected_bg())
+                            .text_color(c(th.accent))
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!active, |d| {
+                        d.text_color(c(th.subtext))
+                            .hover(|s| s.bg(crate::theme::hover_bg()).text_color(c(th.text)))
+                    })
+                    .tooltip(ui::tip(t(tip)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |v, _, _w, cx| {
+                        cx.stop_propagation();
+                        v.toggle_search_opt(which, cx);
+                    }))
+                    .child(label)
+            };
+            let pill_case = opt_pill(
+                "search-opt-case",
+                "Aa",
+                "term.search_case",
+                opts.case_sensitive,
+                0,
+                cx,
+            );
+            let pill_regex = opt_pill(
+                "search-opt-regex",
+                ".*",
+                "term.search_regex",
+                opts.regex,
+                1,
+                cx,
+            );
+            let pill_word = opt_pill(
+                "search-opt-word",
+                "W",
+                "term.search_word",
+                opts.whole_word,
+                2,
+                cx,
+            );
+            let input_el = ui::text_field(&bar.input, false);
             body = body.child(
                 div()
                     .id("search-bar")
@@ -5795,69 +6878,93 @@ impl Render for TermView {
                     .absolute()
                     .top(px(8.))
                     .right(px(14.))
-                    .w(px(340.))
-                    .max_w(gpui::relative(0.9))
-                    .px(px(10.))
+                    .w(px(440.))
+                    .max_w(gpui::relative(0.95))
+                    .px(px(8.))
                     .py(px(5.))
                     .rounded(px(ui::R_LG))
                     .bg(crate::theme::overlay_card_bg(1.0))
                     .border_1()
                     .border_color(crate::theme::overlay_border())
                     .shadow(crate::chrome::soft_shadow(true))
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                    .on_key_down(|_, _, cx| cx.stop_propagation())
+                    .capture_key_down(cx.listener(|v, ev: &KeyDownEvent, w, cx| {
+                        let k = &ev.keystroke;
+                        if k.key == "escape" {
+                            v.close_search(w, cx);
+                            cx.stop_propagation();
+                        } else if ((k.modifiers.control
+                            && k.modifiers.shift
+                            && !k.modifiers.alt
+                            && !k.modifiers.platform)
+                            || (cfg!(target_os = "macos")
+                                && k.modifiers.platform
+                                && !k.modifiers.control
+                                && !k.modifiers.alt
+                                && !k.modifiers.shift))
+                            && k.key.eq_ignore_ascii_case("f")
+                        {
+                            if let Some(b) = &v.search {
+                                let inp = b.input.clone();
+                                inp.update(cx, |s, cx| {
+                                    s.focus(w, cx);
+                                    s.select_all(w, cx);
+                                });
+                            }
+                            cx.stop_propagation();
+                        }
+                    }))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .text_size(px(ui::fs_small()))
                     .text_color(c(th.text))
-                    .child(crate::ui::icon(
-                        crate::ui::IconName::Search,
-                        ui::IC_SM,
-                        c(th.overlay1),
-                    ))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(ui::R_SM))
-                            .bg(crate::theme::input_bg())
-                            .border_1()
-                            .border_color(crate::theme::input_border())
-                            .font_family(ui::mono_family())
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(format!("{}▏", bar.query)),
+                            .min_w(px(120.))
+                            .rounded(px(ui::R_MD))
+                            .when(has_err, |d| d.border_1().border_color(c(th.error)))
+                            .child(input_el),
                     )
-                    .child(
+                    .children(count_text.map(|(txt, is_err)| {
                         div()
                             .flex_shrink_0()
+                            .px(px(4.))
+                            .font_family(ui::mono_family())
                             .text_size(px(ui::fs_caption()))
-                            .text_color(if bar.found == Some(false) {
-                                c(th.error)
-                            } else {
-                                c(th.subtext)
-                            })
-                            .child(status),
-                    )
+                            .text_color(if is_err { c(th.error) } else { c(th.subtext) })
+                            .child(txt)
+                    }))
+                    .child(pill_case)
+                    .child(pill_regex)
+                    .child(pill_word)
                     .child(
                         ui::icon_button(
                             "search-prev",
                             crate::ui::IconName::ChevronUp,
                             ui::IconBtn::Sm,
-                            "",
+                            t("term.search_prev"),
                         )
-                        .on_click(cx.listener(|v, _, _w, cx| v.search_step(false, cx))),
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|v, _, _w, cx| {
+                            cx.stop_propagation();
+                            v.search_step(false, cx);
+                        })),
                     )
                     .child(
                         ui::icon_button(
                             "search-next",
                             crate::ui::IconName::ChevronDown,
                             ui::IconBtn::Sm,
-                            "",
+                            t("term.search_next"),
                         )
-                        .on_click(cx.listener(|v, _, _w, cx| v.search_step(true, cx))),
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|v, _, _w, cx| {
+                            cx.stop_propagation();
+                            v.search_step(true, cx);
+                        })),
                     )
                     .child(
                         ui::icon_button(
@@ -5866,9 +6973,10 @@ impl Render for TermView {
                             ui::IconBtn::Sm,
                             t("ui.close"),
                         )
-                        .on_click(cx.listener(|v, _, _w, cx| {
-                            v.search = None;
-                            cx.notify();
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            cx.stop_propagation();
+                            v.close_search(w, cx);
                         })),
                     ),
             );
@@ -6117,6 +7225,152 @@ impl Render for TermView {
                     .bg(c(th.warning).opacity(0.06)),
             );
         }
+        // Quick Select keyboard hint overlay
+        if let Some(qs) = &self.quick_select {
+            let (cw, pad, lh) = {
+                let st = self.st.borrow();
+                (st.cell_w, st.pad, line_h())
+            };
+            let badge_fs = (font_size() - 1.0).max(10.0);
+            let typed = qs.typed.clone();
+            let mut overlay = div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full();
+            for (i, h) in qs.hints.iter().enumerate() {
+                let matches_prefix = typed.is_empty() || h.label.starts_with(&typed);
+                let x = pad + h.start_col as f32 * cw;
+                let y = pad + h.row as f32 * lh;
+                let span_w = (h.end_col.saturating_sub(h.start_col).max(1)) as f32 * cw;
+                let text = h.text.clone();
+                let label = h.label.to_ascii_uppercase();
+                overlay = overlay.child(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(span_w))
+                        .h(px(lh))
+                        .rounded(px(2.))
+                        .bg(c(th.accent).opacity(if matches_prefix { 0.16 } else { 0.04 })),
+                );
+                overlay = overlay.child(
+                    div()
+                        .id(("qs-hint", i))
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .h(px(lh.max(16.)))
+                        .px(px(4.))
+                        .rounded(px(3.))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .font_family(ui::mono_family())
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(badge_fs))
+                        .line_height(px(lh))
+                        .bg(c(th.accent).opacity(if matches_prefix { 0.96 } else { 0.25 }))
+                        .text_color(crate::theme::on_color(th.accent))
+                        .shadow_sm()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |v, ev: &gpui::ClickEvent, _w, cx| {
+                            cx.stop_propagation();
+                            v.quick_select_pick(text.clone(), ev.modifiers().shift, cx);
+                        }))
+                        .child(label),
+                );
+            }
+            overlay = overlay.child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .occlude()
+                            .px(px(12.))
+                            .py(px(5.))
+                            .rounded_full()
+                            .bg(crate::theme::overlay_card_bg(0.96))
+                            .border_1()
+                            .border_color(crate::theme::overlay_border())
+                            .shadow(crate::chrome::soft_shadow(true))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(ui::fs_small()))
+                            .text_color(c(th.text))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(ui::icon(ui::IconName::Zap, ui::IC_XS, c(th.accent)))
+                            .child(t("term.quick_select_hint"))
+                            .when(!typed.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(ui::R_SM))
+                                        .bg(crate::theme::selected_bg())
+                                        .font_family(ui::mono_family())
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(c(th.accent))
+                                        .child(typed.to_ascii_uppercase()),
+                                )
+                            }),
+                    ),
+            );
+            body = body.child(overlay);
+        }
+        // Floating "↓ Back to Bottom" pill when scrolled up in normal screen
+        if self.session.is_some()
+            && self.offset() > 0
+            && !self.in_alt_screen()
+            && self.quick_select.is_none()
+        {
+            let bottom_y = if self.failed.is_some() { 42. } else { 12. };
+            let unread = self.unread_while_scrolled;
+            body = body.child(
+                div()
+                    .id("back-to-bottom")
+                    .occlude()
+                    .absolute()
+                    .bottom(px(bottom_y))
+                    .right(px(16.))
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded_full()
+                    .bg(crate::theme::overlay_card_bg(0.96))
+                    .border_1()
+                    .border_color(crate::theme::overlay_border())
+                    .shadow(crate::chrome::soft_shadow(true))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(ui::fs_small()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(th.text))
+                    .hover(|s| s.bg(crate::theme::selected_bg()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|v, _, _w, cx| {
+                        cx.stop_propagation();
+                        v.scroll_to_bottom(cx);
+                    }))
+                    .child(ui::icon(
+                        ui::IconName::ArrowDown,
+                        ui::IC_XS,
+                        c(th.accent),
+                    ))
+                    .child(t("term.back_to_bottom"))
+                    .when(unread, |d| {
+                        d.child(div().size(px(6.)).rounded_full().bg(c(th.accent)))
+                    }),
+            );
+        }
         // 命令失败时的“AI 解释”入口：浮在终端右下角，不占布局空间；智能体状态已显示在标签上
         if let Some((_cmd, code)) = self.failed.clone() {
             body = body.child(
@@ -6250,6 +7504,7 @@ impl Render for TermView {
                     && !k.modifiers.control
                     && !k.modifiers.alt
                     && !k.modifiers.platform
+                    && v.focus.is_focused(w)
                 {
                     v.on_key(ev, w, cx);
                     w.prevent_default();
@@ -6596,6 +7851,209 @@ fn list_remote_dir_files(target: &SshTarget, cwd: &str) -> Option<Vec<DirFile>> 
     })
 }
 
+/// Fallback output slicer when scrollback is full (`end_abs <= start_abs + 1`) or after `clear`:
+/// locates the last non-error echoed command line matching `cmd.trim()` and returns only the
+/// lines strictly after it.
+fn extract_output_after_cmd(recent: &[String], cmd: &str) -> Vec<String> {
+    let needle = cmd.trim();
+    if needle.is_empty() {
+        return vec![];
+    }
+    let is_error_line = |line: &String| {
+        ssh_term_proto::suggest::output_looks_failed(std::slice::from_ref(line))
+    };
+    let pos = recent
+        .iter()
+        .rposition(|line| {
+            if is_error_line(line) {
+                return false;
+            }
+            let t = line.trim_end();
+            t == needle || t.ends_with(needle)
+        })
+        .or_else(|| {
+            recent
+                .iter()
+                .rposition(|line| !is_error_line(line) && line.contains(needle))
+        });
+    match pos {
+        Some(i) => recent[i + 1..].to_vec(),
+        None => vec![],
+    }
+}
+
+/// Pick the nearest match at or above `viewport_bottom` (newest output first), falling back to the last match.
+fn pick_initial_search_match(matches: &[SearchMatch], viewport_bottom: i32) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    matches
+        .iter()
+        .rposition(|m| m.start.0 <= viewport_bottom)
+        .or_else(|| Some(matches.len() - 1))
+}
+
+/// Scroll the terminal grid so `grid_line` is comfortably inside the viewport.
+fn scroll_grid_to_line<L: alacritty_terminal::event::EventListener>(
+    term: &mut alacritty_terminal::term::Term<L>,
+    grid_line: i32,
+) {
+    let g = term.grid();
+    let history = g.history_size();
+    let nrows = g.screen_lines();
+    let cur_offset = g.display_offset();
+    let vis_top = -(cur_offset as i32);
+    let vis_bottom = nrows as i32 - 1 - cur_offset as i32;
+    if grid_line >= vis_top && grid_line <= vis_bottom {
+        return;
+    }
+    let half = (nrows / 2) as i32;
+    let target_offset = (half - grid_line).clamp(0, history as i32) as usize;
+    if target_offset != cur_offset {
+        term.scroll_display(Scroll::Delta(target_offset as i32 - cur_offset as i32));
+    }
+}
+
+/// Compute target `display_offset` for jumping to the previous or next OSC 133 command prompt.
+fn compute_jump_command_target(
+    marks: &[CommandMark],
+    history: usize,
+    cur_offset: usize,
+    prev: bool,
+) -> Option<usize> {
+    let cur_top = history.saturating_sub(cur_offset);
+    if prev {
+        let target_abs = marks
+            .iter()
+            .rev()
+            .find(|m| m.prompt_abs_line < cur_top)
+            .map(|m| m.prompt_abs_line)?;
+        Some(history.saturating_sub(target_abs).min(history))
+    } else if cur_offset == 0 {
+        None
+    } else if let Some(target_abs) = marks
+        .iter()
+        .find(|m| m.prompt_abs_line > cur_top)
+        .map(|m| m.prompt_abs_line)
+    {
+        Some(history.saturating_sub(target_abs).min(history))
+    } else {
+        Some(0)
+    }
+}
+
+/// Extract clean trimmed text lines between absolute line indices `[start_abs, end_abs)`.
+fn extract_abs_lines(
+    g: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    start_abs: usize,
+    end_abs: usize,
+) -> String {
+    let ncols = g.columns();
+    if ncols == 0 || start_abs >= end_abs {
+        return String::new();
+    }
+    let history = g.history_size() as i32;
+    let topmost = g.topmost_line().0;
+    let bottommost = g.bottommost_line().0;
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for abs_idx in start_abs..end_abs {
+        let grid_line = abs_idx as i32 - history;
+        if grid_line < topmost || grid_line > bottommost {
+            continue;
+        }
+        let row = &g[Line(grid_line)];
+        for col in 0..ncols {
+            let cell = &row[Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            cur.push(if cell.c == '\0' { ' ' } else { cell.c });
+            if let Some(z) = cell.zerowidth() {
+                cur.extend(z.iter());
+            }
+        }
+        if !row[Column(ncols - 1)].flags.contains(Flags::WRAPLINE) {
+            lines.push(cur.trim_end().to_string());
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur.trim_end().to_string());
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QuickSelectStep {
+    Cancel,
+    Picked(String),
+    Updated,
+    Ignored,
+}
+
+fn step_quick_select_input(hints: &[HintItem], typed: &mut String, key: &str) -> QuickSelectStep {
+    match key {
+        "escape" => QuickSelectStep::Cancel,
+        "backspace" => {
+            if typed.pop().is_some() {
+                QuickSelectStep::Updated
+            } else {
+                QuickSelectStep::Ignored
+            }
+        }
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphabetic() => {
+            let ch = k.as_bytes()[0].to_ascii_lowercase() as char;
+            typed.push(ch);
+            if let Some(hit) = hints.iter().find(|h| h.label == *typed) {
+                return QuickSelectStep::Picked(hit.text.clone());
+            }
+            if !hints.iter().any(|h| h.label.starts_with(typed.as_str())) {
+                typed.pop();
+                return QuickSelectStep::Ignored;
+            }
+            QuickSelectStep::Updated
+        }
+        _ => QuickSelectStep::Ignored,
+    }
+}
+
+/// Resolve a clicked path string against the shell's current working directory (expanding `~/`).
+fn resolve_local_path(raw: &str, cwd: Option<&str>) -> std::path::PathBuf {
+    let expanded = ssh_term_proto::hosts::expand_tilde(raw);
+    if expanded.is_absolute() {
+        return expanded;
+    }
+    if let Some(dir) = cwd.filter(|d| !d.trim().is_empty()) {
+        let base = ssh_term_proto::hosts::expand_tilde(dir);
+        return base.join(expanded);
+    }
+    expanded
+}
+
+/// Open a local filesystem path using the platform default handler. Never call from `render()`.
+fn open_path_in_os(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    let res = {
+        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        std::process::Command::new("open").arg(target).spawn()
+    };
+    #[cfg(target_os = "windows")]
+    let res = std::process::Command::new("explorer.exe").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let res = {
+        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        std::process::Command::new("xdg-open").arg(target).spawn()
+    };
+    res.is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6616,21 +8074,81 @@ mod tests {
     #[test]
     fn hist_pop_keys() {
         // nothing selected on open: Enter runs the typed line, Tab closes popup and goes to the shell
-        assert_eq!(pop_key(None, 3, "enter"), PopKey::CloseAndPass);
-        assert_eq!(pop_key(None, 3, "tab"), PopKey::CloseAndPass);
-        assert_eq!(pop_key(None, 3, "right"), PopKey::Pass);
-        assert_eq!(pop_key(None, 3, "a"), PopKey::Pass);
+        assert_eq!(pop_key(None, 3, "enter", false), PopKey::CloseAndPass);
+        assert_eq!(pop_key(None, 3, "tab", false), PopKey::CloseAndPass);
+        assert_eq!(pop_key(None, 3, "right", false), PopKey::Pass);
+        assert_eq!(pop_key(None, 3, "a", false), PopKey::Pass);
         // Up/Down select (wrapping), then Enter / Tab fill
-        assert_eq!(pop_key(None, 3, "down"), PopKey::Select(0));
-        assert_eq!(pop_key(None, 3, "up"), PopKey::Select(2));
-        assert_eq!(pop_key(Some(2), 3, "down"), PopKey::Select(0));
-        assert_eq!(pop_key(Some(0), 3, "up"), PopKey::Select(2));
-        assert_eq!(pop_key(Some(1), 3, "enter"), PopKey::Accept(1));
-        assert_eq!(pop_key(Some(1), 3, "tab"), PopKey::Accept(1));
-        assert_eq!(pop_key(Some(1), 3, "right"), PopKey::Pass);
-        assert_eq!(pop_key(None, 3, "escape"), PopKey::Close);
-        assert_eq!(pop_key(Some(1), 3, "escape"), PopKey::Close);
-        assert_eq!(pop_key(None, 0, "enter"), PopKey::Pass);
+        assert_eq!(pop_key(None, 3, "down", false), PopKey::Select(0));
+        assert_eq!(pop_key(None, 3, "up", false), PopKey::Select(2));
+        assert_eq!(pop_key(Some(2), 3, "down", false), PopKey::Select(0));
+        assert_eq!(pop_key(Some(0), 3, "up", false), PopKey::Select(2));
+        assert_eq!(pop_key(Some(1), 3, "enter", false), PopKey::Accept(1));
+        assert_eq!(pop_key(Some(1), 3, "tab", false), PopKey::Accept(1));
+        assert_eq!(pop_key(Some(1), 3, "right", false), PopKey::Pass);
+        assert_eq!(pop_key(None, 3, "escape", false), PopKey::Close);
+        assert_eq!(pop_key(Some(1), 3, "escape", false), PopKey::Close);
+        assert_eq!(pop_key(None, 0, "enter", false), PopKey::Pass);
+        // Shift+Delete / Shift+Backspace delete the selected row; pass when nothing is selected
+        assert_eq!(pop_key(Some(1), 3, "delete", true), PopKey::Delete(1));
+        assert_eq!(pop_key(Some(1), 3, "backspace", true), PopKey::Delete(1));
+        assert_eq!(pop_key(Some(5), 3, "delete", true), PopKey::Delete(2));
+        assert_eq!(pop_key(None, 3, "delete", true), PopKey::Pass);
+        assert_eq!(pop_key(None, 3, "backspace", true), PopKey::Pass);
+        assert_eq!(pop_key(Some(1), 0, "delete", true), PopKey::Pass);
+        // Plain Delete/Backspace and other Shift+keys pass through to the shell
+        assert_eq!(pop_key(Some(1), 3, "delete", false), PopKey::Pass);
+        assert_eq!(pop_key(Some(1), 3, "backspace", false), PopKey::Pass);
+        assert_eq!(pop_key(Some(1), 3, "down", true), PopKey::Pass);
+        assert_eq!(pop_key(Some(1), 3, "enter", true), PopKey::Pass);
+        // Deletable sources
+        assert!(is_deletable_source(MatchSource::DirHistory));
+        assert!(is_deletable_source(MatchSource::ProjectHistory));
+        assert!(is_deletable_source(MatchSource::GlobalHistory));
+        assert!(!is_deletable_source(MatchSource::Snippet));
+        assert!(!is_deletable_source(MatchSource::DirFile));
+    }
+    #[test]
+    fn extract_output_after_cmd_handles_full_scrollback_and_zero_output() {
+        // Bash error at full scrollback
+        let bash_err = vec![
+            "user@host:~$ ls".to_string(),
+            "README.md".to_string(),
+            "user@host:~$ badcmd".to_string(),
+            "-bash: badcmd: command not found".to_string(),
+        ];
+        assert_eq!(
+            extract_output_after_cmd(&bash_err, "badcmd"),
+            vec!["-bash: badcmd: command not found".to_string()]
+        );
+        // Zsh error where the error line itself ends with the command name
+        let zsh_err = vec![
+            "user@host ~ % badcmd".to_string(),
+            "zsh: command not found: badcmd".to_string(),
+        ];
+        assert_eq!(
+            extract_output_after_cmd(&zsh_err, "badcmd"),
+            vec!["zsh: command not found: badcmd".to_string()]
+        );
+        // Zero-output command right after a failed command must not inherit old error
+        let after_err = vec![
+            "user@host:~$ badcmd".to_string(),
+            "-bash: badcmd: command not found".to_string(),
+            "user@host:~$ true".to_string(),
+        ];
+        assert!(extract_output_after_cmd(&after_err, "true").is_empty());
+        // Right-prompt (RPROMPT) line still matches via non-error fallback
+        let rprompt = vec![
+            "~/proj % badcmd                  12:00:00".to_string(),
+            "zsh: command not found: badcmd".to_string(),
+        ];
+        assert_eq!(
+            extract_output_after_cmd(&rprompt, "badcmd"),
+            vec!["zsh: command not found: badcmd".to_string()]
+        );
+        // Cleared screen / command not present -> empty (fail-safe)
+        let cleared = vec!["some unrelated line".to_string()];
+        assert!(extract_output_after_cmd(&cleared, "clear").is_empty());
     }
     #[test]
     fn hist_pop_highlight_ranges() {
@@ -6753,6 +8271,135 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn search_initial_match_picks_nearest_from_viewport_bottom() {
+        let matches = vec![
+            SearchMatch {
+                start: (-20, 0),
+                end: (-20, 3),
+            },
+            SearchMatch {
+                start: (-5, 2),
+                end: (-5, 5),
+            },
+            SearchMatch {
+                start: (3, 1),
+                end: (3, 4),
+            },
+            SearchMatch {
+                start: (18, 0),
+                end: (18, 3),
+            },
+        ];
+        assert_eq!(pick_initial_search_match(&[], 23), None);
+        assert_eq!(pick_initial_search_match(&matches, 23), Some(3));
+        assert_eq!(pick_initial_search_match(&matches, 10), Some(2));
+        assert_eq!(pick_initial_search_match(&matches, -6), Some(0));
+        // All matches below viewport -> fall back to last match
+        assert_eq!(pick_initial_search_match(&matches, -50), Some(3));
+    }
+
+    #[test]
+    fn jump_command_target_steps_prev_and_next() {
+        let mk = |line| CommandMark {
+            prompt_abs_line: line,
+            output_start_abs_line: Some(line + 1),
+            end_abs_line: Some(line + 5),
+            exit_code: Some(0),
+            duration_ms: Some(12),
+        };
+        let marks = vec![mk(10), mk(40), mk(80), mk(115)];
+        // history = 110, currently at bottom (offset = 0 -> cur_top = 110)
+        assert_eq!(compute_jump_command_target(&marks, 110, 0, true), Some(30)); // jump to 80
+        assert_eq!(compute_jump_command_target(&marks, 110, 30, true), Some(70)); // jump to 40
+        assert_eq!(compute_jump_command_target(&marks, 110, 70, true), Some(100)); // jump to 10
+        assert_eq!(compute_jump_command_target(&marks, 110, 100, true), None); // no earlier
+        // Now step forward (next)
+        assert_eq!(compute_jump_command_target(&marks, 110, 100, false), Some(70)); // 40
+        assert_eq!(compute_jump_command_target(&marks, 110, 70, false), Some(30)); // 80
+        assert_eq!(compute_jump_command_target(&marks, 110, 30, false), Some(0)); // 115 -> bottom
+        assert_eq!(compute_jump_command_target(&marks, 110, 0, false), None); // already at bottom
+    }
+
+    #[test]
+    fn quick_select_input_handles_exact_prefix_typo_and_backspace() {
+        use ssh_term_proto::term::HintKind;
+        let hints = vec![
+            HintItem {
+                row: 0,
+                start_col: 0,
+                end_col: 10,
+                text: "https://a.com".into(),
+                label: "a".into(),
+                kind: HintKind::Url,
+            },
+            HintItem {
+                row: 1,
+                start_col: 0,
+                end_col: 8,
+                text: "src/main.rs".into(),
+                label: "sa".into(),
+                kind: HintKind::Path,
+            },
+            HintItem {
+                row: 2,
+                start_col: 0,
+                end_col: 8,
+                text: "10.0.0.1".into(),
+                label: "sd".into(),
+                kind: HintKind::Ip,
+            },
+        ];
+        let mut typed = String::new();
+        // Typo doesn't mutate typed or dismiss
+        assert_eq!(
+            step_quick_select_input(&hints, &mut typed, "z"),
+            QuickSelectStep::Ignored
+        );
+        assert!(typed.is_empty());
+        // Prefix updates
+        assert_eq!(
+            step_quick_select_input(&hints, &mut typed, "s"),
+            QuickSelectStep::Updated
+        );
+        assert_eq!(typed, "s");
+        // Typo on second char reverts
+        assert_eq!(
+            step_quick_select_input(&hints, &mut typed, "x"),
+            QuickSelectStep::Ignored
+        );
+        assert_eq!(typed, "s");
+        // Backspace pops
+        assert_eq!(
+            step_quick_select_input(&hints, &mut typed, "backspace"),
+            QuickSelectStep::Updated
+        );
+        assert!(typed.is_empty());
+        // Exact match picks
+        assert_eq!(
+            step_quick_select_input(&hints, &mut typed, "A"),
+            QuickSelectStep::Picked("https://a.com".into())
+        );
+        // Escape cancels
+        typed.clear();
+        assert_eq!(
+            step_quick_select_input(&hints, &mut typed, "escape"),
+            QuickSelectStep::Cancel
+        );
+    }
+
+    #[test]
+    fn resolve_local_path_handles_relative_and_absolute() {
+        assert_eq!(
+            resolve_local_path("src/main.rs", Some("/tmp/proj")),
+            std::path::PathBuf::from("/tmp/proj/src/main.rs")
+        );
+        assert_eq!(
+            resolve_local_path("/etc/hosts", Some("/tmp/proj")),
+            std::path::PathBuf::from("/etc/hosts")
+        );
+    }
 }
 
 /// Non-terminal content a layout leaf can host.
@@ -6766,6 +8413,8 @@ pub enum Embed {
     Tool(Entity<crate::tools_view::ToolView>),
     Brew(Entity<crate::brew_view::BrewView>),
     Port(Entity<crate::port_view::PortView>),
+    Rdp(Entity<crate::rdp_view::RdpView>),
+    BatchOps(Entity<crate::batch_view::BatchView>),
 }
 
 impl Embed {
@@ -6779,6 +8428,8 @@ impl Embed {
             Embed::Tool(v) => v.clone().into(),
             Embed::Brew(v) => v.clone().into(),
             Embed::Port(v) => v.clone().into(),
+            Embed::Rdp(v) => v.clone().into(),
+            Embed::BatchOps(v) => v.clone().into(),
         }
     }
     pub fn title(&self, cx: &gpui::App) -> String {
@@ -6791,6 +8442,8 @@ impl Embed {
             Embed::Tool(v) => v.read(cx).title.clone(),
             Embed::Brew(v) => v.read(cx).tab_label(cx),
             Embed::Port(v) => v.read(cx).tab_title(),
+            Embed::Rdp(v) => v.read(cx).title(),
+            Embed::BatchOps(v) => v.read(cx).title(),
         }
     }
     pub fn crumbs(&self, cx: &gpui::App) -> String {
@@ -6803,6 +8456,8 @@ impl Embed {
             Embed::Tool(v) => v.read(cx).title.clone(),
             Embed::Brew(v) => v.read(cx).crumbs(cx),
             Embed::Port(v) => v.read(cx).crumbs(),
+            Embed::Rdp(v) => v.read(cx).crumbs(),
+            Embed::BatchOps(v) => v.read(cx).crumbs(),
         }
     }
     pub fn badge(&self) -> &'static str {
@@ -6814,6 +8469,8 @@ impl Embed {
             Embed::Tool(_) => t("tool.tools"),
             Embed::Brew(_) => t("tool.brew"),
             Embed::Port(_) => t("tool.ports"),
+            Embed::Rdp(_) => "RDP",
+            Embed::BatchOps(_) => t("batch.badge"),
         }
     }
     /// Layout entry; `None` for a placeholder (the tab is dropped on save).
@@ -6824,7 +8481,8 @@ impl Embed {
             Embed::Log(v) => Some(v.read(cx).save()),
             Embed::Mongo(v) => Some(v.read(cx).save()),
             Embed::Gone(v) => v.read(cx).save.clone(),
-            Embed::Tool(_) | Embed::Brew(_) | Embed::Port(_) => None,
+            Embed::Rdp(v) => Some(v.read(cx).save()),
+            Embed::Tool(_) | Embed::Brew(_) | Embed::Port(_) | Embed::BatchOps(_) => None,
         }
     }
 }

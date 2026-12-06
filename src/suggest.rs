@@ -17,6 +17,9 @@ pub struct HistItem {
     pub cmd: String,
     pub ts: Option<i64>,
     pub cwd: Option<String>,
+    pub count: u32,
+    pub imported: bool,
+    pub prev_cmd: Option<String>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -45,9 +48,9 @@ pub fn history_path(dir: &std::path::Path, key: &str) -> std::path::PathBuf {
         .join(format!("{}.txt", history_stem(key)))
 }
 
-fn escape_cwd(cwd: &str) -> String {
-    let mut out = String::with_capacity(cwd.len());
-    for b in cwd.bytes() {
+fn escape_meta(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
         match b {
             b'%' => out.push_str("%25"),
             b'\t' => out.push_str("%09"),
@@ -59,7 +62,7 @@ fn escape_cwd(cwd: &str) -> String {
     out
 }
 
-fn unescape_cwd(s: &str) -> String {
+fn unescape_meta(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -75,6 +78,20 @@ fn unescape_cwd(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_prev_cmd(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_sensitive(trimmed) {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|&c| c != '\n' && c != '\r')
+        .take(120)
+        .collect();
+    let clean = clean.trim_end().to_string();
+    (!clean.is_empty()).then_some(clean)
 }
 
 pub fn normalize_cwd(raw: &str) -> Option<String> {
@@ -157,21 +174,132 @@ pub fn cwd_matches(a: Option<&str>, b: Option<&str>, home: Option<&str>) -> bool
     false
 }
 
-/// `1700000000\tcmd` or `1700000000\t@cwd=<escaped>\tcmd`.
-pub fn parse_hist_line_cwd(line: &str) -> (Option<i64>, Option<String>, &str) {
+fn canonical_path_segments(path: &str, home: Option<&str>, use_plausible_home: bool) -> Vec<String> {
+    if let Some(tail) = strip_home_prefix(path, home) {
+        let mut segs = vec!["~".to_string()];
+        segs.extend(
+            tail.split(['/', '\\'])
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+        );
+        return segs;
+    }
+    if use_plausible_home {
+        if let Some(tail) = plausible_home_tail(path) {
+            let mut segs = vec!["~".to_string()];
+            segs.extend(
+                tail.split(['/', '\\'])
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+            );
+            return segs;
+        }
+    }
+    path.split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .enumerate()
+        .map(|(i, s)| {
+            if i == 0 && s.len() == 2 && s.as_bytes()[1] == b':' {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Returns `true` when `a` and `b` represent a strict ancestor/descendant directory pair
+/// inside the same project tree (shared prefix depth >= 2 segments, excluding `/` or `~` alone).
+pub fn project_cwd_related(a: Option<&str>, b: Option<&str>, home: Option<&str>) -> bool {
+    let (Some(a), Some(b)) = (a.and_then(normalize_cwd), b.and_then(normalize_cwd)) else {
+        return false;
+    };
+    if cwd_matches(Some(&a), Some(&b), home) {
+        return false;
+    }
+    let use_plausible = a.starts_with('~') ^ b.starts_with('~');
+    let sa = canonical_path_segments(&a, home, use_plausible);
+    let sb = canonical_path_segments(&b, home, use_plausible);
+    let (shorter, longer, shorter_raw) = if sa.len() < sb.len() {
+        (&sa, &sb, a.as_str())
+    } else if sb.len() < sa.len() {
+        (&sb, &sa, b.as_str())
+    } else {
+        return false;
+    };
+    // Shared prefix depth must be >= 2 segments, and must not be `/` or a home root alone.
+    if shorter.len() < 2 {
+        return false;
+    }
+    if !use_plausible && plausible_home_tail(shorter_raw) == Some("") {
+        return false;
+    }
+    longer.starts_with(shorter)
+}
+
+/// Parsed fields from one history file line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHistLine<'a> {
+    pub ts: Option<i64>,
+    pub cwd: Option<String>,
+    pub count: u32,
+    pub explicit_count: bool,
+    pub prev_cmd: Option<String>,
+    pub cmd: &'a str,
+}
+
+/// Parse `{ts}\t[@cwd=...|@cnt=...|@prev=...]\tcmd` (tags in any order) or legacy `{ts}\tcmd` / bare `cmd`.
+pub fn parse_hist_line_rich(line: &str) -> ParsedHistLine<'_> {
     if let Some((a, b)) = line.split_once('\t') {
         if let Ok(n) = a.parse::<i64>() {
             if (1_000_000_000..10_000_000_000).contains(&n) {
-                if let Some((mid, cmd)) = b.split_once('\t') {
-                    if let Some(raw_cwd) = mid.strip_prefix("@cwd=") {
-                        return (Some(n), normalize_cwd(&unescape_cwd(raw_cwd)), cmd);
+                let mut rest = b;
+                let mut cwd = None;
+                let mut count = 1u32;
+                let mut explicit_count = false;
+                let mut prev_cmd = None;
+                while let Some((seg, tail)) = rest.split_once('\t') {
+                    if let Some(raw_cwd) = seg.strip_prefix("@cwd=") {
+                        cwd = normalize_cwd(&unescape_meta(raw_cwd));
+                        rest = tail;
+                    } else if let Some(raw_cnt) = seg.strip_prefix("@cnt=") {
+                        if let Ok(c) = raw_cnt.parse::<u32>() {
+                            count = c.max(1);
+                            explicit_count = true;
+                        }
+                        rest = tail;
+                    } else if let Some(raw_prev) = seg.strip_prefix("@prev=") {
+                        prev_cmd = normalize_prev_cmd(&unescape_meta(raw_prev));
+                        rest = tail;
+                    } else {
+                        break;
                     }
                 }
-                return (Some(n), None, b);
+                return ParsedHistLine {
+                    ts: Some(n),
+                    cwd,
+                    count,
+                    explicit_count,
+                    prev_cmd,
+                    cmd: rest,
+                };
             }
         }
     }
-    (None, None, line)
+    ParsedHistLine {
+        ts: None,
+        cwd: None,
+        count: 1,
+        explicit_count: false,
+        prev_cmd: None,
+        cmd: line,
+    }
+}
+
+/// `1700000000\tcmd` or `1700000000\t@cwd=<escaped>\tcmd` (plus optional `@cnt=`/`@prev=` tags).
+pub fn parse_hist_line_cwd(line: &str) -> (Option<i64>, Option<String>, &str) {
+    let p = parse_hist_line_rich(line);
+    (p.ts, p.cwd, p.cmd)
 }
 
 /// `1700000000\tcmd` is a timestamped line. Anything else, including a command that happens to
@@ -179,6 +307,31 @@ pub fn parse_hist_line_cwd(line: &str) -> (Option<i64>, Option<String>, &str) {
 pub fn parse_hist_line(line: &str) -> (Option<i64>, &str) {
     let (ts, _, cmd) = parse_hist_line_cwd(line);
     (ts, cmd)
+}
+
+fn format_hist_line(item: &HistItem) -> String {
+    let mut s = String::new();
+    if let Some(ts) = item.ts {
+        s.push_str(&ts.to_string());
+        s.push('\t');
+        if let Some(c) = &item.cwd {
+            s.push_str("@cwd=");
+            s.push_str(&escape_meta(c));
+            s.push('\t');
+        }
+        if item.count > 1 {
+            s.push_str("@cnt=");
+            s.push_str(&item.count.to_string());
+            s.push('\t');
+        }
+        if let Some(p) = &item.prev_cmd {
+            s.push_str("@prev=");
+            s.push_str(&escape_meta(p));
+            s.push('\t');
+        }
+    }
+    s.push_str(&item.cmd);
+    s
 }
 
 fn now_ts() -> i64 {
@@ -216,8 +369,16 @@ impl History {
         h.path = Some(path.clone());
         if let Ok(body) = std::fs::read_to_string(&path) {
             for l in body.lines() {
-                let (ts, cwd, cmd) = parse_hist_line_cwd(l);
-                h.insert_item_in(cmd, ts, cwd);
+                let p = parse_hist_line_rich(l);
+                h.insert_item_rich(
+                    p.cmd,
+                    p.ts,
+                    p.cwd,
+                    p.count,
+                    p.explicit_count,
+                    false,
+                    p.prev_cmd,
+                );
             }
             // compact when the file grew far past the cap
             if body.lines().count() > MAX_HISTORY * 2 {
@@ -239,7 +400,7 @@ impl History {
             if was_cont || cont || line.starts_with('#') {
                 continue;
             }
-            seeded.insert(strip_zsh_prefix(line));
+            seeded.insert_imported(strip_zsh_prefix(line));
         }
         if seeded.entries.is_empty() {
             return;
@@ -276,9 +437,15 @@ impl History {
 
     /// Record a command with the working directory it ran in.
     pub fn add_in(&mut self, cmd: &str, cwd: Option<&str>) -> bool {
+        self.add_with_prev(cmd, cwd, None)
+    }
+
+    /// Record a command with working directory and optional previous successful command (bigram context).
+    pub fn add_with_prev(&mut self, cmd: &str, cwd: Option<&str>, prev_cmd: Option<&str>) -> bool {
         let ts = now_ts();
         let cwd = cwd.and_then(normalize_cwd);
-        let ok = self.insert_item_in(cmd, Some(ts), cwd.clone());
+        let prev = prev_cmd.and_then(normalize_prev_cmd);
+        let ok = self.insert_item_rich(cmd, Some(ts), cwd, 1, false, false, prev);
         if ok {
             if let Some(p) = &self.path {
                 use std::io::Write;
@@ -293,11 +460,8 @@ impl History {
                     let _ = std::fs::create_dir_all(dir);
                 }
                 if let Ok(mut f) = o.open(p) {
-                    let stored = self.entries.last().map(|e| e.cmd.as_str()).unwrap_or("");
-                    if let Some(c) = &cwd {
-                        let _ = writeln!(f, "{ts}\t@cwd={}\t{stored}", escape_cwd(c));
-                    } else {
-                        let _ = writeln!(f, "{ts}\t{stored}");
+                    if let Some(last) = self.entries.last() {
+                        let _ = writeln!(f, "{}", format_hist_line(last));
                     }
                 }
             }
@@ -305,7 +469,37 @@ impl History {
         ok
     }
 
-    fn insert_item_in(&mut self, cmd: &str, ts: Option<i64>, cwd: Option<String>) -> bool {
+    /// Evict weak/imported history entries when a command fails with a hard shell error
+    /// (`126` not executable, `127` command not found, `2` syntax/usage error).
+    pub fn penalize_or_evict_failed(&mut self, cmd: &str, exit_code: i32) -> bool {
+        if !matches!(exit_code, 126 | 127 | 2) {
+            return false;
+        }
+        let target = cmd.trim_end();
+        if target.trim().is_empty() {
+            return false;
+        }
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| !(e.cmd == target && (e.imported || e.count <= 1)));
+        let changed = self.entries.len() != before;
+        if changed {
+            self.rewrite();
+        }
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_item_rich(
+        &mut self,
+        cmd: &str,
+        ts: Option<i64>,
+        cwd: Option<String>,
+        incoming_count: u32,
+        explicit_count: bool,
+        imported: bool,
+        prev_cmd: Option<String>,
+    ) -> bool {
         // Leading space = user asked not to record (bash HISTCONTROL=ignorespace convention).
         if cmd.starts_with(' ') {
             return false;
@@ -315,22 +509,44 @@ impl History {
             return false;
         }
         let cwd = cwd.and_then(|c| normalize_cwd(&c));
+        let mut matched_count: u32 = 0;
+        let mut matched_prev: Option<String> = None;
+        let mut found_match = false;
         self.entries.retain(|e| {
             if e.cmd != cmd {
                 return true;
             }
-            match (&e.cwd, &cwd) {
+            let keep = match (&e.cwd, &cwd) {
                 // Keep separate records for different known directories; upgrade cwd=None if we now know cwd.
                 (Some(a), Some(b)) => a != b,
                 (None, Some(_)) => false,
                 (Some(_), None) => true,
                 (None, None) => false,
+            };
+            if !keep {
+                found_match = true;
+                matched_count = matched_count.saturating_add(e.count.max(1));
+                if e.prev_cmd.is_some() {
+                    matched_prev = e.prev_cmd.clone();
+                }
             }
+            keep
         });
+        let count = if explicit_count {
+            incoming_count.max(1)
+        } else if found_match {
+            matched_count.saturating_add(incoming_count.max(1))
+        } else {
+            incoming_count.max(1)
+        };
+        let prev_cmd = prev_cmd.or(matched_prev);
         self.entries.push(HistItem {
             cmd: cmd.to_string(),
             ts,
             cwd,
+            count,
+            imported,
+            prev_cmd,
         });
         if self.entries.len() > MAX_HISTORY {
             self.entries.remove(0);
@@ -338,23 +554,14 @@ impl History {
         true
     }
 
-    fn insert(&mut self, cmd: &str) -> bool {
-        self.insert_item_in(cmd, None, None)
+    fn insert_imported(&mut self, cmd: &str) -> bool {
+        self.insert_item_rich(cmd, None, None, 1, true, true, None)
     }
 
     fn serialized(&self) -> String {
         let mut s = String::new();
         for e in &self.entries {
-            if let Some(ts) = e.ts {
-                s.push_str(&ts.to_string());
-                s.push('\t');
-                if let Some(c) = &e.cwd {
-                    s.push_str("@cwd=");
-                    s.push_str(&escape_cwd(c));
-                    s.push('\t');
-                }
-            }
-            s.push_str(&e.cmd);
+            s.push_str(&format_hist_line(e));
             s.push('\n');
         }
         s
@@ -409,90 +616,182 @@ impl History {
         )
     }
 
-    /// Context-aware dropdown candidates:
-    /// P1: commands executed in `ctx.cwd` (newest first)
-    /// P2: matching scripts/executables in `ctx.dir_files` (deduped against P1)
-    /// P3: global commands from other/unknown directories (cross-dir relative scripts excluded)
+    /// Context-aware dropdown candidates (delegates to [`Self::matches_rich`]).
     pub fn matches_in(&self, input: &str, ctx: &SuggestCtx<'_>, max: usize) -> Vec<Match> {
-        if max == 0 || input.trim().is_empty() {
+        self.matches_rich(
+            input,
+            &SuggestOptions {
+                base: *ctx,
+                ..Default::default()
+            },
+            max,
+        )
+    }
+
+    /// Rich context-, frecency-, bigram-, and snippet-aware dropdown candidates.
+    pub fn matches_rich(
+        &self,
+        input: &str,
+        opts: &SuggestOptions<'_>,
+        max: usize,
+    ) -> Vec<Match> {
+        let q = input.trim_start();
+        if max == 0 || q.trim().is_empty() {
             return vec![];
         }
-        let dir_hits = if ctx.include_dir_files {
-            dir_file_candidates(input, ctx.dir_files, max)
-        } else {
-            vec![]
-        };
-        if !ctx.dir_aware || ctx.cwd.is_none() {
-            let mut seen = std::collections::HashSet::new();
-            let mut out = Vec::new();
-            for m in self.matches(input, max) {
-                if seen.insert(m.cmd.clone()) {
-                    out.push(m);
-                }
-            }
-            for m in dir_hits {
-                if out.len() >= max {
-                    break;
-                }
-                if seen.insert(m.cmd.clone()) {
-                    out.push(m);
-                }
-            }
-            out.truncate(max);
-            return out;
-        }
-
-        let mut p1_cmds: Vec<&str> = Vec::new();
-        let mut p3_cmds: Vec<&str> = Vec::new();
-        for e in self.entries.iter().rev() {
-            if cwd_matches(e.cwd.as_deref(), ctx.cwd, ctx.home) {
-                p1_cmds.push(e.cmd.as_str());
-            } else if let Some(target) = is_dir_bound_cmd(&e.cmd) {
-                // Suppress relative scripts from other directories; for legacy/imported entries
-                // without cwd, only allow if that target actually exists in the current directory.
-                if e.cwd.is_none() && dir_has_target(ctx.dir_files, &target) {
-                    p3_cmds.push(e.cmd.as_str());
-                }
-            } else {
-                p3_cmds.push(e.cmd.as_str());
-            }
-        }
-
-        let mut p1 = rank_matches(p1_cmds.into_iter(), input, max);
-        for m in &mut p1 {
-            m.source = MatchSource::DirHistory;
-        }
-        let p3 = rank_matches(p3_cmds.into_iter(), input, max);
-
-        let q = input.trim_start();
         let ql = q.to_lowercase();
-        let has_local_prefix = p1
-            .iter()
-            .chain(dir_hits.iter())
-            .any(|m| m.cmd.to_lowercase().starts_with(&ql));
+        let qn = q.chars().count();
+        let q_tokens: Vec<&str> = ql.split_whitespace().collect();
+        let now = opts.now_ts.unwrap_or_else(now_ts);
+        let ctx = &opts.base;
+        let dir_active = ctx.dir_aware && ctx.cwd.is_some();
 
-        let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::new();
-        for m in p1.into_iter().chain(dir_hits.into_iter()) {
-            if out.len() >= max {
-                break;
-            }
-            if seen.insert(m.cmd.clone()) {
-                out.push(m);
-            }
+        struct ScoredCand {
+            m: Match,
+            kind: MatchKind,
+            score: f64,
         }
-        for m in p3 {
-            if out.len() >= max {
-                break;
+
+        let mut by_cmd: std::collections::HashMap<String, ScoredCand> =
+            std::collections::HashMap::new();
+
+        let mut consider = |cand: ScoredCand| {
+            match by_cmd.get(&cand.m.cmd) {
+                Some(existing) if existing.score >= cand.score => {}
+                _ => {
+                    by_cmd.insert(cand.m.cmd.clone(), cand);
+                }
             }
-            if has_local_prefix && !m.cmd.to_lowercase().starts_with(&ql) {
+        };
+
+        // 1. History entries
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.cmd == q
+                || e.cmd.trim().is_empty()
+                || is_sensitive(&e.cmd)
+                || is_trivial_noise_cmd(&e.cmd)
+            {
                 continue;
             }
-            if seen.insert(m.cmd.clone()) {
-                out.push(m);
+            let (source, ctx_boost) = if dir_active {
+                if cwd_matches(e.cwd.as_deref(), ctx.cwd, ctx.home) {
+                    (MatchSource::DirHistory, 42.0)
+                } else if let Some(target) = is_dir_bound_cmd(&e.cmd) {
+                    // Suppress relative scripts from other directories; for legacy/imported entries
+                    // without cwd, only allow if that target actually exists in the current directory.
+                    if e.cwd.is_none() && dir_has_target(ctx.dir_files, &target) {
+                        (MatchSource::GlobalHistory, 0.0)
+                    } else {
+                        continue;
+                    }
+                } else if project_cwd_related(e.cwd.as_deref(), ctx.cwd, ctx.home) {
+                    (MatchSource::ProjectHistory, 18.0)
+                } else {
+                    (MatchSource::GlobalHistory, 0.0)
+                }
+            } else {
+                (MatchSource::GlobalHistory, 0.0)
+            };
+
+            let Some(tm) = match_text(&e.cmd, q, &ql, qn, &q_tokens) else {
+                continue;
+            };
+            let score = tm.base_score
+                + frecency_score(e, now)
+                + ctx_boost
+                + bigram_boost(e.prev_cmd.as_deref(), opts.prev_cmd)
+                - ephemeral_penalty(e, now)
+                + recency_tiebreak(e, idx, now);
+            let meta = (e.count >= 3).then(|| format!("×{}", e.count));
+            consider(ScoredCand {
+                m: Match {
+                    cmd: e.cmd.clone(),
+                    hl: tm.hl,
+                    source,
+                    meta,
+                },
+                kind: tm.kind,
+                score,
+            });
+        }
+
+        // 2. Local directory scripts / executables
+        if ctx.include_dir_files {
+            for (idx, dm) in dir_file_candidates(input, ctx.dir_files, max)
+                .into_iter()
+                .enumerate()
+            {
+                let kind = if dm.cmd.starts_with(q) {
+                    MatchKind::ExactPrefix
+                } else {
+                    MatchKind::CiPrefix
+                };
+                let base = if kind == MatchKind::ExactPrefix {
+                    100.0
+                } else {
+                    88.0
+                };
+                let score = base + 36.0 + (0.5 - (idx as f64) * 0.005).max(0.0);
+                consider(ScoredCand {
+                    m: dm,
+                    kind,
+                    score,
+                });
             }
         }
-        out
+
+        // 3. Saved command snippets
+        if opts.include_snippets {
+            for (idx, sn) in opts.snippets.iter().enumerate() {
+                let cmd = sn.cmd.trim_end();
+                if cmd == q || cmd.trim().is_empty() || is_sensitive(cmd) {
+                    continue;
+                }
+                let matched = if let Some(tm) = match_text(cmd, q, &ql, qn, &q_tokens) {
+                    Some((tm.kind, tm.base_score + 22.0, tm.hl))
+                } else if !sn.name.trim().is_empty() {
+                    match_text(&sn.name, q, &ql, qn, &q_tokens)
+                        .map(|tm| (tm.kind, tm.base_score + 16.0, vec![]))
+                } else {
+                    None
+                };
+                let Some((kind, base, hl)) = matched else {
+                    continue;
+                };
+                let meta = (!sn.name.trim().is_empty()).then(|| sn.name.clone());
+                consider(ScoredCand {
+                    m: Match {
+                        cmd: cmd.to_string(),
+                        hl,
+                        source: MatchSource::Snippet,
+                        meta,
+                    },
+                    kind,
+                    score: base + (0.1 - (idx as f64) * 0.0005).max(0.0),
+                });
+            }
+        }
+
+        let mut cands: Vec<ScoredCand> = by_cmd.into_values().collect();
+        let has_non_fuzzy = cands.iter().any(|c| c.kind != MatchKind::Fuzzy);
+        if has_non_fuzzy {
+            cands.retain(|c| c.kind != MatchKind::Fuzzy);
+        }
+        let prefix_count = cands
+            .iter()
+            .filter(|c| matches!(c.kind, MatchKind::ExactPrefix | MatchKind::CiPrefix))
+            .count();
+        if prefix_count >= 3 {
+            cands.retain(|c| c.kind != MatchKind::Substring);
+        }
+
+        cands.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.m.cmd.cmp(&b.m.cmd))
+        });
+        cands.truncate(max);
+        cands.into_iter().map(|c| c.m).collect()
     }
 
     /// Remaining text to suggest for `input`, newest matching entry wins.
@@ -503,38 +802,74 @@ impl History {
         self.entries
             .iter()
             .rev()
-            .find(|e| e.cmd.len() > input.len() && e.cmd.starts_with(input))
+            .find(|e| {
+                e.cmd.len() > input.len()
+                    && e.cmd.starts_with(input)
+                    && !is_trivial_noise_cmd(&e.cmd)
+            })
             .map(|e| e.cmd[input.len()..].to_string())
     }
 
-    /// Context-aware inline ghost suggestion: P1 (same-dir history) -> P2 (dir files) -> P3 (global history).
+    /// Context-aware inline ghost suggestion (delegates to [`Self::suggest_rich`]).
     pub fn suggest_in(&self, input: &str, ctx: &SuggestCtx<'_>) -> Option<String> {
+        self.suggest_rich(
+            input,
+            &SuggestOptions {
+                base: *ctx,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// High-confidence prefix-only inline ghost suggestion scored by frecency, context, bigram, and
+    /// ephemeral penalty, falling back to `dir_file_candidates` when no history prefix matches.
+    pub fn suggest_rich(&self, input: &str, opts: &SuggestOptions<'_>) -> Option<String> {
         if input.trim().is_empty() {
             return None;
         }
-        if !ctx.dir_aware || ctx.cwd.is_none() {
-            if let Some(s) = self.suggest(input) {
-                return Some(s);
+        let now = opts.now_ts.unwrap_or_else(now_ts);
+        let ctx = &opts.base;
+        let dir_active = ctx.dir_aware && ctx.cwd.is_some();
+
+        let mut best: Option<(f64, &str)> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.cmd.len() <= input.len()
+                || !e.cmd.starts_with(input)
+                || is_trivial_noise_cmd(&e.cmd)
+                || is_sensitive(&e.cmd)
+            {
+                continue;
             }
-            if ctx.include_dir_files {
-                return dir_file_candidates(input, ctx.dir_files, 1)
-                    .into_iter()
-                    .find(|m| m.cmd.len() > input.len() && m.cmd.starts_with(input))
-                    .map(|m| m.cmd[input.len()..].to_string());
+            let ctx_boost = if dir_active {
+                if cwd_matches(e.cwd.as_deref(), ctx.cwd, ctx.home) {
+                    42.0
+                } else if let Some(target) = is_dir_bound_cmd(&e.cmd) {
+                    if e.cwd.is_none() && dir_has_target(ctx.dir_files, &target) {
+                        0.0
+                    } else {
+                        continue;
+                    }
+                } else if project_cwd_related(e.cwd.as_deref(), ctx.cwd, ctx.home) {
+                    18.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let score = frecency_score(e, now)
+                + ctx_boost
+                + bigram_boost(e.prev_cmd.as_deref(), opts.prev_cmd)
+                - ephemeral_penalty(e, now)
+                + recency_tiebreak(e, idx, now);
+            if best.is_none_or(|(bs, _)| score > bs) {
+                best = Some((score, e.cmd.as_str()));
             }
-            return None;
         }
-        // P1: same-directory history
-        if let Some(hit) = self
-            .entries
-            .iter()
-            .rev()
-            .filter(|e| cwd_matches(e.cwd.as_deref(), ctx.cwd, ctx.home))
-            .find(|e| e.cmd.len() > input.len() && e.cmd.starts_with(input))
-        {
-            return Some(hit.cmd[input.len()..].to_string());
+        if let Some((_, cmd)) = best {
+            return Some(cmd[input.len()..].to_string());
         }
-        // P2: matching script/executable in current directory
         if ctx.include_dir_files {
             if let Some(m) = dir_file_candidates(input, ctx.dir_files, 1)
                 .into_iter()
@@ -543,26 +878,23 @@ impl History {
                 return Some(m.cmd[input.len()..].to_string());
             }
         }
-        // P3: global history (cross-dir relative scripts excluded)
-        self.entries
-            .iter()
-            .rev()
-            .filter(|e| {
-                !cwd_matches(e.cwd.as_deref(), ctx.cwd, ctx.home)
-                    && match is_dir_bound_cmd(&e.cmd) {
-                        Some(target) => e.cwd.is_none() && dir_has_target(ctx.dir_files, &target),
-                        None => true,
-                    }
-            })
-            .find(|e| e.cmd.len() > input.len() && e.cmd.starts_with(input))
-            .map(|e| e.cmd[input.len()..].to_string())
+        None
     }
+}
+
+/// Saved snippet candidate fused into [`History::matches_rich`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnippetCandidate {
+    pub cmd: String,
+    pub name: String,
 }
 
 /// Origin of a suggestion item for ranking and UI badges/icons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MatchSource {
     DirHistory,
+    ProjectHistory,
+    Snippet,
     DirFile,
     #[default]
     GlobalHistory,
@@ -586,12 +918,23 @@ pub struct SuggestCtx<'a> {
     pub include_dir_files: bool,
 }
 
+/// Extended options passed into [`History::matches_rich`] and [`History::suggest_rich`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SuggestOptions<'a> {
+    pub base: SuggestCtx<'a>,
+    pub prev_cmd: Option<&'a str>,
+    pub snippets: &'a [SnippetCandidate],
+    pub include_snippets: bool,
+    pub now_ts: Option<i64>,
+}
+
 /// One dropdown candidate; `hl` are char-index ranges `[start, end)` of the matched text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
     pub cmd: String,
     pub hl: Vec<(usize, usize)>,
     pub source: MatchSource,
+    pub meta: Option<String>,
 }
 
 fn dir_has_target(files: &[DirFile], target: &str) -> bool {
@@ -729,12 +1072,14 @@ pub fn dir_file_candidates(input: &str, files: &[DirFile], max: usize) -> Vec<Ma
                     cmd,
                     hl: vec![(0, qn)],
                     source: MatchSource::DirFile,
+                    meta: None,
                 });
             } else if f.name.to_lowercase().starts_with(&ql) {
                 ci.push(Match {
                     cmd,
                     hl: vec![(0, qn)],
                     source: MatchSource::DirFile,
+                    meta: None,
                 });
             }
         }
@@ -786,6 +1131,7 @@ pub fn dir_file_candidates(input: &str, files: &[DirFile], max: usize) -> Vec<Ma
                 cmd,
                 hl: vec![(0, qn)],
                 source: MatchSource::DirFile,
+                meta: None,
             };
             if pref {
                 pref_exact.push(m);
@@ -797,6 +1143,7 @@ pub fn dir_file_candidates(input: &str, files: &[DirFile], max: usize) -> Vec<Ma
                 cmd,
                 hl: vec![(0, qn)],
                 source: MatchSource::DirFile,
+                meta: None,
             };
             if pref {
                 pref_ci.push(m);
@@ -827,6 +1174,575 @@ fn is_token_boundary(s: &str, byte_idx: usize) -> bool {
         .is_some_and(|c| c.is_whitespace() || matches!(c, '|' | '&' | ';' | '/' | '('))
 }
 
+fn is_token_boundary_multi(s: &str, byte_idx: usize) -> bool {
+    if byte_idx == 0 {
+        return true;
+    }
+    s[..byte_idx].chars().next_back().is_some_and(|c| {
+        c.is_whitespace() || matches!(c, '|' | '&' | ';' | '/' | '(' | '-' | '_' | '=' | ':' | '\'' | '"')
+    })
+}
+
+fn is_trivial_noise_cmd(cmd: &str) -> bool {
+    let t = cmd.trim();
+    if t.len() > 5 || t.chars().any(char::is_whitespace) {
+        return false;
+    }
+    matches!(
+        t,
+        "ls" | "ll" | "la" | "cd" | "pwd" | "clear" | "cls" | "exit" | "q"
+    )
+}
+
+fn frecency_decay(age_secs: Option<i64>) -> f64 {
+    match age_secs {
+        None => 0.45,
+        Some(age) if age <= 3_600 => 4.0,
+        Some(age) if age <= 86_400 => 2.5,
+        Some(age) if age <= 604_800 => 1.5,
+        Some(age) if age <= 2_592_000 => 1.0,
+        Some(_) => 0.55,
+    }
+}
+
+fn frecency_score(item: &HistItem, now: i64) -> f64 {
+    let freq = 1.0 + (item.count.max(1) as f64).ln() * 1.4;
+    let age = item.ts.map(|ts| (now - ts).max(0));
+    let decay = frecency_decay(age);
+    let import_factor = if item.imported { 0.45 } else { 1.0 };
+    freq * decay * import_factor * 6.0
+}
+
+fn recency_tiebreak(item: &HistItem, idx: usize, now: i64) -> f64 {
+    let ts_nudge = match item.ts {
+        Some(ts) => {
+            let age = (now - ts).max(0) as f64;
+            (1.0 - (age / 3_000_000.0).min(1.0)) * 0.5
+        }
+        None => 0.0,
+    };
+    ts_nudge + (idx as f64) * 1e-5
+}
+
+fn bigram_boost(item_prev: Option<&str>, current_prev: Option<&str>) -> f64 {
+    let (Some(ip), Some(cp)) = (item_prev.map(str::trim), current_prev.map(str::trim)) else {
+        return 0.0;
+    };
+    if ip.is_empty() || cp.is_empty() {
+        return 0.0;
+    }
+    if ip == cp {
+        return 24.0;
+    }
+    let t1 = ip.split_whitespace().next();
+    let t2 = cp.split_whitespace().next();
+    if t1.is_some() && t1 == t2 {
+        return 10.0;
+    }
+    0.0
+}
+
+fn is_uuid_token(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_hex_id_token(t: &str) -> bool {
+    if !(7..=40).contains(&t.len()) {
+        return false;
+    }
+    let mut has_digit = false;
+    let mut has_alpha = false;
+    for b in t.bytes() {
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if matches!(b, b'a'..=b'f' | b'A'..=b'F') {
+            has_alpha = true;
+        } else {
+            return false;
+        }
+    }
+    has_digit && has_alpha
+}
+
+fn is_long_numeric_id(t: &str) -> bool {
+    t.len() >= 9 && t.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Returns `true` when `cmd` contains a likely one-shot identifier (git SHA, Docker ID, UUID, or
+/// >= 9-digit numeric ID).
+pub fn is_ephemeral_cmd(cmd: &str) -> bool {
+    for raw_tok in cmd.split_whitespace() {
+        for piece in raw_tok.split(['=', ':', '/', '@', ',']) {
+            let clean = piece.trim_matches(|c: char| {
+                matches!(c, '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | ';')
+            });
+            if is_uuid_token(clean) || is_hex_id_token(clean) || is_long_numeric_id(clean) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ephemeral_penalty(item: &HistItem, now: i64) -> f64 {
+    if item.count > 1 || !is_ephemeral_cmd(&item.cmd) {
+        return 0.0;
+    }
+    let older_than_10m = match item.ts {
+        Some(ts) => (now - ts) > 600,
+        None => true,
+    };
+    if older_than_10m {
+        18.0
+    } else {
+        0.0
+    }
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((k, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !k.is_empty()
+        && !k.starts_with(|c: char| c.is_ascii_digit())
+        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn last_command_segment(cmd: &str) -> &str {
+    let trimmed = cmd.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut last_start: usize = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if b == b'|' {
+                let next = if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                if !trimmed[next..].trim().is_empty() {
+                    last_start = next;
+                }
+                i = next;
+                continue;
+            }
+            if b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                let next = i + 2;
+                if !trimmed[next..].trim().is_empty() {
+                    last_start = next;
+                }
+                i = next;
+                continue;
+            }
+            if b == b';' {
+                let next = i + 1;
+                if !trimmed[next..].trim().is_empty() {
+                    last_start = next;
+                }
+                i = next;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    &trimmed[last_start..]
+}
+
+fn effective_base_cmd(cmd: &str) -> Option<&str> {
+    let seg = last_command_segment(cmd);
+    let mut it = seg.split_whitespace().peekable();
+    while let Some(&tok) = it.peek() {
+        if is_env_assignment(tok) {
+            it.next();
+            continue;
+        }
+        if tok == "sudo" {
+            it.next();
+            while let Some(&arg) = it.peek() {
+                if arg.starts_with('-') {
+                    let takes_val = matches!(arg, "-u" | "-g" | "-C" | "-p" | "-h");
+                    it.next();
+                    if takes_val {
+                        it.next();
+                    }
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if matches!(tok, "env" | "command" | "nohup" | "time") {
+            let saved = tok;
+            it.next();
+            while let Some(&arg) = it.peek() {
+                if arg.starts_with('-') {
+                    it.next();
+                    continue;
+                }
+                break;
+            }
+            if it.peek().is_none() {
+                return Some(saved);
+            }
+            continue;
+        }
+        break;
+    }
+    let raw = it.next()?;
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    (!base.is_empty()).then_some(base)
+}
+
+/// Decide whether a finished command with `exit_code` and `elapsed_ms` should be recorded in
+/// command history.
+pub fn should_record_exit(cmd: &str, exit_code: i32, elapsed_ms: u64) -> bool {
+    match exit_code {
+        0 => true,
+        130 => elapsed_ms >= 2_000,
+        1 => effective_base_cmd(cmd).is_some_and(|base| {
+            matches!(
+                base,
+                "grep"
+                    | "egrep"
+                    | "fgrep"
+                    | "rg"
+                    | "ag"
+                    | "ack"
+                    | "diff"
+                    | "cmp"
+                    | "test"
+                    | "["
+                    | "pgrep"
+                    | "pidof"
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn is_shell_not_found_line(lower: &str) -> bool {
+    if !lower.ends_with(": not found") {
+        return false;
+    }
+    let Some((head, _)) = lower.split_once(':') else {
+        return false;
+    };
+    let head = head.trim().trim_start_matches('-');
+    let shell = head.rsplit(['/', '\\']).next().unwrap_or(head);
+    matches!(
+        shell,
+        "sh" | "bash" | "zsh" | "ash" | "dash" | "ksh" | "csh" | "tcsh" | "fish" | "busybox"
+    )
+}
+
+/// Heuristic fallback for SSH sessions without OSC 133;D exit codes: inspects the tail
+/// (up to last 12 non-empty concise lines <= 260 chars) for high-confidence shell/CLI errors.
+pub fn output_looks_failed(lines: &[String]) -> bool {
+    const PATTERNS: &[&str] = &[
+        "command not found",
+        "not recognized as an internal or external command",
+        "not recognized as the name of a cmdlet",
+        "not recognized as a name of a cmdlet",
+        "no such file or directory",
+        "cannot access '",
+        "unknown flag",
+        "unknown shorthand flag",
+        "unknown option",
+        "unrecognized option",
+        "invalid option",
+        "unknown command",
+        "is not a git command",
+        "is not a docker command",
+        "syntax error near unexpected token",
+        "parse error near",
+        "permission denied",
+        "bad substitution",
+        "zsh: no matches found",
+        "unexpected eof while looking for",
+    ];
+    for raw in lines
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .take(12)
+    {
+        if raw.chars().count() > 260 {
+            continue;
+        }
+        let lower = raw.to_ascii_lowercase();
+        if PATTERNS.iter().any(|p| lower.contains(p)) || is_shell_not_found_line(&lower) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchKind {
+    ExactPrefix,
+    CiPrefix,
+    TokenBoundary,
+    MultiTokenBoundary,
+    MultiTokenSub,
+    Substring,
+    Fuzzy,
+}
+
+struct TextMatch {
+    kind: MatchKind,
+    base_score: f64,
+    hl: Vec<(usize, usize)>,
+}
+
+fn push_range(out: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    if let Some(last) = out.last_mut() {
+        if last.1 >= start {
+            last.1 = last.1.max(end);
+            return;
+        }
+    }
+    out.push((start, end));
+}
+
+fn match_token_abbrev(
+    lower: &str,
+    chars: &[(usize, char)],
+    start_ci: usize,
+    tok: &str,
+) -> Option<(Vec<(usize, usize)>, usize)> {
+    let want: Vec<char> = tok.chars().collect();
+    if want.len() < 2 {
+        return None;
+    }
+    // 1. Single-word boundary-anchored subsequence (e.g. "dk" in "docker")
+    for ci in start_ci..chars.len() {
+        let (b, ch) = chars[ci];
+        if ch != want[0] || !is_token_boundary_multi(lower, b) {
+            continue;
+        }
+        let mut ranges = vec![(ci, ci + 1)];
+        let mut wi = 1;
+        for j in (ci + 1)..chars.len() {
+            let c = chars[j].1;
+            if c.is_whitespace() || matches!(c, '|' | '&' | ';' | '(') {
+                break;
+            }
+            if c == want[wi] {
+                push_range(&mut ranges, j, j + 1);
+                wi += 1;
+                if wi == want.len() {
+                    return Some((ranges, j + 1));
+                }
+            }
+        }
+    }
+    // 2. Multi-word boundary acronym subsequence (e.g. "gc" in "git commit")
+    for ci in start_ci..chars.len() {
+        let (b, ch) = chars[ci];
+        if ch != want[0] || !is_token_boundary_multi(lower, b) {
+            continue;
+        }
+        let mut ranges = vec![(ci, ci + 1)];
+        let mut wi = 1;
+        let limit = (ci + 32).min(chars.len());
+        for j in (ci + 1)..limit {
+            let (jb, jc) = chars[j];
+            if jc == want[wi] && is_token_boundary_multi(lower, jb) {
+                push_range(&mut ranges, j, j + 1);
+                wi += 1;
+                if wi == want.len() {
+                    return Some((ranges, j + 1));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn match_multi_token(lower: &str, q_tokens: &[&str]) -> Option<TextMatch> {
+    if q_tokens.len() < 2 {
+        return None;
+    }
+    let chars: Vec<(usize, char)> = lower.char_indices().collect();
+    let mut cursor_ci = 0usize;
+    let mut hl: Vec<(usize, usize)> = Vec::new();
+    let mut all_boundary = true;
+    let mut all_contiguous = true;
+
+    for &tok in q_tokens {
+        if cursor_ci >= chars.len() {
+            return None;
+        }
+        let cursor_byte = chars[cursor_ci].0;
+        let tok_chars = tok.chars().count();
+
+        let mut matched_boundary: Option<usize> = None;
+        let mut first_sub: Option<usize> = None;
+        let mut off = cursor_byte;
+        while let Some(rel) = lower[off..].find(tok) {
+            let b = off + rel;
+            if first_sub.is_none() {
+                first_sub = Some(b);
+            }
+            if is_token_boundary_multi(lower, b) {
+                matched_boundary = Some(b);
+                break;
+            }
+            let step = lower[b..].chars().next().map_or(1, char::len_utf8);
+            off = b + step;
+        }
+
+        if let Some(b) = matched_boundary {
+            let st = lower[..b].chars().count();
+            push_range(&mut hl, st, st + tok_chars);
+            cursor_ci = st + tok_chars;
+        } else if let Some(b) = first_sub {
+            all_boundary = false;
+            let st = lower[..b].chars().count();
+            push_range(&mut hl, st, st + tok_chars);
+            cursor_ci = st + tok_chars;
+        } else if let Some((ranges, next_ci)) = match_token_abbrev(lower, &chars, cursor_ci, tok) {
+            all_contiguous = false;
+            for (a, b) in ranges {
+                push_range(&mut hl, a, b);
+            }
+            cursor_ci = next_ci;
+        } else {
+            return None;
+        }
+    }
+
+    let (kind, base_score) = if all_boundary {
+        let bonus = if all_contiguous { 4.0 } else { 0.0 };
+        (MatchKind::MultiTokenBoundary, 58.0 + bonus)
+    } else {
+        (MatchKind::MultiTokenSub, 44.0)
+    };
+    Some(TextMatch {
+        kind,
+        base_score,
+        hl,
+    })
+}
+
+fn match_text(
+    cmd: &str,
+    q: &str,
+    ql: &str,
+    qn: usize,
+    q_tokens: &[&str],
+) -> Option<TextMatch> {
+    if cmd.starts_with(q) {
+        return Some(TextMatch {
+            kind: MatchKind::ExactPrefix,
+            base_score: 100.0,
+            hl: vec![(0, qn)],
+        });
+    }
+    let lower = cmd.to_lowercase();
+    if lower.chars().count() != cmd.chars().count() {
+        return None;
+    }
+    if lower.starts_with(ql) {
+        return Some(TextMatch {
+            kind: MatchKind::CiPrefix,
+            base_score: 88.0,
+            hl: vec![(0, qn)],
+        });
+    }
+    let mut matched_tok = None;
+    let mut first_sub = None;
+    let mut off = 0;
+    while let Some(rel) = lower[off..].find(ql) {
+        let b = off + rel;
+        if first_sub.is_none() {
+            first_sub = Some(b);
+        }
+        if is_token_boundary(&lower, b) {
+            matched_tok = Some(b);
+            break;
+        }
+        let step = lower[b..].chars().next().map_or(1, char::len_utf8);
+        off = b + step;
+    }
+    if let Some(b) = matched_tok {
+        let st = lower[..b].chars().count();
+        return Some(TextMatch {
+            kind: MatchKind::TokenBoundary,
+            base_score: 65.0,
+            hl: vec![(st, st + qn)],
+        });
+    }
+    if q_tokens.len() >= 2 {
+        if let Some(mt) = match_multi_token(&lower, q_tokens) {
+            return Some(mt);
+        }
+    }
+    if let Some(b) = first_sub {
+        let st = lower[..b].chars().count();
+        return Some(TextMatch {
+            kind: MatchKind::Substring,
+            base_score: 35.0,
+            hl: vec![(st, st + qn)],
+        });
+    }
+    let has_space = q.chars().any(char::is_whitespace);
+    if !has_space && (2..=12).contains(&qn) {
+        if let Some(hl) = fuzzy_ranges(&lower, ql) {
+            let clean_hl: Vec<(usize, usize)> =
+                hl.into_iter().filter(|(a, b)| b - a >= 2).collect();
+            return Some(TextMatch {
+                kind: MatchKind::Fuzzy,
+                base_score: 15.0,
+                hl: clean_hl,
+            });
+        }
+    }
+    None
+}
+
 /// Rank `cmds` (newest first) against `input`. See [`History::matches`].
 pub fn rank_matches<'a>(
     cmds: impl Iterator<Item = &'a str>,
@@ -852,6 +1768,7 @@ pub fn rank_matches<'a>(
                     cmd: cmd.into(),
                     hl: vec![(0, qn)],
                     source: MatchSource::GlobalHistory,
+                    meta: None,
                 });
             }
             if pre.len() >= max {
@@ -868,6 +1785,7 @@ pub fn rank_matches<'a>(
                         cmd: cmd.into(),
                         hl: vec![(0, qn)],
                         source: MatchSource::GlobalHistory,
+                        meta: None,
                     });
                 }
                 continue;
@@ -895,6 +1813,7 @@ pub fn rank_matches<'a>(
                         cmd: cmd.into(),
                         hl: vec![(st, st + qn)],
                         source: MatchSource::GlobalHistory,
+                        meta: None,
                     });
                 }
                 continue;
@@ -906,6 +1825,7 @@ pub fn rank_matches<'a>(
                         cmd: cmd.into(),
                         hl: vec![(st, st + qn)],
                         source: MatchSource::GlobalHistory,
+                        meta: None,
                     });
                 }
                 continue;
@@ -917,6 +1837,7 @@ pub fn rank_matches<'a>(
                         cmd: cmd.into(),
                         hl: hl.into_iter().filter(|(a, b)| b - a >= 2).collect(),
                         source: MatchSource::GlobalHistory,
+                        meta: None,
                     });
                 }
             }
@@ -1573,5 +2494,448 @@ mod tests {
         let t = InputTracker::new();
         let (s, src) = t.current_input("$ cargo bu", Some(2)).unwrap();
         assert_eq!((s.as_str(), src), ("cargo bu", Source::Osc133));
+    }
+
+    #[test]
+    fn should_record_exit_classifies_exit_codes_and_tools() {
+        assert!(should_record_exit("git status", 0, 50));
+        assert!(!should_record_exit("gti status", 127, 10));
+        assert!(!should_record_exit("./noexec.sh", 126, 10));
+        assert!(!should_record_exit("ls --bad-flag", 2, 10));
+        assert!(!should_record_exit("cargo build", 101, 500));
+
+        // SIGINT (130): quick abort rejected, long-running accepted
+        assert!(!should_record_exit("tail -f app.log", 130, 500));
+        assert!(!should_record_exit("ping 1.1.1.1", 130, 1_999));
+        assert!(should_record_exit("tail -f app.log", 130, 2_000));
+        assert!(should_record_exit("npm run dev", 130, 15_000));
+
+        // Exit 1: legitimate no-match / diff tools accepted (including sudo, ENV=val, pipeline)
+        assert!(should_record_exit("grep needle hay.txt", 1, 20));
+        assert!(should_record_exit("sudo -u root LC_ALL=C rg TODO src/", 1, 20));
+        assert!(should_record_exit("diff a.txt b.txt", 1, 15));
+        assert!(should_record_exit("cmp file1 file2", 1, 15));
+        assert!(should_record_exit("test -f missing", 1, 5));
+        assert!(should_record_exit("[ -d /nope ]", 1, 5));
+        assert!(should_record_exit("pgrep nginx", 1, 10));
+        assert!(should_record_exit("pidof redis-server", 1, 10));
+        // Exit 1: compound commands (`&&`, `||`, `;`, `|`) resolve the last command segment
+        assert!(should_record_exit("ps aux | grep nginx", 1, 25));
+        assert!(should_record_exit("cd /app && grep foo bar", 1, 25));
+        assert!(should_record_exit("echo hi; rg TODO src/", 1, 25));
+        assert!(should_record_exit("test -f a || diff a b", 1, 25));
+        assert!(should_record_exit("grep 'a&&b;c|d' file.txt;", 1, 25));
+        assert!(!should_record_exit("grep foo bar && git checkout bad", 1, 25));
+        assert!(!should_record_exit("rg foo; docker ps", 1, 25));
+
+        // Exit 1: normal failing tools rejected
+        assert!(!should_record_exit("git checkout nonexistent", 1, 30));
+        assert!(!should_record_exit("ls /does/not/exist", 1, 10));
+        assert!(!should_record_exit("sudo docker ps", 1, 40));
+    }
+
+    #[test]
+    fn output_looks_failed_detects_shell_errors_without_false_positives() {
+        assert!(!output_looks_failed(&[]));
+        assert!(!output_looks_failed(&[
+            "On branch main".into(),
+            "nothing to commit, working tree clean".into(),
+        ]));
+        assert!(output_looks_failed(&[
+            "bash: gti: command not found".into(),
+        ]));
+        assert!(output_looks_failed(&[
+            "zsh: command not found: kubectll".into(),
+        ]));
+        assert!(output_looks_failed(&[
+            "sh: 1: foobar: not found".into(),
+        ]));
+        assert!(output_looks_failed(&[
+            "git: 'staus' is not a git command. See 'git --help'.".into(),
+        ]));
+        assert!(output_looks_failed(&[
+            "docker: 'pss' is not a docker command.".into(),
+        ]));
+        assert!(output_looks_failed(&[
+            "gti : The term 'gti' is not recognized as the name of a cmdlet, function, script file, or operable program.".into(),
+        ]));
+        assert!(output_looks_failed(&[
+            "gti: The term 'gti' is not recognized as a name of a cmdlet, function, script file, or executable program.".into(),
+        ]));
+        assert!(output_looks_failed(&[
+            "Error: unknown flag: --bogus".into(),
+        ]));
+        assert!(output_looks_failed(&[
+            "ls: cannot access 'nope': No such file or directory".into(),
+        ]));
+        assert!(output_looks_failed(&[
+            "zsh: no matches found: *.nonexistent".into(),
+        ]));
+        assert!(output_looks_failed(&[
+            "bash: syntax error near unexpected token `)'".into(),
+        ]));
+        assert!(output_looks_failed(&[
+            "'foo' is not recognized as an internal or external command,".into(),
+        ]));
+
+        // Overlong JSON/log line (> 260 chars) is ignored to prevent false positives
+        let long_json = format!("{{\"msg\":\"{}\",\"note\":\"command not found\"}}", "a".repeat(260));
+        assert!(!output_looks_failed(&[long_json]));
+    }
+
+    #[test]
+    fn frecency_and_ephemeral_penalty_beats_one_off_commit_hash() {
+        let now = 1_750_000_000i64;
+        let mut h = History::new();
+        // Recurring command run 5 times, 1 day ago
+        h.insert_item_rich(
+            "git checkout main",
+            Some(now - 50_000),
+            None,
+            5,
+            true,
+            false,
+            None,
+        );
+        // One-off commit hash run 20 minutes ago (count=1, age > 600s -> -18 penalty)
+        h.insert_item_rich(
+            "git checkout a1b2c3d4e5f6",
+            Some(now - 1_200),
+            None,
+            1,
+            true,
+            false,
+            None,
+        );
+        // One-off UUID command
+        assert!(is_ephemeral_cmd(
+            "curl https://api.example.com/jobs/550e8400-e29b-41d4-a716-446655440000"
+        ));
+        // One-off long numeric ID
+        assert!(is_ephemeral_cmd("kill-job 1234567890"));
+        assert!(!is_ephemeral_cmd("git checkout main"));
+        assert!(!is_ephemeral_cmd("docker logs -f web"));
+
+        let opts = SuggestOptions {
+            now_ts: Some(now),
+            ..Default::default()
+        };
+        let hits = h.matches_rich("git checkout ", &opts, 5);
+        assert_eq!(hits[0].cmd, "git checkout main");
+        assert_eq!(hits[0].meta.as_deref(), Some("×5"));
+        assert_eq!(hits[1].cmd, "git checkout a1b2c3d4e5f6");
+        assert_eq!(hits[1].meta, None);
+        assert_eq!(
+            h.suggest_rich("git checkout ", &opts).as_deref(),
+            Some("main")
+        );
+    }
+
+    #[test]
+    fn project_ancestor_cwd_boost_and_dir_bound_isolation() {
+        let now = 1_750_000_000i64;
+        assert!(project_cwd_related(
+            Some("/home/alice/work/app"),
+            Some("/home/alice/work/app/crates/api"),
+            Some("/home/alice")
+        ));
+        assert!(project_cwd_related(
+            Some("~/work/app/src"),
+            Some("/home/alice/work/app"),
+            Some("/home/alice")
+        ));
+        // Exact match is DirHistory, not strict ancestor/descendant
+        assert!(!project_cwd_related(
+            Some("/home/alice/work/app"),
+            Some("~/work/app"),
+            Some("/home/alice")
+        ));
+        // `/` and `~` alone must never trigger project relation
+        assert!(!project_cwd_related(
+            Some("/"),
+            Some("/home/alice/work/app"),
+            Some("/home/alice")
+        ));
+        assert!(!project_cwd_related(
+            Some("~"),
+            Some("~/work/app"),
+            Some("/home/alice")
+        ));
+        assert!(!project_cwd_related(
+            Some("/home/alice"),
+            Some("/home/alice/work/app"),
+            Some("/home/alice")
+        ));
+        assert!(!project_cwd_related(
+            Some("/srv"),
+            Some("/srv/app"),
+            None
+        ));
+
+        let mut h = History::new();
+        // Global command from unrelated project
+        h.insert_item_rich(
+            "cargo test --workspace",
+            Some(now - 60),
+            Some("/home/alice/other/repo".into()),
+            1,
+            true,
+            false,
+            None,
+        );
+        // Project ancestor command (non-dir-bound)
+        h.insert_item_rich(
+            "cargo test --lib suggest",
+            Some(now - 120),
+            Some("/home/alice/work/app".into()),
+            1,
+            true,
+            false,
+            None,
+        );
+        // Dir-bound relative script from ancestor directory must NOT leak into child dir!
+        h.insert_item_rich(
+            "./deploy.sh --prod",
+            Some(now - 30),
+            Some("/home/alice/work/app".into()),
+            1,
+            true,
+            false,
+            None,
+        );
+
+        let ctx = SuggestCtx {
+            cwd: Some("/home/alice/work/app/crates/api"),
+            home: Some("/home/alice"),
+            dir_files: &[],
+            dir_aware: true,
+            include_dir_files: false,
+        };
+        let opts = SuggestOptions {
+            base: ctx,
+            now_ts: Some(now),
+            ..Default::default()
+        };
+
+        let hits = h.matches_rich("cargo test", &opts, 5);
+        assert_eq!(hits[0].cmd, "cargo test --lib suggest");
+        assert_eq!(hits[0].source, MatchSource::ProjectHistory);
+        assert_eq!(hits[1].cmd, "cargo test --workspace");
+        assert_eq!(hits[1].source, MatchSource::GlobalHistory);
+
+        // Relative script from ancestor directory is isolated
+        assert!(h.matches_rich("./deploy", &opts, 5).is_empty());
+        assert!(h.suggest_rich("./deploy", &opts).is_none());
+    }
+
+    #[test]
+    fn bigram_prev_cmd_transition_boost() {
+        let now = 1_750_000_000i64;
+        let mut h = History::new();
+        h.insert_item_rich(
+            "git commit -m 'wip'",
+            Some(now - 100),
+            None,
+            1,
+            true,
+            false,
+            Some("git add .".into()),
+        );
+        h.insert_item_rich(
+            "git checkout develop",
+            Some(now - 10),
+            None,
+            1,
+            true,
+            false,
+            Some("git fetch".into()),
+        );
+
+        let opts = SuggestOptions {
+            prev_cmd: Some("git add ."),
+            now_ts: Some(now),
+            ..Default::default()
+        };
+        let hits = h.matches_rich("git c", &opts, 5);
+        assert_eq!(hits[0].cmd, "git commit -m 'wip'");
+        assert_eq!(
+            h.suggest_rich("git c", &opts).as_deref(),
+            Some("ommit -m 'wip'")
+        );
+    }
+
+    #[test]
+    fn multi_token_ordered_matching_and_highlights() {
+        let now = 1_750_000_000i64;
+        let mut h = History::new();
+        h.insert_item_rich("docker compose logs -f", Some(now - 10), None, 2, true, false, None);
+        h.insert_item_rich("git commit -m 'fix bug'", Some(now - 20), None, 2, true, false, None);
+        h.insert_item_rich("ls", Some(now - 5), None, 5, true, false, None);
+
+        let opts = SuggestOptions {
+            now_ts: Some(now),
+            ..Default::default()
+        };
+
+        // Abbreviation + token prefix: "dk log" -> "docker compose logs -f"
+        let dk = h.matches_rich("dk log", &opts, 5);
+        assert_eq!(dk.len(), 1);
+        assert_eq!(dk[0].cmd, "docker compose logs -f");
+        assert_eq!(dk[0].hl, vec![(0, 1), (3, 4), (15, 18)]);
+
+        // Acronym + flag token: "gc m" -> "git commit -m 'fix bug'"
+        let gc = h.matches_rich("gc m", &opts, 5);
+        assert_eq!(gc.len(), 1);
+        assert_eq!(gc[0].cmd, "git commit -m 'fix bug'");
+        assert_eq!(gc[0].hl, vec![(0, 1), (4, 5), (12, 13)]);
+
+        // Trivial single-token noise command ("ls") is suppressed
+        assert!(h.matches_rich("l", &opts, 5).iter().all(|m| m.cmd != "ls"));
+        assert!(h.suggest_rich("l", &opts).is_none());
+    }
+
+    #[test]
+    fn snippets_fusion_in_matches_rich() {
+        let now = 1_750_000_000i64;
+        let mut h = History::new();
+        h.insert_item_rich("kubectl get pods", Some(now - 300), None, 1, true, false, None);
+
+        let snippets = [
+            SnippetCandidate {
+                cmd: "kubectl get pods -A -o wide".into(),
+                name: "K8s All Pods".into(),
+            },
+            SnippetCandidate {
+                cmd: "docker system prune -af".into(),
+                name: "Clean Docker Disk".into(),
+            },
+        ];
+
+        let opts = SuggestOptions {
+            snippets: &snippets,
+            include_snippets: true,
+            now_ts: Some(now),
+            ..Default::default()
+        };
+
+        // Direct command prefix match surfaces snippet with name metadata
+        let hits = h.matches_rich("kubectl get", &opts, 5);
+        assert!(hits.iter().any(|m| {
+            m.cmd == "kubectl get pods -A -o wide"
+                && m.source == MatchSource::Snippet
+                && m.meta.as_deref() == Some("K8s All Pods")
+        }));
+
+        // Matching by snippet name when cmd doesn't match
+        let by_name = h.matches_rich("clean docker", &opts, 5);
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].cmd, "docker system prune -af");
+        assert_eq!(by_name[0].source, MatchSource::Snippet);
+        assert_eq!(by_name[0].meta.as_deref(), Some("Clean Docker Disk"));
+        assert!(by_name[0].hl.is_empty());
+
+        // Disabled when include_snippets is false
+        let opts_off = SuggestOptions {
+            snippets: &snippets,
+            include_snippets: false,
+            now_ts: Some(now),
+            ..Default::default()
+        };
+        assert!(h.matches_rich("clean docker", &opts_off, 5).is_empty());
+    }
+
+    #[test]
+    fn penalize_or_evict_failed_heals_imported_history() {
+        let p = std::env::temp_dir().join(format!("as-hist-evict-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let mut h = History::open(&p);
+        h.extend_from_bash_history("gti status\nbad-script.sh\n");
+        assert!(h.items().iter().all(|e| e.imported));
+        // Native command run once (count=1) vs twice (count=2)
+        assert!(h.add("typo-once"));
+        assert!(h.add("good-twice"));
+        assert!(h.add("good-twice"));
+
+        // Exit 1 does not evict
+        assert!(!h.penalize_or_evict_failed("gti status", 1));
+        assert!(h.items().iter().any(|e| e.cmd == "gti status"));
+
+        // Exit 127 evicts imported entry and count<=1 native entry
+        assert!(h.penalize_or_evict_failed("gti status", 127));
+        assert!(!h.items().iter().any(|e| e.cmd == "gti status"));
+        assert!(h.penalize_or_evict_failed("typo-once", 127));
+        assert!(!h.items().iter().any(|e| e.cmd == "typo-once"));
+
+        // Exit 126 / 2 also evict imported entries
+        assert!(h.penalize_or_evict_failed("bad-script.sh", 126));
+        assert!(!h.items().iter().any(|e| e.cmd == "bad-script.sh"));
+
+        // Native command with count >= 2 is preserved even on exit 2/127
+        assert!(!h.penalize_or_evict_failed("good-twice", 2));
+        assert!(h.items().iter().any(|e| e.cmd == "good-twice" && e.count == 2));
+
+        // Reopen verifies disk rewrite
+        let h2 = History::open(&p);
+        assert_eq!(h2.len(), 1);
+        assert_eq!(h2.items()[0].cmd, "good-twice");
+        assert_eq!(h2.items()[0].count, 2);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn history_file_roundtrip_preserves_cnt_cwd_prev() {
+        let p = std::env::temp_dir().join(format!("as-hist-rich-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        {
+            let mut h = History::open(&p);
+            assert!(h.add_with_prev("cargo test", Some("/srv/app"), Some("git pull")));
+            assert!(h.add_with_prev("cargo test", Some("/srv/app"), Some("git status")));
+            assert!(h.add_with_prev("cargo test", Some("/srv/app"), None));
+            let item = h.items().iter().find(|e| e.cmd == "cargo test").unwrap();
+            assert_eq!(item.count, 3);
+            assert_eq!(item.cwd.as_deref(), Some("/srv/app"));
+            assert_eq!(item.prev_cmd.as_deref(), Some("git status"));
+            assert!(!item.imported);
+
+            // Long prev_cmd is truncated to <= 120 chars; sensitive prev_cmd is dropped
+            let long_prev = format!("echo {}", "x".repeat(200));
+            assert!(h.add_with_prev("echo done", None, Some(&long_prev)));
+            let done_item = h.items().iter().find(|e| e.cmd == "echo done").unwrap();
+            assert_eq!(done_item.prev_cmd.as_ref().unwrap().chars().count(), 120);
+
+            assert!(h.add_with_prev("echo safe", None, Some("export API_KEY=secret")));
+            let safe_item = h.items().iter().find(|e| e.cmd == "echo safe").unwrap();
+            assert_eq!(safe_item.prev_cmd, None);
+        }
+
+        // Reopen and verify exact persistence of count, cwd, prev_cmd
+        let h2 = History::open(&p);
+        let item = h2.items().iter().find(|e| e.cmd == "cargo test").unwrap();
+        assert_eq!(item.count, 3);
+        assert_eq!(item.cwd.as_deref(), Some("/srv/app"));
+        assert_eq!(item.prev_cmd.as_deref(), Some("git status"));
+        let done_item = h2.items().iter().find(|e| e.cmd == "echo done").unwrap();
+        assert_eq!(done_item.prev_cmd.as_ref().unwrap().chars().count(), 120);
+
+        // Parser supports arbitrary tag ordering and backward-compatible legacy lines
+        let parsed_any_order =
+            parse_hist_line_rich("1700000000\t@prev=git pull\t@cnt=7\t@cwd=/opt/my%09dir\tcargo run");
+        assert_eq!(parsed_any_order.ts, Some(1_700_000_000));
+        assert_eq!(parsed_any_order.cwd.as_deref(), Some("/opt/my\tdir"));
+        assert_eq!(parsed_any_order.count, 7);
+        assert_eq!(parsed_any_order.prev_cmd.as_deref(), Some("git pull"));
+        assert_eq!(parsed_any_order.cmd, "cargo run");
+
+        assert_eq!(
+            parse_hist_line_cwd("1700000000\t@cnt=4\t@cwd=/srv/app\tgit status"),
+            (Some(1_700_000_000), Some("/srv/app".into()), "git status")
+        );
+        assert_eq!(
+            parse_hist_line("1700000000\t@cwd=/srv/app\tgit status"),
+            (Some(1_700_000_000), "git status")
+        );
+        assert_eq!(parse_hist_line("bare cmd"), (None, "bare cmd"));
+
+        let _ = std::fs::remove_file(&p);
     }
 }
