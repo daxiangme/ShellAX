@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
+pub use ssh_term_proto::ext::ExtDataSource;
 use ssh_term_proto::hosts::HostEntry;
 use ssh_term_proto::policy::{Effect, Mode, Rule};
 
@@ -55,6 +56,12 @@ pub struct General {
     pub check_updates: bool,
     pub update_channel: String,
     pub update_url: String,
+    /// Preferred extension catalog & artifact download source (`github` | `gitee` | `custom`).
+    #[serde(default)]
+    pub ext_source: ExtDataSource,
+    /// Custom extension catalog URL / mirror (used when `ext_source = "custom"`).
+    #[serde(default)]
+    pub ext_url: String,
     /// 发现新版本后在后台自动下载（需开启自动检查）
     pub auto_download: bool,
     /// system tray icon with the running-agent count (Linux StatusNotifierItem)
@@ -68,6 +75,8 @@ impl Default for General {
             check_updates: t(),
             update_channel: s_stable(),
             update_url: String::new(),
+            ext_source: ExtDataSource::default(),
+            ext_url: String::new(),
             auto_download: false,
             tray: t(),
         }
@@ -80,6 +89,23 @@ impl General {
             .ok()
             .filter(|s| !s.is_empty())
             .or_else(|| (!self.update_url.is_empty()).then(|| self.update_url.clone()))
+    }
+    /// Custom extension catalog URL / mirror (SHELLAX_EXT_URL > general.ext_url); None = default catalog.
+    pub fn custom_ext_url(&self) -> Option<String> {
+        std::env::var("SHELLAX_EXT_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let u = self.ext_url.trim();
+                (!u.is_empty()).then(|| u.to_string())
+            })
+    }
+    /// Effective extension catalog URL considering `SHELLAX_EXT_URL`, `ext_source`, and `ext_url`.
+    #[allow(dead_code)]
+    pub fn effective_ext_catalog_url(&self) -> String {
+        let custom = (!self.ext_url.trim().is_empty()).then_some(self.ext_url.trim());
+        ssh_term_proto::ext::catalog_url_for_source(self.ext_source, custom)
     }
     /// Where updates come from, for display.
     pub fn update_source(&self) -> String {
@@ -294,6 +320,12 @@ pub struct Suggest {
     /// Suggest scripts / executable files from the current working directory for `./` or script runners
     #[serde(default = "t")]
     pub dir_files: bool,
+    /// Do not record failed commands in autosuggestion history
+    #[serde(default = "t")]
+    pub ignore_failed: bool,
+    /// Include saved command snippets in autosuggestion dropdown
+    #[serde(default = "t")]
+    pub include_snippets: bool,
 }
 impl Default for Suggest {
     fn default() -> Self {
@@ -307,6 +339,8 @@ impl Default for Suggest {
             popup: t(),
             dir_aware: t(),
             dir_files: t(),
+            ignore_failed: t(),
+            include_snippets: t(),
         }
     }
 }
@@ -790,10 +824,58 @@ impl Tags {
     }
 }
 
+/// Core sidebar modules that are always enabled and cannot be disabled.
+pub const CORE_MODULES: &[&str] = &["hosts", "sftp", "ports", "tools"];
+
+/// Optional sidebar modules that can be toggled per workspace profile or individually in Settings.
+pub const OPTIONAL_MODULES: &[&str] = &["agents", "database", "redis", "docker", "brew"];
+
+pub fn is_core_module(id: &str) -> bool {
+    CORE_MODULES.contains(&id)
+}
+
+/// Workspace role profile preset controlling which optional sidebar modules are enabled.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AppProfile {
+    #[default]
+    Full,
+    Dev,
+    Ops,
+    Base,
+    Custom,
+}
+
+impl AppProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Dev => "dev",
+            Self::Ops => "ops",
+            Self::Base => "base",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// Optional module IDs disabled by default for this preset.
+    pub fn default_disabled(self) -> &'static [&'static str] {
+        match self {
+            Self::Full | Self::Dev | Self::Custom => &[],
+            Self::Ops | Self::Base => OPTIONAL_MODULES,
+        }
+    }
+}
+
 /// Sidebar state persisted across runs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Sidebar {
+    /// Active workspace profile preset (`full` | `dev` | `ops` | `base` | `custom`).
+    #[serde(default)]
+    pub profile: AppProfile,
+    /// Optional sidebar module IDs hidden from the activity strip and command palette.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_modules: Vec<String>,
     pub collapsed: Vec<String>,
     /** px, 180–480 */
     pub width: f32,
@@ -848,6 +930,8 @@ pub struct Sidebar {
 impl Default for Sidebar {
     fn default() -> Self {
         Self {
+            profile: AppProfile::Full,
+            disabled_modules: vec![],
             collapsed: vec![],
             width: SIDEBAR_W,
             ai_width: AI_DOCK_W,
@@ -877,6 +961,71 @@ impl Sidebar {
     /** left tool window starts collapsed */
     pub fn collapsed_panel(&self) -> bool {
         self.panel_hidden
+    }
+
+    /// Whether a sidebar module ID is enabled. Core modules are always enabled.
+    pub fn is_module_enabled(&self, id: &str) -> bool {
+        if is_core_module(id) {
+            return true;
+        }
+        !self.disabled_modules.iter().any(|m| m == id)
+    }
+
+    /// Apply a workspace profile preset, resetting `disabled_modules` to that preset's defaults.
+    pub fn apply_profile(&mut self, profile: AppProfile) {
+        self.profile = profile;
+        if profile != AppProfile::Custom {
+            self.disabled_modules = profile
+                .default_disabled()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+        }
+        if !self.is_module_enabled(&self.tool) {
+            self.tool = "hosts".into();
+        }
+    }
+
+    /// Toggle an optional module on/off without removing any user data.
+    /// Core modules ignore disable requests. Updates `profile` to a matching preset or `Custom`.
+    pub fn set_module_enabled(&mut self, id: &str, enabled: bool) {
+        if is_core_module(id) {
+            return;
+        }
+        if enabled {
+            self.disabled_modules.retain(|m| m != id);
+        } else if !self.disabled_modules.iter().any(|m| m == id) {
+            self.disabled_modules.push(id.to_string());
+        }
+        // Keep disabled_modules in canonical optional-module order for deterministic config output.
+        self.disabled_modules.retain(|m| !is_core_module(m));
+        self.disabled_modules.sort_by_key(|m| {
+            OPTIONAL_MODULES
+                .iter()
+                .position(|opt| opt == m)
+                .unwrap_or(usize::MAX)
+        });
+        self.disabled_modules.dedup();
+
+        let all_opt_disabled = OPTIONAL_MODULES
+            .iter()
+            .all(|opt| self.disabled_modules.iter().any(|m| m == opt));
+        let none_disabled = self.disabled_modules.is_empty();
+        if none_disabled {
+            if !matches!(self.profile, AppProfile::Full | AppProfile::Dev) {
+                self.profile = AppProfile::Full;
+            }
+        } else if all_opt_disabled {
+            if !matches!(self.profile, AppProfile::Ops | AppProfile::Base) {
+                self.profile = AppProfile::Base;
+            }
+        } else {
+            self.profile = AppProfile::Custom;
+        }
+
+        if !self.is_module_enabled(&self.tool) {
+            self.tool = "hosts".into();
+        }
     }
 
     /// Resolve the remembered `(open, minimized)` right-dock card IDs for a given module.
@@ -925,6 +1074,56 @@ pub struct Place {
     pub icon_color: Option<String>,
 }
 
+/// Zero-server E2EE sync configuration. Passwords / passphrases NEVER live here
+/// (they are stored exclusively in `SecretStore`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SyncSettings {
+    /// Sync backend: `""` / `"off"` | `"local_dir"` | `"webdav"` | `"git"`.
+    pub kind: String,
+    /// Local folder path for `"local_dir"` backend (machine-local; cleared on export).
+    pub local_dir: String,
+    /// WebDAV base URL for `"webdav"` backend.
+    pub webdav_url: String,
+    /// WebDAV username (password lives ONLY in `SecretStore`).
+    pub webdav_user: String,
+    /// Git repository URL for `"git"` backend.
+    pub git_repo_url: String,
+    /// Git branch for `"git"` backend (default `"main"`).
+    pub git_branch: String,
+    /// Include E2EE encrypted secrets vault in sync bundles (default `true`).
+    pub include_secrets: bool,
+    /// Include SSH private keys in the E2EE vault (default `false`).
+    pub include_private_keys: bool,
+    /// Automatically check / pull sync on startup (default `false`).
+    pub auto_sync_on_start: bool,
+    /// RFC3339 timestamp of the last successful sync (machine-local; cleared on export).
+    pub last_sync_at: String,
+    /// Content hash of the last synced bundle (machine-local; cleared on export).
+    pub last_sync_hash: String,
+    /// Stable per-device UUID (machine-local; cleared on export).
+    pub device_id: String,
+}
+
+impl Default for SyncSettings {
+    fn default() -> Self {
+        Self {
+            kind: s_off(),
+            local_dir: String::new(),
+            webdav_url: String::new(),
+            webdav_user: String::new(),
+            git_repo_url: String::new(),
+            git_branch: "main".into(),
+            include_secrets: true,
+            include_private_keys: false,
+            auto_sync_on_start: false,
+            last_sync_at: String::new(),
+            last_sync_hash: String::new(),
+            device_id: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct Settings {
@@ -969,6 +1168,9 @@ pub struct Settings {
         skip_serializing_if = "ssh_term_proto::db_mcp::McpConfig::is_default"
     )]
     pub db_mcp: ssh_term_proto::db_mcp::McpConfig,
+    /// Zero-server E2EE sync settings (never contains passwords or passphrases).
+    #[serde(default)]
+    pub sync: SyncSettings,
     /// legacy top-level keys (v0.5 files); folded into sections on load
     #[serde(skip_serializing)]
     pub theme: Option<String>,
@@ -1027,7 +1229,8 @@ impl Settings {
         ssh_term_proto::assets::normalize_dbs(&mut s.db);
         ssh_term_proto::assets::normalize_kv_docker(&mut s.redis, &mut s.docker);
         ssh_term_proto::assets::ensure_asset_groups(&s.db, &mut s.groups);
-        if s.sidebar.tool.is_empty() {
+        s.sidebar.disabled_modules.retain(|m| !is_core_module(m));
+        if s.sidebar.tool.is_empty() || !s.sidebar.is_module_enabled(&s.sidebar.tool) {
             s.sidebar.tool = "hosts".into();
         }
         s.sidebar.dock_split = s.sidebar.dock_split.clamp(0.15, 0.85);
@@ -1039,16 +1242,25 @@ impl Settings {
         Ok(s)
     }
     pub fn load() -> (Settings, Option<String>) {
-        match std::fs::read_to_string(config_path()) {
-            Ok(src) => match Settings::parse(&src) {
-                Ok(s) => (s, None),
-                Err(e) => (
-                    Settings::default(),
-                    Some(format!("config.toml 解析失败：{e}")),
-                ),
+        let path = config_path();
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => return (Settings::default(), None),
+        };
+        let err = match std::str::from_utf8(&bytes) {
+            Ok(src) => match Settings::parse(src) {
+                Ok(s) => return (s, None),
+                Err(e) => e.to_string(),
             },
-            Err(_) => (Settings::default(), None),
-        }
+            Err(e) => e.to_string(),
+        };
+        let backups_dir = ssh_term_proto::ext::app_data_dir().join("backups");
+        let backup_path = backup_corrupt_config(&bytes, &backups_dir);
+        let msg = match backup_path {
+            Some(p) => format!("config.toml 解析失败（已备份至 {}）：{err}", p.display()),
+            None => format!("config.toml 解析失败：{err}"),
+        };
+        (Settings::default(), Some(msg))
     }
     pub fn save(&self) -> anyhow::Result<()> {
         let p = config_path();
@@ -1069,14 +1281,130 @@ impl Settings {
         Ok(())
     }
 
-    /// A copy of the settings file for another machine. Refuses if a secret field is present.
+    /// Return a portable copy suitable for export or sync: strips any embedded proxy password
+    /// and clears machine-local runtime state (`sync.local_dir`, `sync.last_sync_*`,
+    /// `sync.device_id`, `agents.recent_projects`).
+    pub fn sanitized_for_export(&self) -> Settings {
+        let mut copy = self.clone();
+        copy.ssh.proxy = sanitize_proxy_url(&copy.ssh.proxy).0;
+        copy.agents.recent_projects.clear();
+        copy.sync.local_dir.clear();
+        copy.sync.last_sync_at.clear();
+        copy.sync.last_sync_hash.clear();
+        copy.sync.device_id.clear();
+        copy
+    }
+
+    /// A copy of the settings file for another machine. Strips embedded proxy passwords and
+    /// refuses if any secret field or plaintext proxy credential remains present.
     pub fn export_text(&self) -> anyhow::Result<String> {
-        let fresh = tidy_floats(&toml::to_string_pretty(self)?);
+        let sanitized = self.sanitized_for_export();
+        let fresh = tidy_floats(&toml::to_string_pretty(&sanitized)?);
         let value: toml::Value = toml::from_str(&fresh)?;
         if let Some(path) = secret_field(&value, "") {
             anyhow::bail!("refusing to export secret field {path}");
         }
         Ok(format!("# ShellAX settings export\n{fresh}"))
+    }
+}
+
+/// Best-effort backup of an unparseable `config.toml` into `<backups_dir>/corrupt-<timestamp>.toml`.
+/// Never panics; returns the written backup path on success.
+fn backup_corrupt_config(raw: &[u8], backups_dir: &std::path::Path) -> Option<PathBuf> {
+    std::fs::create_dir_all(backups_dir).ok()?;
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
+    let dest = backups_dir.join(format!("corrupt-{ts}.toml"));
+    let tmp = dest.with_extension("toml.tmp");
+    if std::fs::write(&tmp, raw).is_ok() && std::fs::rename(&tmp, &dest).is_ok() {
+        return Some(dest);
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(&dest, raw).ok()?;
+    Some(dest)
+}
+
+/// Strip any embedded `user:pass@` password from a proxy URL, returning
+/// `(sanitized_url, extracted_password)`. Preserves scheme, username, host, port, and suffix.
+pub fn sanitize_proxy_url(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+    let Some((scheme, after_scheme)) = trimmed.split_once("://") else {
+        return (trimmed.to_string(), None);
+    };
+    let (authority, suffix) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    let Some((userinfo, hostport)) = authority.rsplit_once('@') else {
+        return (trimmed.to_string(), None);
+    };
+    let Some((user, pass)) = userinfo.split_once(':') else {
+        return (trimmed.to_string(), None);
+    };
+    let clean = if user.is_empty() {
+        format!("{scheme}://{hostport}{suffix}")
+    } else {
+        format!("{scheme}://{user}@{hostport}{suffix}")
+    };
+    let extracted = (!pass.is_empty()).then(|| pass.to_string());
+    (clean, extracted)
+}
+
+/// Strategy when an imported item matches an existing local item.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ConflictPolicy {
+    /// Overlay non-empty incoming fields onto local item; preserve local non-empty values when
+    /// incoming is empty, and keep local-only items.
+    #[default]
+    MergeKeepLocal,
+    /// Replace matching local item completely with incoming; keep local-only items.
+    OverwriteIncoming,
+    /// Keep matching local item completely unchanged; only add new incoming items.
+    SkipExisting,
+}
+
+/// Granular per-module toggle controlling which sections are imported from a config or bundle.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportModuleSelection {
+    pub hosts: bool,
+    pub links: bool,
+    pub preferences: bool,
+    pub credentials: bool,
+    pub snippets: bool,
+    pub forwards: bool,
+    pub queries: bool,
+    pub themes: bool,
+    pub extensions: bool,
+    pub secrets: bool,
+    pub private_keys: bool,
+}
+
+#[allow(dead_code)]
+impl ImportModuleSelection {
+    pub fn all() -> Self {
+        Self {
+            hosts: true,
+            links: true,
+            preferences: true,
+            credentials: true,
+            snippets: true,
+            forwards: true,
+            queries: true,
+            themes: true,
+            extensions: true,
+            secrets: true,
+            private_keys: true,
+        }
+    }
+}
+
+impl Default for ImportModuleSelection {
+    fn default() -> Self {
+        Self::all()
     }
 }
 
@@ -1092,19 +1420,88 @@ pub struct ImportPlan {
     pub next: Settings,
 }
 
+#[allow(dead_code)]
 pub fn plan_import(current: &Settings, incoming: &Settings) -> ImportPlan {
-    let mut next = incoming.clone();
-    let (hosts, added_hosts, updated_hosts, kept_hosts) =
-        merge_hosts(&current.hosts, &incoming.hosts);
-    next.hosts = hosts;
-    let (db, a, u, k) = merge_json_list(&current.db, &incoming.db);
-    next.db = db;
-    let (redis, a2, u2, k2) = merge_json_list(&current.redis, &incoming.redis);
-    next.redis = redis;
-    let (docker, a3, u3, k3) = merge_json_list(&current.docker, &incoming.docker);
-    next.docker = docker;
-    let (groups, _, _, _) = merge_groups(&current.groups, &incoming.groups);
-    next.groups = groups;
+    plan_import_with_options(
+        current,
+        incoming,
+        ConflictPolicy::MergeKeepLocal,
+        &ImportModuleSelection::all(),
+    )
+}
+
+#[allow(dead_code)]
+pub fn plan_import_with_options(
+    current: &Settings,
+    incoming: &Settings,
+    policy: ConflictPolicy,
+    sel: &ImportModuleSelection,
+) -> ImportPlan {
+    let mut next = if sel.preferences {
+        let mut s = incoming.clone();
+        // Preserve machine-local sync runtime state and device identity.
+        s.sync.local_dir = current.sync.local_dir.clone();
+        s.sync.last_sync_at = current.sync.last_sync_at.clone();
+        s.sync.last_sync_hash = current.sync.last_sync_hash.clone();
+        if !current.sync.device_id.trim().is_empty() {
+            s.sync.device_id = current.sync.device_id.clone();
+        }
+        if s.agents.recent_projects.is_empty() {
+            s.agents.recent_projects = current.agents.recent_projects.clone();
+        }
+        // Preserve local proxy credentials when incoming carries the same sanitized proxy URL.
+        if !current.ssh.proxy.is_empty() {
+            let (cur_sanitized, cur_pw) = sanitize_proxy_url(&current.ssh.proxy);
+            if cur_pw.is_some() && cur_sanitized == s.ssh.proxy {
+                s.ssh.proxy = current.ssh.proxy.clone();
+            }
+        }
+        s
+    } else {
+        current.clone()
+    };
+
+    let (added_hosts, updated_hosts, kept_hosts) = if sel.hosts {
+        let (hosts, added, updated, kept) =
+            merge_hosts_with_policy(&current.hosts, &incoming.hosts, policy);
+        next.hosts = hosts;
+        (added, updated, kept)
+    } else {
+        next.hosts = current.hosts.clone();
+        (0, 0, current.hosts.len())
+    };
+
+    let (added_links, updated_links, kept_links) = if sel.links {
+        let (db, a, u, k) = merge_json_list_with_policy(&current.db, &incoming.db, policy);
+        next.db = db;
+        let (redis, a2, u2, k2) =
+            merge_json_list_with_policy(&current.redis, &incoming.redis, policy);
+        next.redis = redis;
+        let (docker, a3, u3, k3) =
+            merge_json_list_with_policy(&current.docker, &incoming.docker, policy);
+        next.docker = docker;
+        (a + a2 + a3, u + u2 + u3, k + k2 + k3)
+    } else {
+        next.db = current.db.clone();
+        next.redis = current.redis.clone();
+        next.docker = current.docker.clone();
+        (
+            0,
+            0,
+            current.db.len() + current.redis.len() + current.docker.len(),
+        )
+    };
+
+    if sel.hosts || sel.links {
+        let (groups, _, _, _) =
+            merge_groups_with_policy(&current.groups, &incoming.groups, policy);
+        next.groups = groups;
+        ssh_term_proto::hosttree::ensure_groups(&next.hosts, &mut next.groups);
+        ssh_term_proto::assets::ensure_asset_groups(&next.db, &mut next.groups);
+    } else {
+        next.groups = current.groups.clone();
+    }
+
     let mut setting_changes = Vec::new();
     if let (Ok(a), Ok(b)) = (
         toml::Value::try_from(current),
@@ -1116,9 +1513,9 @@ pub fn plan_import(current: &Settings, incoming: &Settings) -> ImportPlan {
         added_hosts,
         updated_hosts,
         kept_hosts,
-        added_links: a + a2 + a3,
-        updated_links: u + u2 + u3,
-        kept_links: k + k2 + k3,
+        added_links,
+        updated_links,
+        kept_links,
         setting_changes,
         next,
     }
@@ -1135,9 +1532,23 @@ fn secret_field(v: &toml::Value, path: &str) -> Option<String> {
                 };
                 if matches!(
                     k.to_ascii_lowercase().as_str(),
-                    "password" | "api_key" | "secret" | "access_token" | "private_key"
+                    "password"
+                        | "api_key"
+                        | "secret"
+                        | "access_token"
+                        | "private_key"
+                        | "passphrase"
+                        | "webdav_password"
+                        | "proxy_password"
                 ) {
                     return Some(p);
+                }
+                if p == "ssh.proxy" {
+                    if let toml::Value::String(raw) = child {
+                        if sanitize_proxy_url(raw).1.is_some() {
+                            return Some(p);
+                        }
+                    }
                 }
                 if let Some(found) = secret_field(child, &p) {
                     return Some(found);
@@ -1151,27 +1562,60 @@ fn secret_field(v: &toml::Value, path: &str) -> Option<String> {
 }
 
 fn host_key(h: &ssh_term_proto::hosts::HostEntry) -> String {
+    let proto = h.effective_default_connect();
+    let port = match proto {
+        "rdp" => h.effective_rdp_port(),
+        "winrm" => h.effective_winrm_port(),
+        _ => h.port.filter(|p| *p > 0).unwrap_or(22),
+    };
     format!(
-        "{}|{}|{}",
+        "{}|{}|{}|{}|{}",
+        proto,
         h.host.trim().to_lowercase(),
-        h.port.unwrap_or(22),
-        h.user.as_deref().unwrap_or("").trim().to_lowercase()
+        port,
+        h.user.as_deref().unwrap_or("").trim().to_lowercase(),
+        h.credential_id
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase()
     )
 }
 
-fn merge_hosts(
+fn merge_hosts_with_policy(
     local: &[ssh_term_proto::hosts::HostEntry],
     incoming: &[ssh_term_proto::hosts::HostEntry],
+    policy: ConflictPolicy,
 ) -> (Vec<ssh_term_proto::hosts::HostEntry>, usize, usize, usize) {
     let mut out = Vec::new();
     let mut used = vec![false; local.len()];
     let mut added = 0;
     let mut updated = 0;
+    let mut kept = 0;
     for inc in incoming {
-        if let Some(i) = local.iter().position(|h| host_key(h) == host_key(inc)) {
+        let inc_key = host_key(inc);
+        if let Some(i) = local
+            .iter()
+            .enumerate()
+            .position(|(idx, h)| !used[idx] && host_key(h) == inc_key)
+        {
             used[i] = true;
-            out.push(overlay_host(&local[i], inc));
-            updated += 1;
+            match policy {
+                ConflictPolicy::MergeKeepLocal => {
+                    out.push(overlay_host(&local[i], inc));
+                    updated += 1;
+                }
+                ConflictPolicy::OverwriteIncoming => {
+                    let mut h = inc.clone();
+                    h.source = "config";
+                    out.push(h);
+                    updated += 1;
+                }
+                ConflictPolicy::SkipExisting => {
+                    out.push(local[i].clone());
+                    kept += 1;
+                }
+            }
         } else {
             let mut h = inc.clone();
             h.source = "config";
@@ -1179,7 +1623,6 @@ fn merge_hosts(
             added += 1;
         }
     }
-    let mut kept = 0;
     for (i, h) in local.iter().enumerate() {
         if !used[i] {
             out.push(h.clone());
@@ -1206,28 +1649,82 @@ fn overlay_host(
     local: &ssh_term_proto::hosts::HostEntry,
     inc: &ssh_term_proto::hosts::HostEntry,
 ) -> ssh_term_proto::hosts::HostEntry {
+    // Exhaustive destructuring guarantees new fields added to `HostEntry` cannot be silently dropped.
+    let ssh_term_proto::hosts::HostEntry {
+        name,
+        host,
+        user,
+        port,
+        identity_file,
+        group,
+        auth,
+        production,
+        tags,
+        jump,
+        use_proxy,
+        cert,
+        icon,
+        icon_color,
+        os,
+        shell,
+        encoding,
+        rdp_port,
+        winrm_port,
+        winrm_tls,
+        credential_id,
+        default_connect,
+        source: _,
+    } = inc;
     let mut h = local.clone();
-    take_owned(&mut h.name, &inc.name);
-    take_owned(&mut h.host, &inc.host);
-    take_opt(&mut h.user, &inc.user);
-    if inc.port.is_some() {
-        h.port = inc.port;
+    take_owned(&mut h.name, name);
+    take_owned(&mut h.host, host);
+    take_opt(&mut h.user, user);
+    if let Some(p) = port.filter(|p| *p > 0) {
+        h.port = Some(p);
     }
-    take_opt(&mut h.identity_file, &inc.identity_file);
-    take_opt(&mut h.group, &inc.group);
-    take_opt(&mut h.auth, &inc.auth);
-    take_opt(&mut h.jump, &inc.jump);
-    if !inc.tags.is_empty() {
-        h.tags = inc.tags.clone();
-    }
-    if inc.production {
+    take_opt(&mut h.identity_file, identity_file);
+    take_opt(&mut h.group, group);
+    take_opt(&mut h.auth, auth);
+    if *production {
         h.production = true;
     }
+    if !tags.is_empty() {
+        h.tags = tags.clone();
+    }
+    take_opt(&mut h.jump, jump);
+    if *use_proxy {
+        h.use_proxy = true;
+    }
+    take_opt(&mut h.cert, cert);
+    take_opt(&mut h.icon, icon);
+    take_opt(&mut h.icon_color, icon_color);
+    if let Some(inc_os) = *os {
+        if inc_os != ssh_term_proto::hosts::HostOs::Auto || h.os.is_none() {
+            h.os = Some(inc_os);
+        }
+    }
+    take_opt(&mut h.shell, shell);
+    take_opt(&mut h.encoding, encoding);
+    if let Some(p) = rdp_port.filter(|p| *p > 0) {
+        h.rdp_port = Some(p);
+    }
+    if let Some(p) = winrm_port.filter(|p| *p > 0) {
+        h.winrm_port = Some(p);
+    }
+    if winrm_tls.is_some() {
+        h.winrm_tls = *winrm_tls;
+    }
+    take_opt(&mut h.credential_id, credential_id);
+    take_opt(&mut h.default_connect, default_connect);
     h.source = "config";
     h
 }
 
-fn merge_json_list<T>(local: &[T], incoming: &[T]) -> (Vec<T>, usize, usize, usize)
+fn merge_json_list_with_policy<T>(
+    local: &[T],
+    incoming: &[T],
+    policy: ConflictPolicy,
+) -> (Vec<T>, usize, usize, usize)
 where
     T: serde::Serialize + serde::de::DeserializeOwned + Clone,
 {
@@ -1244,20 +1741,36 @@ where
     let mut used = vec![false; local_v.len()];
     let mut added = 0;
     let mut updated = 0;
+    let mut kept = 0;
     for inc in &incoming_v {
         let key = id(inc);
         if !key.is_empty() {
-            if let Some(i) = local_v.iter().position(|h| id(h) == key) {
+            if let Some(i) = local_v
+                .iter()
+                .enumerate()
+                .position(|(idx, h)| !used[idx] && id(h) == key)
+            {
                 used[i] = true;
-                out.push(overlay_json(local_v[i].clone(), inc.clone()));
-                updated += 1;
+                match policy {
+                    ConflictPolicy::MergeKeepLocal => {
+                        out.push(overlay_json(local_v[i].clone(), inc.clone()));
+                        updated += 1;
+                    }
+                    ConflictPolicy::OverwriteIncoming => {
+                        out.push(inc.clone());
+                        updated += 1;
+                    }
+                    ConflictPolicy::SkipExisting => {
+                        out.push(local_v[i].clone());
+                        kept += 1;
+                    }
+                }
                 continue;
             }
         }
         out.push(inc.clone());
         added += 1;
     }
-    let mut kept = 0;
     for (i, item) in local_v.iter().enumerate() {
         if !used[i] {
             out.push(item.clone());
@@ -1293,35 +1806,52 @@ fn overlay_json(mut base: serde_json::Value, inc: serde_json::Value) -> serde_js
     base
 }
 
-fn merge_groups(
+fn merge_groups_with_policy(
     local: &[ssh_term_proto::hosttree::GroupEntry],
     incoming: &[ssh_term_proto::hosttree::GroupEntry],
+    policy: ConflictPolicy,
 ) -> (Vec<ssh_term_proto::hosttree::GroupEntry>, usize, usize, usize) {
     let mut out = Vec::new();
     let mut used = vec![false; local.len()];
     let mut added = 0;
     let mut updated = 0;
+    let mut kept = 0;
     for inc in incoming {
-        if let Some(i) = local.iter().position(|g| g.path == inc.path) {
+        if let Some(i) = local
+            .iter()
+            .enumerate()
+            .position(|(idx, g)| !used[idx] && g.path == inc.path)
+        {
             used[i] = true;
-            let mut g = local[i].clone();
-            if !inc.tags.is_empty() {
-                g.tags = inc.tags.clone();
+            match policy {
+                ConflictPolicy::MergeKeepLocal => {
+                    let mut g = local[i].clone();
+                    if !inc.tags.is_empty() {
+                        g.tags = inc.tags.clone();
+                    }
+                    if inc.icon.is_some() {
+                        g.icon = inc.icon.clone();
+                    }
+                    if inc.icon_color.is_some() {
+                        g.icon_color = inc.icon_color.clone();
+                    }
+                    out.push(g);
+                    updated += 1;
+                }
+                ConflictPolicy::OverwriteIncoming => {
+                    out.push(inc.clone());
+                    updated += 1;
+                }
+                ConflictPolicy::SkipExisting => {
+                    out.push(local[i].clone());
+                    kept += 1;
+                }
             }
-            if inc.icon.is_some() {
-                g.icon = inc.icon.clone();
-            }
-            if inc.icon_color.is_some() {
-                g.icon_color = inc.icon_color.clone();
-            }
-            out.push(g);
-            updated += 1;
         } else {
             out.push(inc.clone());
             added += 1;
         }
     }
-    let mut kept = 0;
     for (i, g) in local.iter().enumerate() {
         if !used[i] {
             out.push(g.clone());
@@ -2189,6 +2719,614 @@ mod tests {
             assert_eq!(Settings::parse(&encoded).unwrap().agents.model_bar_mode, expected);
         }
     }
+
+    #[test]
+    fn app_profile_and_sidebar_module_filtering() {
+        // Default keeps all modules enabled for backward compatibility.
+        let def = Settings::parse("").unwrap();
+        assert_eq!(def.sidebar.profile, AppProfile::Full);
+        assert!(def.sidebar.disabled_modules.is_empty());
+        assert!(def.general.ext_url.is_empty());
+        for id in CORE_MODULES.iter().chain(OPTIONAL_MODULES.iter()) {
+            assert!(def.sidebar.is_module_enabled(id), "expected {id} enabled");
+        }
+
+        // Applying Ops disables optional dev modules while keeping all core modules on.
+        let mut sb = Sidebar::default();
+        sb.tool = "agents".into();
+        sb.apply_profile(AppProfile::Ops);
+        assert_eq!(sb.profile, AppProfile::Ops);
+        assert_eq!(sb.tool, "hosts");
+        for id in CORE_MODULES {
+            assert!(sb.is_module_enabled(id));
+        }
+        for id in OPTIONAL_MODULES {
+            assert!(!sb.is_module_enabled(id));
+        }
+
+        // Core modules cannot be disabled even when requested directly or present in TOML.
+        sb.set_module_enabled("hosts", false);
+        sb.set_module_enabled("sftp", false);
+        sb.set_module_enabled("ports", false);
+        sb.set_module_enabled("tools", false);
+        for id in CORE_MODULES {
+            assert!(sb.is_module_enabled(id));
+        }
+
+        // Toggling a single optional module transitions to Custom; restoring matches preset.
+        sb.set_module_enabled("docker", true);
+        assert_eq!(sb.profile, AppProfile::Custom);
+        assert!(sb.is_module_enabled("docker"));
+        assert!(!sb.is_module_enabled("redis"));
+
+        sb.set_module_enabled("docker", false);
+        assert_eq!(sb.profile, AppProfile::Base);
+        assert!(!sb.is_module_enabled("docker"));
+
+        // Re-enabling every optional module restores Full; Dev preset keeps all enabled.
+        sb.apply_profile(AppProfile::Dev);
+        assert_eq!(sb.profile, AppProfile::Dev);
+        assert!(sb.disabled_modules.is_empty());
+        sb.set_module_enabled("redis", false);
+        assert_eq!(sb.profile, AppProfile::Custom);
+        sb.set_module_enabled("redis", true);
+        assert_eq!(sb.profile, AppProfile::Full);
+
+        // Parse sanitizes core modules out of disabled_modules and resets disabled active tool.
+        let raw = r#"
+[general]
+ext_url = "https://mirror.example.com/extensions-v2.json"
+
+[sidebar]
+profile = "ops"
+tool = "database"
+disabled_modules = ["hosts", "agents", "database", "redis", "docker", "brew"]
+"#;
+        let parsed = Settings::parse(raw).unwrap();
+        assert_eq!(
+            parsed.general.ext_url,
+            "https://mirror.example.com/extensions-v2.json"
+        );
+        assert_eq!(parsed.sidebar.profile, AppProfile::Ops);
+        assert_eq!(parsed.sidebar.tool, "hosts");
+        assert!(parsed.sidebar.is_module_enabled("hosts"));
+        assert!(!parsed.sidebar.is_module_enabled("database"));
+        assert!(!parsed.sidebar.disabled_modules.iter().any(|m| m == "hosts"));
+
+        let encoded = toml::to_string_pretty(&parsed).unwrap();
+        assert_eq!(Settings::parse(&encoded).unwrap(), parsed);
+    }
+
+    #[test]
+    fn ext_data_source_defaults_and_roundtrips() {
+        let def = Settings::parse("").unwrap();
+        assert_eq!(def.general.ext_source, ExtDataSource::Github);
+        assert_eq!(
+            def.general.effective_ext_catalog_url(),
+            ssh_term_proto::ext::GITHUB_CATALOG_URL
+        );
+
+        let gitee = Settings::parse("[general]\next_source = \"gitee\"\n").unwrap();
+        assert_eq!(gitee.general.ext_source, ExtDataSource::Gitee);
+        assert_eq!(
+            gitee.general.effective_ext_catalog_url(),
+            ssh_term_proto::ext::GITEE_CATALOG_URL
+        );
+
+        let mut custom = Settings::parse(
+            "[general]\next_source = \"custom\"\next_url = \"https://ext.corp.local/v2.json\"\n",
+        )
+        .unwrap();
+        assert_eq!(custom.general.ext_source, ExtDataSource::Custom);
+        assert_eq!(
+            custom.general.effective_ext_catalog_url(),
+            "https://ext.corp.local/v2.json"
+        );
+        custom
+            .set("general.ext_source", toml::Value::String("gitee".into()))
+            .unwrap();
+        assert_eq!(custom.general.ext_source, ExtDataSource::Gitee);
+        let encoded = toml::to_string_pretty(&custom).unwrap();
+        assert_eq!(Settings::parse(&encoded).unwrap().general.ext_source, ExtDataSource::Gitee);
+    }
+
+    #[test]
+    fn export_text_strips_proxy_password_and_never_leaks() {
+        // Direct sanitize_proxy_url cases
+        assert_eq!(
+            sanitize_proxy_url("socks5://alice:s3cr3t@proxy.corp:1080"),
+            (
+                "socks5://alice@proxy.corp:1080".to_string(),
+                Some("s3cr3t".to_string())
+            )
+        );
+        assert_eq!(
+            sanitize_proxy_url("http://alice:p@ss:word@proxy.corp:8080/"),
+            (
+                "http://alice@proxy.corp:8080/".to_string(),
+                Some("p@ss:word".to_string())
+            )
+        );
+        assert_eq!(
+            sanitize_proxy_url("socks5://:onlypass@[::1]:1080"),
+            (
+                "socks5://[::1]:1080".to_string(),
+                Some("onlypass".to_string())
+            )
+        );
+        assert_eq!(
+            sanitize_proxy_url("socks5://alice@proxy.corp:1080"),
+            ("socks5://alice@proxy.corp:1080".to_string(), None)
+        );
+        assert_eq!(
+            sanitize_proxy_url("socks5://proxy.corp:1080"),
+            ("socks5://proxy.corp:1080".to_string(), None)
+        );
+        assert_eq!(
+            sanitize_proxy_url("socks5://alice:@proxy.corp:1080"),
+            ("socks5://alice@proxy.corp:1080".to_string(), None)
+        );
+        assert_eq!(sanitize_proxy_url("  "), (String::new(), None));
+
+        // sanitized_for_export & export_text strip proxy password and machine-local runtime state
+        let mut s = Settings::default();
+        s.ssh.proxy = "socks5://alice:TopSecretProxyPw99@proxy.corp:1080".into();
+        s.agents.recent_projects = vec!["/Users/alice/work/app".into()];
+        s.sync.kind = "webdav".into();
+        s.sync.webdav_url = "https://dav.example.com/shellax/".into();
+        s.sync.webdav_user = "alice".into();
+        s.sync.git_repo_url = "git@github.com:alice/dotfiles.git".into();
+        s.sync.git_branch = "sync".into();
+        s.sync.local_dir = "/Users/alice/iCloud/shellax".into();
+        s.sync.last_sync_at = "2026-12-06T00:00:00Z".into();
+        s.sync.last_sync_hash = "deadbeef".into();
+        s.sync.device_id = "device-uuid-123".into();
+
+        let sanitized = s.sanitized_for_export();
+        assert_eq!(sanitized.ssh.proxy, "socks5://alice@proxy.corp:1080");
+        assert!(sanitized.agents.recent_projects.is_empty());
+        assert!(sanitized.sync.local_dir.is_empty());
+        assert!(sanitized.sync.last_sync_at.is_empty());
+        assert!(sanitized.sync.last_sync_hash.is_empty());
+        assert!(sanitized.sync.device_id.is_empty());
+        assert_eq!(sanitized.sync.kind, "webdav");
+        assert_eq!(sanitized.sync.webdav_url, "https://dav.example.com/shellax/");
+        assert_eq!(sanitized.sync.webdav_user, "alice");
+        assert_eq!(sanitized.sync.git_repo_url, "git@github.com:alice/dotfiles.git");
+        assert_eq!(sanitized.sync.git_branch, "sync");
+
+        let exported = s.export_text().unwrap();
+        assert!(exported.contains("socks5://alice@proxy.corp:1080"), "{exported}");
+        assert!(!exported.contains("TopSecretProxyPw99"), "{exported}");
+        assert!(!exported.contains("/Users/alice/iCloud/shellax"), "{exported}");
+        assert!(!exported.contains("deadbeef"), "{exported}");
+
+        // Defense-in-depth: secret_field directly rejects a TOML value with plaintext proxy password
+        let bad_toml: toml::Value =
+            toml::from_str("[ssh]\nproxy = \"socks5://alice:RawLeak@proxy.corp:1080\"\n").unwrap();
+        assert_eq!(
+            secret_field(&bad_toml, ""),
+            Some("ssh.proxy".to_string())
+        );
+        let safe_toml: toml::Value =
+            toml::from_str("[ssh]\nproxy = \"socks5://alice@proxy.corp:1080\"\n").unwrap();
+        assert_eq!(secret_field(&safe_toml, ""), None);
+    }
+
+    #[test]
+    fn overlay_host_preserves_all_windows_and_extended_fields() {
+        use ssh_term_proto::hosts::{HostEntry, HostOs};
+
+        // 1. Incoming brings every extended & Windows field onto a minimal local entry.
+        let local_min = HostEntry {
+            name: "win-old".into(),
+            host: "10.0.0.10".into(),
+            user: Some("Administrator".into()),
+            ..Default::default()
+        };
+        let inc_full = HostEntry {
+            name: "win-prod".into(),
+            host: "10.0.0.10".into(),
+            user: Some("Administrator".into()),
+            port: Some(2222),
+            identity_file: Some("~/.ssh/id_ed25519".into()),
+            group: Some("prod/windows".into()),
+            auth: Some("cert".into()),
+            production: true,
+            tags: vec!["red".into(), "blue".into()],
+            jump: Some("bastion".into()),
+            use_proxy: true,
+            cert: Some("~/.ssh/id_ed25519-cert.pub".into()),
+            icon: Some("windows".into()),
+            icon_color: Some("blue".into()),
+            os: Some(HostOs::Windows),
+            shell: Some("powershell".into()),
+            encoding: Some("gbk".into()),
+            rdp_port: Some(13389),
+            winrm_port: Some(5986),
+            winrm_tls: Some(true),
+            credential_id: Some("cred-win-admin".into()),
+            default_connect: Some("winrm".into()),
+            source: "ssh_config",
+        };
+
+        let merged = overlay_host(&local_min, &inc_full);
+        assert_eq!(merged.name, "win-prod");
+        assert_eq!(merged.host, "10.0.0.10");
+        assert_eq!(merged.user.as_deref(), Some("Administrator"));
+        assert_eq!(merged.port, Some(2222));
+        assert_eq!(merged.identity_file.as_deref(), Some("~/.ssh/id_ed25519"));
+        assert_eq!(merged.group.as_deref(), Some("prod/windows"));
+        assert_eq!(merged.auth.as_deref(), Some("cert"));
+        assert!(merged.production);
+        assert_eq!(merged.tags, vec!["red".to_string(), "blue".to_string()]);
+        assert_eq!(merged.jump.as_deref(), Some("bastion"));
+        assert!(merged.use_proxy);
+        assert_eq!(merged.cert.as_deref(), Some("~/.ssh/id_ed25519-cert.pub"));
+        assert_eq!(merged.icon.as_deref(), Some("windows"));
+        assert_eq!(merged.icon_color.as_deref(), Some("blue"));
+        assert_eq!(merged.os, Some(HostOs::Windows));
+        assert_eq!(merged.shell.as_deref(), Some("powershell"));
+        assert_eq!(merged.encoding.as_deref(), Some("gbk"));
+        assert_eq!(merged.rdp_port, Some(13389));
+        assert_eq!(merged.winrm_port, Some(5986));
+        assert_eq!(merged.winrm_tls, Some(true));
+        assert_eq!(merged.credential_id.as_deref(), Some("cred-win-admin"));
+        assert_eq!(merged.default_connect.as_deref(), Some("winrm"));
+        assert_eq!(merged.source, "config");
+
+        // 2. Sparse incoming entry must NOT wipe existing local extended & Windows fields.
+        let inc_sparse = HostEntry {
+            name: "win-renamed".into(),
+            host: "10.0.0.10".into(),
+            ..Default::default()
+        };
+        let kept = overlay_host(&merged, &inc_sparse);
+        assert_eq!(kept.name, "win-renamed");
+        assert!(kept.use_proxy);
+        assert_eq!(kept.cert.as_deref(), Some("~/.ssh/id_ed25519-cert.pub"));
+        assert_eq!(kept.icon.as_deref(), Some("windows"));
+        assert_eq!(kept.icon_color.as_deref(), Some("blue"));
+        assert_eq!(kept.os, Some(HostOs::Windows));
+        assert_eq!(kept.shell.as_deref(), Some("powershell"));
+        assert_eq!(kept.encoding.as_deref(), Some("gbk"));
+        assert_eq!(kept.rdp_port, Some(13389));
+        assert_eq!(kept.winrm_port, Some(5986));
+        assert_eq!(kept.winrm_tls, Some(true));
+        assert_eq!(kept.credential_id.as_deref(), Some("cred-win-admin"));
+        assert_eq!(kept.default_connect.as_deref(), Some("winrm"));
+        assert_eq!(kept.source, "config");
+    }
+
+    #[test]
+    fn host_key_distinguishes_ssh_rdp_winrm_same_ip() {
+        use std::collections::BTreeSet;
+        use ssh_term_proto::hosts::HostEntry;
+
+        let ssh = HostEntry {
+            name: "srv-ssh".into(),
+            host: "10.0.0.10".into(),
+            ..Default::default()
+        };
+        let rdp_default = HostEntry {
+            name: "srv-rdp".into(),
+            host: "10.0.0.10".into(),
+            default_connect: Some("rdp".into()),
+            ..Default::default()
+        };
+        let rdp_custom = HostEntry {
+            name: "srv-rdp-alt".into(),
+            host: "10.0.0.10".into(),
+            default_connect: Some("rdp".into()),
+            rdp_port: Some(13389),
+            ..Default::default()
+        };
+        let winrm_http = HostEntry {
+            name: "srv-winrm".into(),
+            host: "10.0.0.10".into(),
+            default_connect: Some("winrm".into()),
+            ..Default::default()
+        };
+        let winrm_https = HostEntry {
+            name: "srv-winrm-tls".into(),
+            host: "10.0.0.10".into(),
+            default_connect: Some("winrm".into()),
+            winrm_tls: Some(true),
+            ..Default::default()
+        };
+        let ssh_cred_a = HostEntry {
+            name: "srv-ssh-cred-a".into(),
+            host: "10.0.0.10".into(),
+            credential_id: Some("cred-a".into()),
+            ..Default::default()
+        };
+        let ssh_cred_b = HostEntry {
+            name: "srv-ssh-cred-b".into(),
+            host: "10.0.0.10".into(),
+            credential_id: Some("cred-b".into()),
+            ..Default::default()
+        };
+
+        let all = [
+            ssh.clone(),
+            rdp_default.clone(),
+            rdp_custom.clone(),
+            winrm_http.clone(),
+            winrm_https.clone(),
+            ssh_cred_a.clone(),
+            ssh_cred_b.clone(),
+        ];
+        let keys: BTreeSet<String> = all.iter().map(host_key).collect();
+        assert_eq!(keys.len(), all.len(), "expected unique keys: {keys:?}");
+
+        // Importing RDP + WinRM + distinct-cred entries onto an existing SSH entry keeps all.
+        let mut cur = Settings::default();
+        cur.hosts = vec![ssh, ssh_cred_a];
+        let mut inc = Settings::default();
+        inc.hosts = vec![rdp_default, rdp_custom, winrm_http, winrm_https, ssh_cred_b];
+        let plan = plan_import(&cur, &inc);
+        assert_eq!((plan.added_hosts, plan.updated_hosts, plan.kept_hosts), (5, 0, 2));
+        assert_eq!(plan.next.hosts.len(), 7);
+    }
+
+    #[test]
+    fn plan_import_with_options_respects_conflict_policies_and_module_flags() {
+        use ssh_term_proto::assets::DbConn;
+        use ssh_term_proto::hosts::HostEntry;
+        use ssh_term_proto::hosttree::GroupEntry;
+
+        let mut cur = Settings::default();
+        cur.terminal.scrollback = 1234;
+        cur.general.language = "zh-CN".into();
+        cur.sync.local_dir = "/local/sync/dir".into();
+        cur.sync.last_sync_at = "2026-12-01T00:00:00Z".into();
+        cur.sync.last_sync_hash = "abc123".into();
+        cur.sync.device_id = "dev-local-1".into();
+        cur.hosts = vec![
+            HostEntry {
+                name: "local-only".into(),
+                host: "10.0.0.1".into(),
+                ..Default::default()
+            },
+            HostEntry {
+                name: "shared-local".into(),
+                host: "10.0.0.2".into(),
+                user: Some("ops".into()),
+                icon: Some("database".into()),
+                rdp_port: Some(13389),
+                ..Default::default()
+            },
+        ];
+        cur.db = vec![DbConn {
+            id: "db-1".into(),
+            name: "local-db".into(),
+            host: "10.0.0.2".into(),
+            user: "local_user".into(),
+            group: Some("prod".into()),
+            ..Default::default()
+        }];
+        cur.groups = vec![GroupEntry {
+            path: "prod".into(),
+            tags: vec!["red".into()],
+            icon: Some("server".into()),
+            icon_color: None,
+        }];
+
+        let mut inc = Settings::default();
+        inc.terminal.scrollback = 9999;
+        inc.general.language = "en".into();
+        inc.sync.kind = "webdav".into();
+        inc.sync.webdav_url = "https://dav.corp/sync".into();
+        inc.sync.local_dir = "/other/machine/dir".into();
+        inc.sync.last_sync_at = "2026-12-05T00:00:00Z".into();
+        inc.sync.last_sync_hash = "zzz999".into();
+        inc.sync.device_id = "dev-remote-2".into();
+        inc.hosts = vec![
+            HostEntry {
+                name: "shared-inc".into(),
+                host: "10.0.0.2".into(),
+                user: Some("ops".into()),
+                shell: Some("powershell".into()),
+                ..Default::default()
+            },
+            HostEntry {
+                name: "incoming-new".into(),
+                host: "10.0.0.3".into(),
+                ..Default::default()
+            },
+        ];
+        inc.db = vec![
+            DbConn {
+                id: "db-1".into(),
+                name: "incoming-db".into(),
+                host: "10.0.0.2".into(),
+                user: String::new(), // empty in incoming
+                group: None,
+                ..Default::default()
+            },
+            DbConn {
+                id: "db-2".into(),
+                name: "new-db".into(),
+                host: "10.0.0.4".into(),
+                ..Default::default()
+            },
+        ];
+
+        // 1. MergeKeepLocal + all modules: overlays non-empty incoming fields, preserves local
+        // non-empty fields where incoming is empty, and preserves machine-local sync fields.
+        let merge = plan_import_with_options(
+            &cur,
+            &inc,
+            ConflictPolicy::MergeKeepLocal,
+            &ImportModuleSelection::all(),
+        );
+        assert_eq!((merge.added_hosts, merge.updated_hosts, merge.kept_hosts), (1, 1, 1));
+        assert_eq!((merge.added_links, merge.updated_links, merge.kept_links), (1, 1, 0));
+        let merged_h = merge.next.hosts.iter().find(|h| h.host == "10.0.0.2").unwrap();
+        assert_eq!(merged_h.name, "shared-inc");
+        assert_eq!(merged_h.icon.as_deref(), Some("database"));
+        assert_eq!(merged_h.rdp_port, Some(13389));
+        assert_eq!(merged_h.shell.as_deref(), Some("powershell"));
+        let merged_db = merge.next.db.iter().find(|d| d.id == "db-1").unwrap();
+        assert_eq!(merged_db.name, "incoming-db");
+        assert_eq!(merged_db.user, "local_user");
+        // Preferences imported, machine-local sync runtime preserved
+        assert_eq!(merge.next.terminal.scrollback, 9999);
+        assert_eq!(merge.next.sync.kind, "webdav");
+        assert_eq!(merge.next.sync.webdav_url, "https://dav.corp/sync");
+        assert_eq!(merge.next.sync.local_dir, "/local/sync/dir");
+        assert_eq!(merge.next.sync.last_sync_at, "2026-12-01T00:00:00Z");
+        assert_eq!(merge.next.sync.last_sync_hash, "abc123");
+        assert_eq!(merge.next.sync.device_id, "dev-local-1");
+
+        // 2. OverwriteIncoming replaces matching local items completely, keeps local-only items.
+        let overwrite = plan_import_with_options(
+            &cur,
+            &inc,
+            ConflictPolicy::OverwriteIncoming,
+            &ImportModuleSelection::all(),
+        );
+        assert_eq!(
+            (overwrite.added_hosts, overwrite.updated_hosts, overwrite.kept_hosts),
+            (1, 1, 1)
+        );
+        let ow_h = overwrite.next.hosts.iter().find(|h| h.host == "10.0.0.2").unwrap();
+        assert_eq!(ow_h.name, "shared-inc");
+        assert_eq!(ow_h.icon, None);
+        assert_eq!(ow_h.rdp_port, None);
+        assert_eq!(ow_h.shell.as_deref(), Some("powershell"));
+        let ow_db = overwrite.next.db.iter().find(|d| d.id == "db-1").unwrap();
+        assert_eq!(ow_db.name, "incoming-db");
+        assert!(ow_db.user.is_empty());
+
+        // 3. SkipExisting keeps matching local items untouched and only adds new incoming items.
+        let skip = plan_import_with_options(
+            &cur,
+            &inc,
+            ConflictPolicy::SkipExisting,
+            &ImportModuleSelection::all(),
+        );
+        assert_eq!((skip.added_hosts, skip.updated_hosts, skip.kept_hosts), (1, 0, 2));
+        assert_eq!((skip.added_links, skip.updated_links, skip.kept_links), (1, 0, 1));
+        let sk_h = skip.next.hosts.iter().find(|h| h.host == "10.0.0.2").unwrap();
+        assert_eq!(sk_h.name, "shared-local");
+        assert_eq!(sk_h.shell, None);
+        assert_eq!(sk_h.icon.as_deref(), Some("database"));
+        let sk_db = skip.next.db.iter().find(|d| d.id == "db-1").unwrap();
+        assert_eq!(sk_db.name, "local-db");
+        assert_eq!(sk_db.user, "local_user");
+
+        // 4. Selective module flags: hosts-only import leaves preferences and links untouched.
+        let mut sel = ImportModuleSelection::all();
+        sel.preferences = false;
+        sel.links = false;
+        let hosts_only =
+            plan_import_with_options(&cur, &inc, ConflictPolicy::MergeKeepLocal, &sel);
+        assert_eq!(hosts_only.next.terminal.scrollback, 1234);
+        assert_eq!(hosts_only.next.general.language, "zh-CN");
+        assert!(hosts_only.setting_changes.is_empty());
+        assert_eq!(hosts_only.next.db, cur.db);
+        assert_eq!((hosts_only.added_links, hosts_only.updated_links, hosts_only.kept_links), (0, 0, 1));
+        assert_eq!((hosts_only.added_hosts, hosts_only.updated_hosts, hosts_only.kept_hosts), (1, 1, 1));
+
+        // 5. Hosts disabled leaves local hosts untouched.
+        let mut sel_no_hosts = ImportModuleSelection::all();
+        sel_no_hosts.hosts = false;
+        let no_hosts =
+            plan_import_with_options(&cur, &inc, ConflictPolicy::OverwriteIncoming, &sel_no_hosts);
+        assert_eq!(no_hosts.next.hosts, cur.hosts);
+        assert_eq!((no_hosts.added_hosts, no_hosts.updated_hosts, no_hosts.kept_hosts), (0, 0, 2));
+    }
+
+    #[test]
+    fn sync_settings_defaults_and_roundtrip_without_passwords() {
+        let def = Settings::parse("").unwrap();
+        assert_eq!(def.sync.kind, "off");
+        assert!(def.sync.local_dir.is_empty());
+        assert!(def.sync.webdav_url.is_empty());
+        assert!(def.sync.webdav_user.is_empty());
+        assert!(def.sync.git_repo_url.is_empty());
+        assert_eq!(def.sync.git_branch, "main");
+        assert!(def.sync.include_secrets);
+        assert!(!def.sync.include_private_keys);
+        assert!(!def.sync.auto_sync_on_start);
+        assert!(def.sync.last_sync_at.is_empty());
+        assert!(def.sync.last_sync_hash.is_empty());
+        assert!(def.sync.device_id.is_empty());
+
+        let mut s = def;
+        s.set("sync.kind", toml::Value::String("webdav".into()))
+            .unwrap();
+        s.set(
+            "sync.webdav_url",
+            toml::Value::String("https://dav.example.com/shellax".into()),
+        )
+        .unwrap();
+        s.set("sync.webdav_user", toml::Value::String("alice".into()))
+            .unwrap();
+        s.set("sync.include_private_keys", toml::Value::Boolean(true))
+            .unwrap();
+        s.set("sync.auto_sync_on_start", toml::Value::Boolean(true))
+            .unwrap();
+
+        let encoded = toml::to_string_pretty(&s).unwrap();
+        assert!(encoded.contains("[sync]"), "{encoded}");
+        assert!(!encoded.to_ascii_lowercase().contains("password"), "{encoded}");
+        assert!(!encoded.to_ascii_lowercase().contains("passphrase"), "{encoded}");
+
+        let roundtripped = Settings::parse(&encoded).unwrap();
+        assert_eq!(roundtripped.sync, s.sync);
+        // Must pass export_text() without triggering secret_field false positives.
+        let exported = s.export_text().unwrap();
+        assert!(exported.contains("webdav_user = \"alice\""), "{exported}");
+        assert!(exported.contains("include_secrets = true"), "{exported}");
+        assert!(exported.contains("include_private_keys = true"), "{exported}");
+    }
+
+    #[test]
+    fn corrupt_config_backup_preserves_raw_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "shellax-corrupt-backup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let raw = b"[general\nnot valid toml = ???\n";
+        let backed_up = backup_corrupt_config(raw, &dir).expect("backup path created");
+        assert!(backed_up.starts_with(&dir));
+        let fname = backed_up.file_name().unwrap().to_string_lossy();
+        assert!(fname.starts_with("corrupt-") && fname.ends_with(".toml"), "{fname}");
+        assert_eq!(std::fs::read(&backed_up).unwrap(), raw);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggest_ignore_failed_and_include_snippets_defaults_and_roundtrip() {
+        let def = Settings::parse("").unwrap();
+        assert!(def.suggest.ignore_failed);
+        assert!(def.suggest.include_snippets);
+        assert!(def.get_bool("suggest.ignore_failed"));
+        assert!(def.get_bool("suggest.include_snippets"));
+
+        let mut s = def;
+        s.set("suggest.ignore_failed", toml::Value::Boolean(false))
+            .unwrap();
+        s.set("suggest.include_snippets", toml::Value::Boolean(false))
+            .unwrap();
+        assert!(!s.suggest.ignore_failed);
+        assert!(!s.suggest.include_snippets);
+        assert!(!s.get_bool("suggest.ignore_failed"));
+        assert!(!s.get_bool("suggest.include_snippets"));
+
+        let encoded = toml::to_string_pretty(&s).unwrap();
+        let roundtripped = Settings::parse(&encoded).unwrap();
+        assert_eq!(roundtripped.suggest.ignore_failed, false);
+        assert_eq!(roundtripped.suggest.include_snippets, false);
+
+        // Omitting the new keys in an existing [suggest] table must fall back to true.
+        let legacy = Settings::parse("[suggest]\nenabled = true\n").unwrap();
+        assert!(legacy.suggest.ignore_failed);
+        assert!(legacy.suggest.include_snippets);
+    }
 }
 
 /// Resolve the audit dir: the built-in default honours XDG_DATA_HOME.
@@ -2256,11 +3394,20 @@ fn ssh_config_cached(path: &std::path::Path) -> Arc<Vec<HostEntry>> {
     hosts
 }
 
-/// Every host resolved to a connection target, cached until settings or ~/.ssh/config change
-/// (sidebar, SFTP host picker).
+static CRED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Invalidates the cached `resolved_hosts()` list after credential templates are created/deleted.
+pub fn bump_credentials_generation() {
+    CRED_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Every host resolved to a connection target, cached until settings, ~/.ssh/config, or
+/// credential templates change (sidebar, SFTP host picker, Ports).
+/// Applies non-secret template metadata (`username`, `domain`, `key_path`, `auth`) without
+/// touching the OS keychain; secrets are attached at connection time.
 pub fn resolved_hosts() -> Arc<Vec<(HostEntry, ssh_term_proto::ssh::SshTarget)>> {
     type R = Arc<Vec<(HostEntry, ssh_term_proto::ssh::SshTarget)>>;
-    static CACHE: std::sync::Mutex<Option<(u64, u64, R)>> = std::sync::Mutex::new(None);
+    static CACHE: std::sync::Mutex<Option<(u64, u64, u64, R)>> = std::sync::Mutex::new(None);
     let s = get();
     let all = s.all_hosts(); // cheap now; also refreshes the ssh_config stamp
     let key = (
@@ -2271,20 +3418,40 @@ pub fn resolved_hosts() -> Arc<Vec<(HostEntry, ssh_term_proto::ssh::SshTarget)>>
             .as_ref()
             .map(|c| c.stamp)
             .unwrap_or(0),
+        CRED_GEN.load(std::sync::atomic::Ordering::Relaxed),
     );
     let mut g = CACHE.lock().unwrap();
-    if let Some((a, b, r)) = g.as_ref() {
-        if (*a, *b) == key {
+    if let Some((a, b, c, r)) = g.as_ref() {
+        if (*a, *b, *c) == key {
             return r.clone();
         }
     }
     let kh = s.known_hosts_path();
     let o = s.ssh_opts();
+    let needs_tpl = all
+        .iter()
+        .any(|h| h.credential_id.as_deref().is_some_and(|id| !id.trim().is_empty()));
+    let tpls = if needs_tpl {
+        ssh_term_proto::credentials::load_templates()
+    } else {
+        Vec::new()
+    };
     let r: R = Arc::new(
         all.iter()
-            .map(|h| (h.clone(), ssh_term_proto::hosts::resolve(h, &kh, &all, &o)))
+            .map(|h| {
+                let mut tg = ssh_term_proto::hosts::resolve(h, &kh, &all, &o);
+                if h.credential_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+                {
+                    ssh_term_proto::credentials::apply_credentials_to_target(
+                        h, &mut tg, &tpls, None,
+                    );
+                }
+                (h.clone(), tg)
+            })
             .collect(),
     );
-    *g = Some((key.0, key.1, r.clone()));
+    *g = Some((key.0, key.1, key.2, r.clone()));
     r
 }

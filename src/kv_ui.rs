@@ -730,17 +730,17 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let fh = pane.read(cx).focus.clone();
         self.tabs.push(Tab {
             layout: Node::Leaf(pane.clone()),
             focused: pane,
             name: None,
             task: None,
+            zoomed: None,
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();
         self.overlay = Overlay::None;
-        window.focus(&fh, cx);
+        self.focus_active(window, cx);
         cx.notify();
     }
     pub(crate) fn embed_pane(
@@ -1014,6 +1014,7 @@ impl Root {
             focused: pane,
             name: Some(format!("exec {}", cid.chars().take(12).collect::<String>())),
             task: None,
+            zoomed: None,
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();

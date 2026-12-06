@@ -27,7 +27,7 @@ impl Root {
         let module = Self::tab_module(&self.tabs[i], cx);
         let tab = self.tabs.remove(i);
         for p in tab.layout.leaves() {
-            self.end_pane(&p, cx);
+            self.end_pane(&p, window, cx);
         }
         if self.active > i || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
@@ -77,6 +77,7 @@ impl Root {
                 focused,
                 name,
                 task: None,
+                zoomed: None,
             },
         );
         if Self::tab_module(&self.tabs[at], cx) == crate::activity::Tool::Agents {
@@ -145,7 +146,7 @@ impl Root {
                 self.log("tab.move_window", format!("file={}", file.display()));
                 let t = self.tabs.remove(i);
                 for p in t.layout.leaves() {
-                    self.end_pane(&p, cx);
+                    self.end_pane(&p, window, cx);
                 }
                 self.active = self.active.min(self.tabs.len().saturating_sub(1));
                 self.focus_active(window, cx);
@@ -691,14 +692,17 @@ impl Root {
     }
 
     /// Small header at the top-right of a pane, visible while the pointer is over the pane:
-    /// split right, split down, close pane — they act on that pane (PRD 5.23).
+    /// split right, split down, zoom/restore, close pane — they act on that pane (PRD 5.23).
     pub(crate) fn pane_header(
         &self,
         p: &Entity<TermView>,
         group: gpui::SharedString,
+        pane_count: usize,
+        is_zoomed: bool,
+        show_actions: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let btn = |i: usize, ic: IconName, tip: &'static str| {
+        let btn = |i: usize, ic: IconName, tip: gpui::SharedString| {
             ui::icon_button(
                 (gpui::SharedString::from(format!("ph-{}", p.entity_id())), i),
                 ic,
@@ -715,51 +719,78 @@ impl Root {
                 {
                     this.active = ti;
                     this.leave_settings();
-                    this.tabs[ti].focused = p.clone();
+                    this.tabs[ti].set_focused(p.clone());
                 }
                 let fh = p.read(cx).focus.clone();
                 w.focus(&fh, cx);
             };
-        let (a, b, d) = (p.clone(), p.clone(), p.clone());
-        div()
+        let zoom_tip: gpui::SharedString = crate::sidebar::action_tip(
+            if is_zoomed {
+                t("ui.restore_pane_zoom")
+            } else {
+                t("ui.toggle_pane_zoom")
+            },
+            &crate::actions::Action::TogglePaneZoom.binding(),
+        )
+        .into();
+        let mut wrap = div()
             .absolute()
             .top(px(6.))
             .right(px(10.))
-            .p(px(2.))
             .flex()
             .items_center()
             .justify_end()
-            .gap(px(1.))
-            .rounded(px(ui::R_MD))
-            .invisible()
-            .group_hover(group.clone(), |s| s.visible())
-            .hover(|s| s.visible())
-            .bg(crate::theme::overlay_card_bg(0.92))
-            .border_1()
-            .border_color(crate::theme::island_border())
-            .shadow(chrome::soft_shadow(false))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                btn(0, IconName::Columns2, t("ui.split_left_right")).on_click(
-                    cx.listener(move |this, _, w, cx| {
-                        cx.stop_propagation();
-                        focus(this, &a, w, cx);
-                        this.split(Some(Dir::Vertical), w, cx);
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                btn(1, IconName::Rows2, t("ui.split_top_bottom")).on_click(
-                    cx.listener(move |this, _, w, cx| {
-                        cx.stop_propagation();
-                        focus(this, &b, w, cx);
-                        this.split(Some(Dir::Horizontal), w, cx);
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
+            .gap(px(4.));
+
+        if show_actions {
+            let (a, b, z, d) = (p.clone(), p.clone(), p.clone(), p.clone());
+            let mut bar = div()
+                .p(px(2.))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(1.))
+                .rounded(px(ui::R_MD))
+                .invisible()
+                .group_hover(group.clone(), |s| s.visible())
+                .hover(|s| s.visible())
+                .bg(crate::theme::overlay_card_bg(0.92))
+                .border_1()
+                .border_color(crate::theme::island_border())
+                .shadow(chrome::soft_shadow(false))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    btn(0, IconName::Columns2, t("ui.split_left_right").into()).on_click(
+                        cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            focus(this, &a, w, cx);
+                            this.split(Some(Dir::Vertical), w, cx);
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    btn(1, IconName::Rows2, t("ui.split_top_bottom").into()).on_click(
+                        cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            focus(this, &b, w, cx);
+                            this.split(Some(Dir::Horizontal), w, cx);
+                            cx.notify();
+                        }),
+                    ),
+                );
+            if pane_count > 1 && !is_zoomed {
+                bar = bar.child(
+                    btn(3, IconName::Maximize2, zoom_tip.clone()).on_click(cx.listener(
+                        move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            focus(this, &z, w, cx);
+                            this.toggle_pane_zoom(w, cx);
+                        },
+                    )),
+                );
+            }
+            bar = bar.child(
                 ui::icon_button_state(
                     (gpui::SharedString::from(format!("ph-{}", p.entity_id())), 2usize),
                     IconName::X,
@@ -772,8 +803,50 @@ impl Root {
                     cx.stop_propagation();
                     this.close_pane_entity(&d, w, cx);
                 })),
-            )
-            .into_any_element()
+            );
+            wrap = wrap.child(bar);
+        }
+
+        if is_zoomed {
+            let z = p.clone();
+            let th = cur();
+            wrap = wrap.child(
+                div()
+                    .id((
+                        gpui::SharedString::from(format!("ph-zoom-{}", p.entity_id())),
+                        0usize,
+                    ))
+                    .h(px(24.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(px(ui::R_MD))
+                    .bg(crate::theme::overlay_card_bg(0.94))
+                    .border_1()
+                    .border_color(c(th.accent).opacity(0.45))
+                    .shadow(chrome::soft_shadow(false))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(crate::theme::selected_bg()))
+                    .tooltip(ui::tip(zoom_tip))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        focus(this, &z, w, cx);
+                        this.toggle_pane_zoom(w, cx);
+                    }))
+                    .child(icon(IconName::Minimize2, ui::IC_XS, c(th.accent)))
+                    .child(
+                        div()
+                            .text_size(px(ui::fs_caption()))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(c(th.accent))
+                            .child(t("ui.pane_zoomed_badge")),
+                    ),
+            );
+        }
+
+        wrap.into_any_element()
     }
 }
 

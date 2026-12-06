@@ -48,13 +48,14 @@ fn row_tip(title: &str, detail: &str) -> String {
     }
 }
 
-/// Command that enters `path`. Windows local shells are PowerShell; SSH shells are POSIX.
-fn cd_command(path: &str, local_windows: bool) -> String {
-    if local_windows {
-        format!("Set-Location -LiteralPath '{}'", path.replace('\'', "''"))
-    } else {
-        format!("cd -- '{}'", path.replace('\'', "'\\''"))
+/// Command that enters `path`. Supports local Windows PowerShell, remote Windows (`cmd` /
+/// `powershell` or Windows drive paths `C:\...`, `/C:/...`), and POSIX shells.
+/// Returns `None` if `path` is empty or contains unsafe control characters (`\r`, `\n`, `\0`, etc.).
+fn cd_command(path: &str, shell: Option<&str>) -> Option<String> {
+    if path.trim().is_empty() || path.chars().any(|c| c.is_control()) {
+        return None;
     }
+    ssh_term_proto::session_store::remote_cd_command_for_shell(path, shell)
 }
 use ssh_term_proto::layout::Dir;
 
@@ -349,6 +350,7 @@ impl Root {
         let fh = pane.read(cx).focus.clone();
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.layout.split(&target, pane.clone(), dir);
+            tab.zoomed = None;
             tab.focused = pane;
         }
         window.focus(&fh, cx);
@@ -357,12 +359,17 @@ impl Root {
     fn place_host(&self, spec: &Spec) -> String {
         match spec {
             Spec::Local => String::new(),
-            Spec::Ssh(t) => self
-                .host_targets()
-                .into_iter()
-                .find(|(_, x)| x.host == t.host && x.user == t.user && x.port == t.port)
-                .map(|(h, _)| h.name)
-                .unwrap_or_else(|| t.label()),
+            Spec::Ssh(t) => {
+                let all = self.host_targets();
+                all.iter()
+                    .find(|(_, x)| x.host == t.host && x.user == t.user && x.port == t.port)
+                    .or_else(|| {
+                        all.iter()
+                            .find(|(_, x)| x.host == t.host && x.port == t.port)
+                    })
+                    .map(|(h, _)| h.name.clone())
+                    .unwrap_or_else(|| t.label())
+            }
         }
     }
     fn menu_group(&self, target: &SbTarget) -> String {
@@ -461,17 +468,36 @@ impl Root {
             self.toast(tf("place.missing_host", &[("name", &place.host)]), cx);
             return;
         };
-        let local_win = place.host.is_empty() && cfg!(windows);
+        let shell_hint: Option<String> = match &spec {
+            Spec::Local => cfg!(windows).then(|| "powershell".to_string()),
+            Spec::Ssh(t) => {
+                if let Some(sh) = t.shell.as_deref().filter(|s| !s.is_empty() && *s != "auto") {
+                    Some(sh.to_string())
+                } else if t.is_windows()
+                    || self
+                        .host_os
+                        .lock()
+                        .unwrap()
+                        .get(&t.pool_key())
+                        .is_some_and(|os| os == "windows")
+                {
+                    Some("cmd".to_string())
+                } else {
+                    None
+                }
+            }
+        };
         let pane = self.open_pane(spec, window, cx);
-        pane.update(cx, |v, cx| {
-            v.queue_cd(cd_command(&place.path, local_win), cx)
-        });
+        if let Some(cmd) = cd_command(&place.path, shell_hint.as_deref()) {
+            pane.update(cx, |v, cx| v.queue_cd(cmd, cx));
+        }
         let fh = pane.read(cx).focus.clone();
         self.tabs.push(crate::Tab {
             layout: ssh_term_proto::layout::Node::Leaf(pane.clone()),
             focused: pane,
             name: Some(place.name),
             task: None,
+            zoomed: None,
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();
@@ -733,10 +759,35 @@ impl Root {
         let prod = s.host_is_production(h);
         let os = target
             .as_ref()
-            .and_then(|t| ctx.host_os.get(&t.pool_key()).cloned());
-        let detail = match os {
-            Some(o) => format!("{label} · {}", ssh_term_proto::outline::badge(&o).1),
-            None => label.clone(),
+            .and_then(|t| ctx.host_os.get(&t.pool_key()).cloned())
+            .or_else(|| h.os.and_then(|o| o.badge_id()).map(str::to_string));
+        let is_win = h.is_windows()
+            || h.rdp_port.is_some()
+            || h.winrm_port.is_some()
+            || os.as_deref() == Some("windows");
+        let default_conn = h.effective_default_connect();
+        let detail = match default_conn {
+            "rdp" => {
+                let p = h
+                    .rdp_port
+                    .unwrap_or(ssh_term_proto::rdp_launch::DEFAULT_RDP_PORT);
+                format!("RDP · {}:{p}", h.host)
+            }
+            "winrm" => {
+                let tls = h.winrm_tls.unwrap_or(false);
+                let p = h.winrm_port.unwrap_or(if tls { 5986 } else { 5985 });
+                let scheme = if tls { "WinRM HTTPS" } else { "WinRM" };
+                format!("{scheme} · {}:{p}", h.host)
+            }
+            _ => match os {
+                Some(o) => format!("{label} · {}", ssh_term_proto::outline::badge(&o).1),
+                None => label.clone(),
+            },
+        };
+        let proto_badge: Option<(&'static str, u32)> = match default_conn {
+            "rdp" => Some(("RDP", cur().accent)),
+            "winrm" => Some(("WinRM", cur().info)),
+            _ => None,
         };
         let gid = SharedString::from(format!("hr-g-{idx}"));
         let name = h.name.clone();
@@ -767,6 +818,20 @@ impl Root {
                                 ui::row_title(h.name.clone())
                                     .when(sel, |d| d.font_weight(FontWeight::MEDIUM)),
                             )
+                            .when_some(proto_badge, |d, (tag_txt, col)| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .rounded(px(ui::R_SM))
+                                        .bg(c(col).opacity(0.14))
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(col))
+                                        .child(tag_txt),
+                                )
+                            })
                             .children(h.tags.iter().take(3).map(|t| {
                                 div()
                                     .size(px(6.))
@@ -785,17 +850,20 @@ impl Root {
                     )
                     .child(ui::row_meta(detail.clone())),
             );
-        // full name + user@host:port on hover (names are often truncated)
-        row = row.tooltip(ui::tip(row_tip(&h.name, &label)));
+        // full name + protocol/address on hover (names are often truncated)
+        row = row.tooltip(ui::tip(row_tip(&h.name, &detail)));
         {
             let n = name.clone();
-            row = row.on_click(cx.listener(move |this, ev: &gpui::ClickEvent, w, cx| {
-                match this.target_for(&n) {
+            let dc = default_conn;
+            row = row.on_click(cx.listener(move |this, ev: &gpui::ClickEvent, w, cx| match dc {
+                "rdp" => this.open_rdp_tab(&n, w, cx),
+                "winrm" => this.open_host_tools_for(&n, w, cx),
+                _ => match this.target_for(&n) {
                     Some(t) => {
                         this.sb_activate(Spec::Ssh(t), n.clone(), ev.click_count() >= 2, w, cx)
                     }
                     None => this.toast(tf("sb.cannot_resolve", &[("name", &n)]), cx),
-                }
+                },
             }));
         }
         let n = name.clone();
@@ -832,19 +900,37 @@ impl Root {
                 );
             }));
         let edit = h.clone();
+        let rdp_name = name.clone();
         row = row.child(
-            ui::row_actions(gid).when(sel, |d| d.visible()).child(
-                ui::icon_button(
-                    ("host-edit", idx),
-                    IconName::Pencil,
-                    ui::IconBtn::Sm,
-                    t("menu.edit"),
-                )
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    cx.stop_propagation();
-                    this.open_host_dialog(Some(edit.clone()), None, w, cx);
-                })),
-            ),
+            ui::row_actions(gid)
+                .when(sel, |d| d.visible())
+                .when(is_win, |d| {
+                    d.child(
+                        ui::icon_button(
+                            ("host-rdp", idx),
+                            IconName::Monitor,
+                            ui::IconBtn::Sm,
+                            t("sb.open_rdp"),
+                        )
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.open_rdp_tab(&rdp_name, w, cx);
+                        })),
+                    )
+                })
+                .child(
+                    ui::icon_button(
+                        ("host-edit", idx),
+                        IconName::Pencil,
+                        ui::IconBtn::Sm,
+                        t("menu.edit"),
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.open_host_dialog(Some(edit.clone()), None, w, cx);
+                    })),
+                ),
         );
         row.into_any_element()
     }
@@ -1078,13 +1164,28 @@ impl Root {
             });
             cx.notify();
         }));
+        let mut header_actions: Vec<AnyElement> = Vec::new();
+        if self.tool == crate::activity::Tool::Hosts {
+            let batch_btn = ui::icon_button(
+                "sb-batch-ops",
+                IconName::ListChecks,
+                ui::IconBtn::Md,
+                t("batch.title"),
+            )
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.open_batch_ops_tab(w, cx);
+            }));
+            header_actions.push(batch_btn.into_any_element());
+        }
+        header_actions.push(plus.into_any_element());
         let mut col = card_layout::island("sidebar-hosts").flex_1().min_h_0();
         col = col
             .child(ui::panel_header(
                 self.tool.label(),
                 None,
                 None,
-                vec![plus.into_any_element()],
+                header_actions,
             ))
             .child(
                 ui::field_row()
@@ -1643,6 +1744,21 @@ impl Root {
             }
             (SbTarget::Host(name), _) => {
                 let tg = self.target_for(name);
+                let h = s.hosts.iter().find(|h| h.name == *name).cloned();
+                let show_rdp = h
+                    .as_ref()
+                    .is_some_and(|e| {
+                        e.is_windows() || e.rdp_port.is_some() || e.winrm_port.is_some()
+                    })
+                    || tg.as_ref().is_some_and(|t| {
+                        t.is_windows()
+                            || self
+                                .host_os
+                                .lock()
+                                .unwrap()
+                                .get(&t.pool_key())
+                                .is_some_and(|os| os == "windows")
+                    });
                 let (a, b, c2, d) = (tg.clone(), tg.clone(), tg.clone(), tg.clone());
                 list = list
                     .child(item!(
@@ -1688,9 +1804,35 @@ impl Root {
                         {
                             this.open_sftp_tab(Some(t), None, None, w, cx)
                         }
-                    ))
-                    .child(ui::menu_sep());
-                let h = s.hosts.iter().find(|h| h.name == *name).cloned();
+                    ));
+                if show_rdp {
+                    let rdp_tab_name = name.clone();
+                    let rdp_ext_name = name.clone();
+                    let winrm_tools_name = name.clone();
+                    list = list
+                        .child(item!(
+                            Some(IconName::Monitor),
+                            t("sb.open_rdp"),
+                            move |this: &mut Root, w: &mut Window, cx: &mut Context<Root>| {
+                                this.open_rdp_tab(&rdp_tab_name, w, cx);
+                            }
+                        ))
+                        .child(item!(
+                            Some(IconName::Cpu),
+                            t("sb.open_winrm_tools"),
+                            move |this: &mut Root, w: &mut Window, cx: &mut Context<Root>| {
+                                this.open_host_tools_for(&winrm_tools_name, w, cx);
+                            }
+                        ))
+                        .child(item!(
+                            Some(IconName::ExternalLink),
+                            t("sb.open_rdp_external"),
+                            move |this: &mut Root, _w: &mut Window, cx: &mut Context<Root>| {
+                                this.launch_rdp_host(&rdp_ext_name, cx);
+                            }
+                        ));
+                }
+                list = list.child(ui::menu_sep());
                 let (e, r, du, mv, del) = (
                     h.clone(),
                     name.clone(),
@@ -2643,7 +2785,7 @@ impl Root {
             Some((i, p)) => {
                 self.active = i;
                 self.leave_settings();
-                self.tabs[i].focused = p.clone();
+                self.tabs[i].set_focused(p.clone());
                 let fh = p.read(cx).focus.clone();
                 window.focus(&fh, cx);
                 cx.notify();

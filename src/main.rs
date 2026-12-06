@@ -13,6 +13,7 @@ mod agent_history_dock;
 mod agent_ui;
 mod ai_mention;
 mod attention;
+mod batch_view;
 mod brew_ui;
 mod brew_view;
 mod chat_view;
@@ -41,10 +42,12 @@ mod kv_view;
 mod library;
 mod mcp_backend;
 mod mcp_view;
+mod migration;
 mod palette;
 mod pane_api;
 mod panels;
 mod port_view;
+mod rdp_view;
 mod result_list;
 mod settings_view;
 mod setup_view;
@@ -346,6 +349,30 @@ pub(crate) struct Tab {
     /** custom name (PRD 5.23) */
     name: Option<String>,
     pub(crate) task: Option<ssh_term_proto::session_store::TaskMeta>,
+    /// When `Some(id)`, only the leaf with this `EntityId` fills the tab content area.
+    pub(crate) zoomed: Option<gpui::EntityId>,
+}
+
+impl Tab {
+    /// Returns the zoomed pane if zoom is active, the tab has multiple panes, and the leaf exists.
+    pub(crate) fn zoomed_pane(&self) -> Option<Entity<TermView>> {
+        let zid = self.zoomed?;
+        let leaves = self.layout.leaves();
+        if leaves.len() <= 1 {
+            return None;
+        }
+        leaves.into_iter().find(|p| p.entity_id() == zid)
+    }
+
+    /// Focus `pane` in this tab; clears zoom if another pane was zoomed so the target is visible.
+    pub(crate) fn set_focused(&mut self, pane: Entity<TermView>) {
+        if let Some(zid) = self.zoomed {
+            if zid != pane.entity_id() {
+                self.zoomed = None;
+            }
+        }
+        self.focused = pane;
+    }
 }
 
 pub(crate) enum Overlay {
@@ -530,6 +557,8 @@ pub(crate) struct Root {
     pub(crate) agent_hub: agent_ui::AgentHub,
     pub(crate) pane_waiters: Vec<pane_api::PaneWaiter>,
     pub(crate) port_view: Option<Entity<port_view::PortView>>,
+    /// Active ephemeral SSH `-L` tunnels backing external RDP launches through jump hosts.
+    rdp_tunnels: Vec<Arc<ssh_term_proto::forward::Running>>,
     pub(crate) chat_view: Option<Entity<chat_view::ChatView>>,
     quit_confirm: bool,
     /// Generic confirmation / picker modal (broadcast prod warning, snapshots, recordings, quick start).
@@ -848,14 +877,6 @@ impl Root {
         cx.notify();
         if kind != ToastKind::Loading {
             self.schedule_toast_dismiss(seq, 1, dur, cx);
-        }
-    }
-
-    pub(crate) fn dismiss_toast_key(&mut self, key: &str, cx: &mut Context<Self>) {
-        let before = self.toasts.len();
-        self.toasts.retain(|t| t.key.as_deref() != Some(key));
-        if self.toasts.len() != before {
-            cx.notify();
         }
     }
 
@@ -1198,8 +1219,46 @@ impl Root {
         self._subs.push(cx.subscribe_in(
             &v,
             window,
-            |this, _, _ev: &host_tools_view::HostToolsEvent, w, cx| {
-                this.close_dock("host-dock", w, cx)
+            |this, _, ev: &host_tools_view::HostToolsEvent, w, cx| match ev {
+                host_tools_view::HostToolsEvent::Close => this.close_dock("host-dock", w, cx),
+                host_tools_view::HostToolsEvent::OpenExtensionsSettings => {
+                    this.close_dock("host-dock", w, cx);
+                    this.open_settings(Cat::Extensions, w, cx);
+                }
+            },
+        ));
+        self.dock_host = Some(v);
+        self.open_dock_exclusive("host-dock");
+        cx.notify();
+    }
+    /// 为指定主机打开主机工具卡片（支持 WinRM / SSH 远程主机运维）。
+    pub(crate) fn open_host_tools_for(
+        &mut self,
+        host_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((entry, tg)) = self
+            .host_targets()
+            .into_iter()
+            .find(|(h, _)| h.name == host_name)
+        else {
+            self.toast(tf("sb.cannot_resolve", &[("name", &host_name)]), cx);
+            return;
+        };
+        let (rt, pr) = (self.rt.handle().clone(), self.prompts.clone());
+        let v = cx.new(|cx| {
+            host_tools_view::HostToolsView::new_for_entry(Some(tg), Some(entry), rt, pr, cx)
+        });
+        self._subs.push(cx.subscribe_in(
+            &v,
+            window,
+            |this, _, ev: &host_tools_view::HostToolsEvent, w, cx| match ev {
+                host_tools_view::HostToolsEvent::Close => this.close_dock("host-dock", w, cx),
+                host_tools_view::HostToolsEvent::OpenExtensionsSettings => {
+                    this.close_dock("host-dock", w, cx);
+                    this.open_settings(Cat::Extensions, w, cx);
+                }
             },
         ));
         self.dock_host = Some(v);
@@ -1379,8 +1438,14 @@ impl Root {
                     self._subs.push(cx.subscribe_in(
                         &v,
                         window,
-                        |this, _, _ev: &host_tools_view::HostToolsEvent, w, cx| {
-                            this.close_dock("host-dock", w, cx)
+                        |this, _, ev: &host_tools_view::HostToolsEvent, w, cx| match ev {
+                            host_tools_view::HostToolsEvent::Close => {
+                                this.close_dock("host-dock", w, cx)
+                            }
+                            host_tools_view::HostToolsEvent::OpenExtensionsSettings => {
+                                this.close_dock("host-dock", w, cx);
+                                this.open_settings(Cat::Extensions, w, cx);
+                            }
                         },
                     ));
                     self.dock_host = Some(v);
@@ -1458,7 +1523,7 @@ impl Root {
                                 .any(|p| p.entity_id() == pane.entity_id())
                             {
                                 if tab.focused.entity_id() != pane.entity_id() {
-                                    tab.focused = pane.clone();
+                                    tab.set_focused(pane.clone());
                                 }
                                 cx.notify();
                                 break;
@@ -1616,8 +1681,11 @@ impl Root {
                                 if tab.focused == *pane {
                                     tab.focused = np.clone();
                                 }
+                                if tab.zoomed == Some(pane.entity_id()) {
+                                    tab.zoomed = Some(np.entity_id());
+                                }
                             }
-                            this.end_pane(pane, cx);
+                            this.end_pane(pane, w, cx);
                             let fh = np.read(cx).focus.clone();
                             w.focus(&fh, cx);
                             cx.notify();
@@ -1627,11 +1695,15 @@ impl Root {
                     termview::TermEvent::EditHost => {
                         if let Spec::Ssh(t) = &pane.read(cx).spec {
                             let lbl = t.label();
-                            let name = this
-                                .host_targets()
-                                .into_iter()
+                            let all = this.host_targets();
+                            let name = all
+                                .iter()
                                 .find(|(_, x)| x.label() == lbl)
-                                .map(|(h, _)| h);
+                                .or_else(|| {
+                                    all.iter()
+                                        .find(|(_, x)| x.host == t.host && x.port == t.port)
+                                })
+                                .map(|(h, _)| h.clone());
                             this.open_host_dialog(name, None, w, cx);
                         }
                         return;
@@ -1796,11 +1868,30 @@ impl Root {
                 t.pane_id = Some(pid.clone());
                 // tab title: the saved host's name (alias), not user@host:port
                 let lbl = t.label();
-                let shown = self
-                    .host_targets()
-                    .into_iter()
+                let all_ht = self.host_targets();
+                let matched_entry = all_ht
+                    .iter()
                     .find(|(_, x)| x.label() == lbl)
-                    .map(|(h, _)| h.name)
+                    .or_else(|| {
+                        all_ht
+                            .iter()
+                            .find(|(_, x)| x.host == t.host && x.port == t.port)
+                    })
+                    .map(|(h, _)| h.clone());
+                if let Some(entry) = matched_entry
+                    .as_ref()
+                    .filter(|h| h.credential_id.as_deref().is_some_and(|s| !s.trim().is_empty()))
+                {
+                    let tpls = ssh_term_proto::credentials::load_templates();
+                    ssh_term_proto::credentials::apply_credentials_to_target(
+                        entry,
+                        &mut t,
+                        &tpls,
+                        ssh::SECRETS.get(),
+                    );
+                }
+                let shown = matched_entry
+                    .map(|h| h.name)
                     .unwrap_or_else(|| t.host.clone());
                 let title = match &t.tmux {
                     Some(n) => format!("{shown} · tmux:{n}"),
@@ -1849,6 +1940,7 @@ impl Root {
             focused: pane,
             name: None,
             task: None,
+            zoomed: None,
         });
         self.active = self.tabs.len() - 1;
         // A new terminal tab comes to the front, but the settings tab stays open behind it.
@@ -2093,7 +2185,7 @@ impl Root {
         let Some((ti, p)) = found else { return };
         self.active = ti;
         self.leave_settings();
-        self.tabs[ti].focused = p.clone();
+        self.tabs[ti].set_focused(p.clone());
         let fh = p.read(cx).focus.clone();
         window.focus(&fh, cx);
         match act {
@@ -2136,7 +2228,7 @@ impl Root {
         if let Some((ti, p)) = found {
             self.active = ti;
             self.leave_settings();
-            self.tabs[ti].focused = p.clone();
+            self.tabs[ti].set_focused(p.clone());
             let fh = p.read(cx).focus.clone();
             window.focus(&fh, cx);
             cx.notify();
@@ -2260,7 +2352,32 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         // no host: both panes show the remote host list
-        let t = target.or_else(|| self.ssh_target_for_tools(cx));
+        let mut t = target.or_else(|| self.ssh_target_for_tools(cx));
+        if let Some(tg) = t.as_mut() {
+            let lbl = tg.label();
+            let matched = self
+                .host_targets()
+                .into_iter()
+                .find(|(_, x)| x.label() == lbl)
+                .or_else(|| {
+                    self.host_targets()
+                        .into_iter()
+                        .find(|(_, x)| x.host == tg.host && x.port == tg.port)
+                })
+                .map(|(h, _)| h);
+            if let Some(entry) = matched
+                .as_ref()
+                .filter(|h| h.credential_id.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            {
+                let tpls = ssh_term_proto::credentials::load_templates();
+                ssh_term_proto::credentials::apply_credentials_to_target(
+                    entry,
+                    tg,
+                    &tpls,
+                    ssh::SECRETS.get(),
+                );
+            }
+        }
         if let Some(t) = &t {
             if self.block_proxy(&Spec::Ssh(t.clone()), true, window, cx) {
                 return;
@@ -2284,6 +2401,7 @@ impl Root {
             focused: pane,
             name: None,
             task: None,
+            zoomed: None,
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();
@@ -2325,6 +2443,7 @@ impl Root {
         let fh = pane.read(cx).focus.clone();
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.layout.split(&target, pane.clone(), dir);
+            tab.zoomed = None;
             tab.focused = pane;
         }
         window.focus(&fh, cx);
@@ -2367,27 +2486,6 @@ impl Root {
             }
         })
         .detach();
-    }
-
-    fn focus_leaf(&mut self, pane: Entity<TermView>, window: &mut Window, cx: &mut Context<Self>) {
-        let found = self.tabs.iter().enumerate().find_map(|(i, tab)| {
-            tab.layout
-                .leaves()
-                .iter()
-                .any(|p| p.entity_id() == pane.entity_id())
-                .then_some(i)
-        });
-        if let Some(i) = found {
-            if Self::tab_module(&self.tabs[i], cx) == activity::Tool::Agents {
-                self.agent_session_open = true;
-            }
-            self.active = i;
-            self.leave_settings();
-            self.tabs[i].focused = pane.clone();
-            let fh = pane.read(cx).focus.clone();
-            window.focus(&fh, cx);
-        }
-        cx.notify();
     }
 
     // ---- broadcast input (P2)
@@ -2616,7 +2714,7 @@ impl Root {
             .collect::<Vec<_>>()
         {
             if v.read(cx).daemon_id.is_none() {
-                self.end_pane(&v, cx);
+                self.end_pane(&v, window, cx);
             }
         }
         self.tabs.clear();
@@ -2677,6 +2775,7 @@ impl Root {
             focused,
             name: None,
             task: None,
+            zoomed: None,
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();
@@ -2948,11 +3047,31 @@ impl Root {
         v.retain(|d| seen.insert(d.clone()));
         v
     }
+    pub(crate) fn toggle_pane_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.focused_pane(window, cx);
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.layout.leaves().len() <= 1 {
+            tab.zoomed = None;
+            return;
+        }
+        let target = focused.unwrap_or_else(|| tab.focused.clone());
+        let focused_id = target.entity_id();
+        tab.focused = target;
+        if tab.zoomed == Some(focused_id) {
+            tab.zoomed = None;
+        } else {
+            tab.zoomed = Some(focused_id);
+        }
+        self.focus_active(window, cx);
+        cx.notify();
+    }
     fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.focused_pane(window, cx) else {
             return;
         };
-        self.end_pane(&target, cx);
+        self.end_pane(&target, window, cx);
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -2960,7 +3079,11 @@ impl Root {
             self.tabs.remove(self.active);
             self.active = self.active.min(self.tabs.len().saturating_sub(1));
         } else {
-            tab.focused = tab.layout.leaves()[0].clone();
+            if tab.zoomed == Some(target.entity_id()) || tab.layout.leaves().len() <= 1 {
+                tab.zoomed = None;
+            }
+            let next = tab.layout.leaves()[0].clone();
+            tab.set_focused(next);
         }
         self.focus_active(window, cx);
         cx.notify();
@@ -2990,6 +3113,7 @@ impl Root {
         let focus = moved.focused.clone();
         if let Some(tab) = self.tabs.get_mut(self.active) {
             if tab.layout.insert_at(&target, moved.layout, dir, before) {
+                tab.zoomed = None;
                 tab.focused = focus;
             }
         }
@@ -3121,16 +3245,38 @@ impl Root {
             .detach();
         }
     }
-    /// A pane is closed by the user: stop its backend (a daemon pane is killed in the daemon too).
-    fn end_pane(&self, v: &Entity<TermView>, cx: &App) {
-        let v = v.read(cx);
+    /// A pane is closed by the user: stop its backend (a daemon pane is killed in the daemon too;
+    /// embedded RDP disconnects & evicts GPU textures; embedded BatchOps cancels active tasks).
+    fn end_pane(&self, v: &Entity<TermView>, window: &mut Window, cx: &mut Context<Self>) {
+        let (daemon_id, session, embed) = {
+            let view = v.read(cx);
+            (
+                #[cfg(unix)]
+                view.daemon_id.clone(),
+                #[cfg(not(unix))]
+                Option::<String>::None,
+                view.session.clone(),
+                view.embed.clone(),
+            )
+        };
         #[cfg(unix)]
-        if let Some(id) = &v.daemon_id {
+        if let Some(id) = &daemon_id {
             let _ =
                 ssh_term_proto::daemon::kill(&ssh_term_proto::daemon::socket_path(&data_dir()), id);
         }
-        if let Some(s) = &v.session {
+        #[cfg(not(unix))]
+        let _ = daemon_id;
+        if let Some(s) = &session {
             s.close();
+        }
+        match embed {
+            Some(termview::Embed::Rdp(rdp)) => {
+                rdp.update(cx, |r, cx| r.teardown_with_window(window, cx));
+            }
+            Some(termview::Embed::BatchOps(batch)) => {
+                batch.update(cx, |b, cx| b.cancel_if_running(cx));
+            }
+            _ => {}
         }
     }
 
@@ -3414,6 +3560,7 @@ impl Root {
                     filter,
                     sort,
                 } => r.mongo_pane(&conn, (database, collection, filter, sort), window, cx),
+                PaneSave::Rdp { host } => r.rdp_pane(&host, window, cx),
             })
             }
             NodeSave::Split {
@@ -3507,6 +3654,7 @@ impl Root {
                 focused,
                 name: l.names.get(i).cloned().flatten(),
                 task,
+                zoomed: None,
             });
         }
         for (mod_id, idx) in &l.active_by_module {
@@ -3842,7 +3990,11 @@ impl Root {
             return;
         }
         if let Some(tab) = self.tabs.get(self.active) {
-            let fh = tab.focused.read(cx).focus.clone();
+            let view = tab.focused.read(cx);
+            let fh = match &view.embed {
+                Some(termview::Embed::Rdp(rdp)) => rdp.read(cx).focus_handle(),
+                _ => view.focus.clone(),
+            };
             window.focus(&fh, cx);
         }
     }
@@ -4216,7 +4368,7 @@ impl Root {
         let extm = self.ext_manager(cx);
         let v = cx.new(|cx| {
             let mut v = SettingsView::new(cat, names, schemes, window, cx);
-            v.ext = Some(extm);
+            v.set_ext(extm, cx);
             v
         });
         self._subs.push(
@@ -4257,6 +4409,12 @@ impl Root {
                         if path == "sidebar.dock_multi" && !config::get().sidebar.dock_multi {
                             this.collapse_docks_to_latest(window, cx);
                         }
+                        if matches!(
+                            path.as_str(),
+                            "sidebar.profile" | "sidebar.disabled_modules" | "import" | "sync"
+                        ) {
+                            this.ensure_active_tool_enabled(window, cx);
+                        }
                         if path == "suggest.clear_history" {
                             for h in this.histories.values() {
                                 h.lock().unwrap().clear();
@@ -4279,7 +4437,21 @@ impl Root {
         let hosts = self
             .host_targets()
             .into_iter()
-            .map(|(e, t)| (e.name.clone(), t.label()))
+            .map(|(e, t)| {
+                let detail = match e.effective_default_connect() {
+                    "rdp" => format!("RDP · {}:{}", e.host, e.effective_rdp_port()),
+                    "winrm" => {
+                        let scheme = if e.winrm_tls.unwrap_or(false) {
+                            "WinRM HTTPS"
+                        } else {
+                            "WinRM"
+                        };
+                        format!("{scheme} · {}:{}", e.host, e.effective_winrm_port())
+                    }
+                    _ => t.label(),
+                };
+                (e.name.clone(), detail)
+            })
             .collect();
         let p = cx.new(|cx| Palette::new(hosts, window, cx));
         self._subs.push(
@@ -4292,11 +4464,20 @@ impl Root {
                         this.close_overlay(window, cx);
                         this.run(*a, window, cx);
                     }
-                    PaletteEvent::Run(Item::Host(i, _, _)) => {
-                        let t = this.host_targets().get(*i).map(|(_, t)| t.clone());
+                    PaletteEvent::Run(Item::Host(i, name, _)) => {
+                        let targets = this.host_targets();
+                        let picked = targets
+                            .iter()
+                            .find(|(e, _)| e.name == *name)
+                            .or_else(|| targets.get(*i))
+                            .cloned();
                         this.close_overlay(window, cx);
-                        if let Some(t) = t {
-                            this.new_tab(Spec::Ssh(t), window, cx);
+                        if let Some((entry, t)) = picked {
+                            match entry.effective_default_connect() {
+                                "rdp" => this.open_rdp_tab(&entry.name, window, cx),
+                                "winrm" => this.open_host_tools_for(&entry.name, window, cx),
+                                _ => this.new_tab(Spec::Ssh(t), window, cx),
+                            }
                         }
                     }
                 },
@@ -4330,6 +4511,13 @@ impl Root {
                 }
                 HostEvent::Close => this.close_overlay(window, cx),
                 HostEvent::OpenProxySettings => this.open_settings(Cat::Proxy, window, cx),
+                HostEvent::OpenCredentialSettings => {
+                    this.open_settings(Cat::Credentials, window, cx)
+                }
+                HostEvent::OpenExtensionsSettings => {
+                    this.close_overlay(window, cx);
+                    this.open_settings(Cat::Extensions, window, cx);
+                }
                 HostEvent::Toast {
                     key,
                     kind,
@@ -4345,7 +4533,329 @@ impl Root {
         cx.notify();
     }
 
+    /// Stop and remove any RDP jump-host tunnels whose listener stopped or SSH connection closed.
+    fn prune_dead_rdp_tunnels(&mut self) {
+        let mut dead = Vec::new();
+        self.rdp_tunnels.retain(|r| {
+            if r.is_conn_alive() {
+                true
+            } else {
+                dead.push(r.clone());
+                false
+            }
+        });
+        if !dead.is_empty() {
+            let rt = self.rt.handle().clone();
+            rt.spawn(async move {
+                for r in dead {
+                    r.stop().await;
+                }
+            });
+        }
+    }
+
+    /// Creates an embedded RDP pane for `host_name` (or a `GoneView` placeholder if deleted).
+    pub(crate) fn rdp_pane(
+        &mut self,
+        host_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TermView> {
+        let s = config::get();
+        let Some(entry) = s.all_hosts().into_iter().find(|h| h.name == host_name) else {
+            return self.gone_pane(
+                format!("RDP · {host_name}"),
+                Some(ssh_term_proto::session_store::PaneSave::Rdp {
+                    host: host_name.to_string(),
+                }),
+                window,
+                cx,
+            );
+        };
+        let rt = self.rt.handle().clone();
+        let prompts = self.prompts.clone();
+        let view = cx.new(|cx| rdp_view::RdpView::new(entry, rt, prompts, cx));
+        self._subs.push(cx.subscribe_in(
+            &view,
+            window,
+            |this, _, ev: &rdp_view::RdpEvent, w, cx| match ev {
+                rdp_view::RdpEvent::OpenExtensionSettings => {
+                    this.open_settings(Cat::Extensions, w, cx);
+                }
+                rdp_view::RdpEvent::LaunchExternal(name) => {
+                    this.launch_rdp_host(name, cx);
+                }
+                rdp_view::RdpEvent::Toast(kind, msg) => {
+                    this.toast_kind(*kind, msg.clone(), cx);
+                }
+            },
+        ));
+        self.embed_pane(termview::Embed::Rdp(view), window, cx)
+    }
+
+    /// Opens (or activates) an embedded RDP tab for the named host.
+    pub(crate) fn open_rdp_tab(
+        &mut self,
+        host_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(i) = self.tabs.iter().position(|t| {
+            matches!(
+                &t.layout.leaves()[0].read(cx).embed,
+                Some(termview::Embed::Rdp(v)) if v.read(cx).host_name == host_name
+            )
+        }) {
+            self.active = i;
+            self.tool = activity::Tool::Hosts;
+            self.leave_settings();
+            self.overlay = Overlay::None;
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        let pane = self.rdp_pane(host_name, window, cx);
+        self.tool = activity::Tool::Hosts;
+        self.push_pane(pane, window, cx);
+    }
+
+    /// Opens (or activates) the Multi-Host Batch Execution & Fleet Health-Check workbench tab.
+    pub(crate) fn open_batch_ops_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.tabs.iter().position(|t| {
+            matches!(
+                &t.layout.leaves()[0].read(cx).embed,
+                Some(termview::Embed::BatchOps(_))
+            )
+        }) {
+            self.active = i;
+            self.tool = activity::Tool::Hosts;
+            self.leave_settings();
+            self.overlay = Overlay::None;
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        let rt = self.rt.handle().clone();
+        let prompts = self.prompts.clone();
+        let view = cx.new(|cx| batch_view::BatchView::new(rt, prompts, window, cx));
+        self._subs.push(cx.subscribe(
+            &view,
+            |this, _, ev: &batch_view::BatchEvent, cx| match ev {
+                batch_view::BatchEvent::Toast(kind, msg) => {
+                    this.toast_kind(*kind, msg.clone(), cx);
+                }
+            },
+        ));
+        let pane = self.embed_pane(termview::Embed::BatchOps(view), window, cx);
+        self.tool = activity::Tool::Hosts;
+        self.push_pane(pane, window, cx);
+    }
+
+    /// Launch an external RDP client for the named host, opening an ephemeral SSH `-L` tunnel
+    /// through the host's jump host / bastion first when configured.
+    pub(crate) fn launch_rdp_host(&mut self, name: &str, cx: &mut Context<Self>) {
+        use ssh_term_proto::forward::State as FwdState;
+        use ssh_term_proto::rdp_launch::{self, RdpTarget};
+
+        let s = config::get();
+        let all = s.all_hosts();
+        let Some(entry) = all.iter().find(|h| h.name == name).cloned() else {
+            return;
+        };
+        if rdp_launch::detect_client().is_none() {
+            self.toast_kind(ToastKind::Error, t("rdp.no_client"), cx);
+            return;
+        }
+        let mut rdp_target = RdpTarget::from_host(&entry);
+        if entry
+            .credential_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            let tpls = ssh_term_proto::credentials::load_templates();
+            let resolved = ssh_term_proto::credentials::resolve_host_credentials(
+                &entry,
+                &tpls,
+                ssh::SECRETS.get(),
+            );
+            if rdp_target.username.is_none() {
+                if let Some(u) = resolved.username {
+                    rdp_target = rdp_target.with_username(u);
+                }
+            }
+            if rdp_target.domain.is_none() {
+                if let Some(d) = resolved.domain {
+                    rdp_target = rdp_target.with_domain(d);
+                }
+            }
+        }
+        let ssh_target = hosts::resolve(&entry, &s.known_hosts_path(), &all, &s.ssh_opts());
+        let host_name = entry.name.clone();
+
+        if let Some(jump_target) = ssh_target.jump.as_deref().cloned() {
+            self.prune_dead_rdp_tunnels();
+            let jump_label = jump_target.label();
+            let dest_host = rdp_target.host.trim().to_string();
+            let dest_port = rdp_target.effective_port();
+            if let Some(existing_port) = self.rdp_tunnels.iter().find_map(|r| {
+                if r.is_conn_alive()
+                    && r.spec.host == jump_label
+                    && r.spec.dest_host == dest_host
+                    && r.spec.dest_port == dest_port
+                {
+                    if let FwdState::Running { port } = r.state() {
+                        return Some(port);
+                    }
+                }
+                None
+            }) {
+                let tunneled = rdp_target.with_tunnel_port(existing_port);
+                let endpoint = tunneled.effective_endpoint();
+                let task = cx
+                    .background_executor()
+                    .spawn(async move { rdp_launch::launch(&tunneled) });
+                cx.spawn(async move |this, cx| {
+                    let res = task.await;
+                    let _ = this.update(cx, |this, cx| match res {
+                        Ok(cmd) => {
+                            this.log(
+                                "rdp.launch",
+                                format!(
+                                    "host={host_name} tunnel={endpoint} client={}",
+                                    cmd.client.display_name()
+                                ),
+                            );
+                            this.toast_kind(
+                                ToastKind::Success,
+                                tf(
+                                    "rdp.launched_tunnel",
+                                    &[
+                                        ("client", &cmd.client.display_name()),
+                                        ("endpoint", &endpoint),
+                                    ],
+                                ),
+                                cx,
+                            );
+                        }
+                        Err(e) => this.toast_kind(
+                            ToastKind::Error,
+                            tf("rdp.launch_failed", &[("e", &format!("{e:#}"))]),
+                            cx,
+                        ),
+                    });
+                })
+                .detach();
+                return;
+            }
+
+            self.toast_kind(
+                ToastKind::Info,
+                tf("rdp.tunneling", &[("host", &host_name), ("jump", &jump_label)]),
+                cx,
+            );
+            let rt = self.rt.handle().clone();
+            let prompts = self.prompts.clone();
+            let (tx, rx) = flume::bounded(1);
+            rt.spawn(async move {
+                let res: anyhow::Result<(
+                    Arc<ssh_term_proto::forward::Running>,
+                    rdp_launch::LaunchCommand,
+                    RdpTarget,
+                )> = async move {
+                    let (conn, _) = ssh::connect_shared(&jump_target, &prompts).await?;
+                    let (running, tunneled) = rdp_launch::start_tunnel(conn, &rdp_target).await?;
+                    let cmd = match rdp_launch::launch(&tunneled) {
+                        Ok(cmd) => cmd,
+                        Err(e) => {
+                            running.stop().await;
+                            return Err(e);
+                        }
+                    };
+                    Ok((running, cmd, tunneled))
+                }
+                .await;
+                let _ = tx.send(res);
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(res) = rx.recv_async().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok((running, cmd, tunneled)) => {
+                        this.prune_dead_rdp_tunnels();
+                        this.rdp_tunnels.push(running);
+                        let endpoint = tunneled.effective_endpoint();
+                        this.log(
+                            "rdp.launch",
+                            format!(
+                                "host={host_name} tunnel={endpoint} client={}",
+                                cmd.client.display_name()
+                            ),
+                        );
+                        this.toast_kind(
+                            ToastKind::Success,
+                            tf(
+                                "rdp.launched_tunnel",
+                                &[
+                                    ("client", &cmd.client.display_name()),
+                                    ("endpoint", &endpoint),
+                                ],
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(e) => this.toast_kind(
+                        ToastKind::Error,
+                        tf("rdp.launch_failed", &[("e", &format!("{e:#}"))]),
+                        cx,
+                    ),
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let endpoint = rdp_target.effective_endpoint();
+        let task = cx
+            .background_executor()
+            .spawn(async move { rdp_launch::launch(&rdp_target) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(cmd) => {
+                    this.log(
+                        "rdp.launch",
+                        format!(
+                            "host={host_name} endpoint={endpoint} client={}",
+                            cmd.client.display_name()
+                        ),
+                    );
+                    this.toast_kind(
+                        ToastKind::Success,
+                        tf(
+                            "rdp.launched",
+                            &[
+                                ("client", &cmd.client.display_name()),
+                                ("endpoint", &endpoint),
+                            ],
+                        ),
+                        cx,
+                    );
+                }
+                Err(e) => this.toast_kind(
+                    ToastKind::Error,
+                    tf("rdp.launch_failed", &[("e", &format!("{e:#}"))]),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
     fn run(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if !a.shown() {
+            return;
+        }
         // a module showing its empty state has no tab of its own: tab / pane actions must not
         // reach the hidden tab of another module
         if matches!(
@@ -4353,6 +4863,12 @@ impl Root {
             Action::SplitAuto
                 | Action::SplitRight
                 | Action::SplitDown
+                | Action::TogglePaneZoom
+                | Action::ClearScrollback
+                | Action::JumpPrevCommand
+                | Action::JumpNextCommand
+                | Action::CopyLastOutput
+                | Action::QuickSelect
                 | Action::ClosePane
                 | Action::ToggleBroadcast
                 | Action::ToggleRecording
@@ -4373,6 +4889,48 @@ impl Root {
             Action::SplitAuto => self.split(None, window, cx),
             Action::SplitRight => self.split(Some(Dir::Vertical), window, cx),
             Action::SplitDown => self.split(Some(Dir::Horizontal), window, cx),
+            Action::TogglePaneZoom => {
+                if !self.settings_active() {
+                    self.toggle_pane_zoom(window, cx);
+                }
+            }
+            Action::ClearScrollback => {
+                if !self.settings_active() {
+                    if let Some(v) = self.focused_pane(window, cx) {
+                        v.update(cx, |v, cx| v.clear_scrollback(cx));
+                    }
+                    self.focus_active(window, cx);
+                }
+            }
+            Action::JumpPrevCommand => {
+                if !self.settings_active() {
+                    if let Some(v) = self.focused_pane(window, cx) {
+                        v.update(cx, |v, cx| v.jump_command(true, cx));
+                    }
+                }
+            }
+            Action::JumpNextCommand => {
+                if !self.settings_active() {
+                    if let Some(v) = self.focused_pane(window, cx) {
+                        v.update(cx, |v, cx| v.jump_command(false, cx));
+                    }
+                }
+            }
+            Action::CopyLastOutput => {
+                if !self.settings_active() {
+                    if let Some(v) = self.focused_pane(window, cx) {
+                        v.update(cx, |v, cx| v.copy_last_output(cx));
+                    }
+                }
+            }
+            Action::QuickSelect => {
+                if !self.settings_active() {
+                    if let Some(v) = self.focused_pane(window, cx) {
+                        v.update(cx, |v, cx| v.toggle_quick_select(cx));
+                    }
+                    self.focus_active(window, cx);
+                }
+            }
             Action::ClosePane => {
                 if self.settings_active() {
                     self.close_settings(window, cx);
@@ -4411,6 +4969,7 @@ impl Root {
             Action::ModeAuto => self.set_mode(Mode::Auto, cx),
             Action::OpenSftp => self.open_sftp_tab(None, None, None, window, cx),
             Action::OpenHostTools => self.toggle_host_dock(window, cx),
+            Action::BatchOps => self.open_batch_ops_tab(window, cx),
             Action::OpenPortForward => {
                 let tg = self.ssh_target_for_tools(cx);
                 self.open_ports_tab(tg, window, cx);
@@ -4720,11 +5279,23 @@ impl Root {
                             ),
                     );
                 }
-                if !cx.has_active_drag() && !p.read(cx).embedded() {
-                    if self
+                if !cx.has_active_drag() {
+                    let embedded = p.read(cx).embedded();
+                    let pane_count = self
                         .tabs
                         .get(tab)
-                        .is_some_and(|t| t.layout.leaves().len() > 1 && t.focused.entity_id() == p.entity_id())
+                        .map(|t| t.layout.leaves().len())
+                        .unwrap_or(0);
+                    let is_zoomed = self
+                        .tabs
+                        .get(tab)
+                        .and_then(|t| t.zoomed_pane())
+                        .is_some_and(|zp| zp.entity_id() == p.entity_id());
+                    if !embedded
+                        && self
+                            .tabs
+                            .get(tab)
+                            .is_some_and(|t| pane_count > 1 && t.focused.entity_id() == p.entity_id())
                     {
                         d = d.child(
                             div()
@@ -4737,8 +5308,16 @@ impl Root {
                                 .border_color(c(th.accent).opacity(0.32)),
                         );
                     }
-                    if config::get().pane_actions_visible() {
-                        d = d.child(self.pane_header(p, pg, cx));
+                    let show_actions = !embedded && config::get().pane_actions_visible();
+                    if show_actions || is_zoomed {
+                        d = d.child(self.pane_header(
+                            p,
+                            pg,
+                            pane_count,
+                            is_zoomed,
+                            show_actions,
+                            cx,
+                        ));
                     }
                 }
                 if cx.has_active_drag() && self.tabs.len() > 1 {
@@ -4912,7 +5491,14 @@ impl Render for Root {
         let lang = ssh_term_proto::i18n::current() as u8;
         if self.lang_seen != lang {
             self.lang_seen = lang;
-            ssh_term_proto::ext::reload();
+            let bg = cx
+                .background_executor()
+                .spawn(async move { ssh_term_proto::ext::reload() });
+            cx.spawn(async move |this, cx| {
+                bg.await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
             self.host_search.update(cx, |s, cx| {
                 s.set_placeholder(t("ui.search_hosts"), window, cx)
             });
@@ -5269,6 +5855,10 @@ impl Render for Root {
                                 IconName::Beer
                             } else if matches!(v.embed, Some(termview::Embed::Port(_))) {
                                 IconName::ArrowLeftRight
+                            } else if matches!(v.embed, Some(termview::Embed::Rdp(_))) {
+                                IconName::Monitor
+                            } else if matches!(v.embed, Some(termview::Embed::BatchOps(_))) {
+                                IconName::ListChecks
                             } else if v.embed.is_some() {
                                 IconName::Container
                             } else if v.db.is_some() {
@@ -5782,7 +6372,12 @@ impl Render for Root {
         let workspace = if settings_on {
             settings_tab.unwrap().0.into_any_element()
         } else if self.active_in_ws(cx) {
-            self.render_node(self.active, &self.tabs[self.active].layout, vec![], &th, cx)
+            let tab = &self.tabs[self.active];
+            if let Some(zp) = tab.zoomed_pane() {
+                self.render_node(self.active, &Node::Leaf(zp), vec![], &th, cx)
+            } else {
+                self.render_node(self.active, &tab.layout, vec![], &th, cx)
+            }
         } else {
             self.ws_empty(cx)
         };
@@ -6226,7 +6821,25 @@ impl Render for Root {
                 if bare_tab
                     && matches!(this.overlay, Overlay::None)
                     && this.sb_modal.is_none()
+                    && this.agent_hub.new_task.is_none()
                 {
+                    if let Some(rdp) = this.tabs.get(this.active).and_then(|t| {
+                        t.layout.leaves().into_iter().find_map(|p| {
+                            if let Some(termview::Embed::Rdp(r)) = &p.read(cx).embed {
+                                if r.read(cx).focus_handle().is_focused(w)
+                                    || p.read(cx).focus.is_focused(w)
+                                {
+                                    return Some(r.clone());
+                                }
+                            }
+                            None
+                        })
+                    }) {
+                        rdp.update(cx, |v, cx| v.handle_key_down(ev, w, cx));
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if let Some(p) = this.tabs.get(this.active).and_then(|t| {
                         t.layout
                             .leaves()
@@ -6238,6 +6851,22 @@ impl Render for Root {
                         cx.stop_propagation();
                         return;
                     }
+                }
+                if this.agent_hub.new_task.is_some()
+                    && k.key == "enter"
+                    && !k.modifiers.alt
+                    && !k.modifiers.shift
+                    && ((cfg!(target_os = "macos")
+                        && k.modifiers.platform
+                        && !k.modifiers.control)
+                        || (!cfg!(target_os = "macos")
+                            && k.modifiers.control
+                            && !k.modifiers.platform))
+                {
+                    this.submit_new_task(w, cx);
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    return;
                 }
                 if ev.keystroke.key == "escape" {
                     let closed_agent_menu = std::mem::take(&mut this.agent_hub.agent_menu);
@@ -6255,6 +6884,7 @@ impl Render for Root {
                         || this.sb_menu.take().is_some()
                         || this.lib_menu.take().is_some()
                         || this.dbp.menu.take().is_some()
+                        || this.toolsp.menu.take().is_some()
                         || this.dbp.new_db.take().is_some()
                         || this.sb_modal.take().is_some()
                         || this.modal.take().is_some()
@@ -6274,6 +6904,12 @@ impl Render for Root {
                         cx.notify();
                         cx.stop_propagation();
                         return;
+                    }
+                    if let Overlay::Host(dlg) = &this.overlay {
+                        if dlg.update(cx, |d, cx| d.dismiss_open_menu(cx)) {
+                            cx.stop_propagation();
+                            return;
+                        }
                     }
                     if !matches!(this.overlay, Overlay::None | Overlay::Palette(_)) {
                         this.close_overlay(w, cx);
@@ -6976,6 +7612,9 @@ impl Render for Root {
         for el in self.render_agent_overlays(cx) {
             root = root.child(el);
         }
+        if let Some(el) = self.render_tools_menu(cx) {
+            root = root.child(el);
+        }
         if let (Some(m), None) = (update_ui::offered(), update_ui::prompt()) {
             if !update_ui::offer_minimized() {
                 root = root.child(self.update_offer_el(m, window, cx));
@@ -7419,6 +8058,7 @@ fn open_main(
                     settings: None,
                     drag_div: None,
                     port_view: None,
+                    rdp_tunnels: vec![],
                     quit_confirm: false,
                     modal: None,
                     quit_ok: false,
@@ -7699,6 +8339,59 @@ fn open_main(
                     })
                     .detach();
                 }
+                // optional startup E2EE sync (sync.auto_sync_on_start); non-blocking background task
+                {
+                    let sync_cfg = config::get();
+                    let sync_kind = sync_cfg.sync.kind.trim().to_ascii_lowercase();
+                    if !secondary()
+                        && sync_cfg.sync.auto_sync_on_start
+                        && !sync_kind.is_empty()
+                        && sync_kind != "off"
+                        && std::env::var_os("SHELLAX_NO_AUTO_SYNC").is_none()
+                    {
+                        cx.spawn(async move |this, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    migration::sync_now(
+                                        &sync_cfg,
+                                        None,
+                                        config::ConflictPolicy::MergeKeepLocal,
+                                    )
+                                })
+                                .await;
+                            let _ = this.update(cx, |r, cx| match res {
+                                Ok(report) => {
+                                    if report.pulled {
+                                        r.refresh_all(cx);
+                                        r.toast_kind(
+                                            ToastKind::Success,
+                                            tf(
+                                                "mig.auto_sync_pulled_toast",
+                                                &[
+                                                    ("add", &report.hosts_added),
+                                                    ("upd", &report.hosts_updated),
+                                                ],
+                                            ),
+                                            cx,
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    r.toast_kind(
+                                        ToastKind::Error,
+                                        tf(
+                                            "mig.auto_sync_err_toast",
+                                            &[("e", &format!("{e:#}"))],
+                                        ),
+                                        cx,
+                                    );
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
                 // local policy service for external agents' hooks
                 let (ap_tx, ap_rx) = flume::unbounded::<ssh_term_proto::policy_server::Approval>();
                 let ctx: ssh_term_proto::policy_server::CtxFn =
@@ -7887,6 +8580,30 @@ fn open_main(
                     }
                 })
                 .detach();
+                // Check for pending extensions written by Windows Base NSIS installer on first run
+                // (single source of truth; loads live installed list together so bundled packs are skipped).
+                if !secondary() {
+                    let pending_task = cx.background_executor().spawn(async move {
+                        let ids = ssh_term_proto::ext::take_pending_extensions();
+                        if ids.is_empty() {
+                            return None;
+                        }
+                        let installed = ssh_term_proto::ext::list_installed();
+                        Some((ids, installed))
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let Some((ids, installed)) = pending_task.await else {
+                            return;
+                        };
+                        let _ = this.update(cx, |r, cx| {
+                            let extm = r.ext_manager(cx);
+                            extm.update(cx, |m, cx| {
+                                m.enqueue_pending_with_installed(ids, installed, cx)
+                            });
+                        });
+                    })
+                    .detach();
+                }
                 // system tray: running-agent count + show / new terminal / quit (Linux SNI)
                 #[cfg(target_os = "linux")]
                 if !secondary()
@@ -8041,6 +8758,7 @@ fn open_main(
                         focused: l,
                         name: None,
                         task: None,
+                        zoomed: None,
                     });
                     window.focus(&fh, cx);
                 }
@@ -8108,9 +8826,14 @@ fn open_setup(
                     window.set_client_inset(px(0.));
                 }
                 let font_search = cx.new(|cx| gpui_component::input::InputState::new(window, cx));
-                let view = cx.new(|_cx| {
-                    let setup =
-                        setup_view::SetupView::new(setup_themes, &installed_fonts, font_search);
+                let view = cx.new(|cx| {
+                    let setup = setup_view::SetupView::new(
+                        setup_themes,
+                        &installed_fonts,
+                        font_search,
+                        window,
+                        cx,
+                    );
                     // Paint with the suggested language before the first frame, so a Chinese Windows
                     // does not flash the English page and then switch.
                     ssh_term_proto::i18n::set_language(setup.language());

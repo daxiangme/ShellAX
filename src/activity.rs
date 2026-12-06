@@ -30,8 +30,8 @@ pub enum Tool {
 }
 
 impl Tool {
-    /// 左侧模块栏。Agent 紧跟在主机/终端之后；Homebrew 只在 macOS 上出现。
-    pub fn strip() -> Vec<Tool> {
+    /// All modules supported on the current platform (Homebrew is macOS-only).
+    pub fn all_platform() -> Vec<Tool> {
         let mut v = vec![
             Tool::Hosts,
             Tool::Agents,
@@ -46,6 +46,24 @@ impl Tool {
         v.push(Tool::Ports);
         v.push(Tool::Tools);
         v
+    }
+    /// Filtered module strip for a given sidebar configuration.
+    pub fn strip_for(sb: &config::Sidebar) -> Vec<Tool> {
+        Self::all_platform()
+            .into_iter()
+            .filter(|t| sb.is_module_enabled(t.id()))
+            .collect()
+    }
+    /// 左侧模块栏。Agent 紧跟在主机/终端之后；Homebrew 只在 macOS 上出现，且按配置过滤已停用模块。
+    pub fn strip() -> Vec<Tool> {
+        Self::strip_for(&config::get().sidebar)
+    }
+    /// Whether this module is supported on this OS and currently enabled in settings.
+    pub fn is_enabled(self) -> bool {
+        if self == Tool::Brew && !cfg!(target_os = "macos") {
+            return false;
+        }
+        config::get().sidebar.is_module_enabled(self.id())
     }
     pub fn id(self) -> &'static str {
         match self {
@@ -316,6 +334,9 @@ impl Render for BottomResize {
 impl Root {
     /// Activity-strip click / Alt+N: switch module; on the active one, collapse or reopen its window.
     pub(crate) fn select_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        if !tool.is_enabled() {
+            return;
+        }
         if tool == self.tool {
             self.toggle_sidebar(cx);
         } else {
@@ -641,11 +662,13 @@ impl Root {
         if active_n > 0 {
             let pv_stop = pv.clone();
             actions.push(
-                ui::icon_button(
+                ui::icon_button_state(
                     "pf-sb-stop-all",
                     IconName::Square,
                     ui::IconBtn::Sm,
                     t("ux.pf_stop_all"),
+                    false,
+                    true,
                 )
                 .on_click(cx.listener(move |_, _, _, cx| {
                     pv_stop.update(cx, |v, cx| v.stop_all(cx));
@@ -1189,5 +1212,24 @@ mod tests {
         assert_eq!(ag.default_dock, Some("agent-hist-dock"));
         assert!(ag.rail.contains(&DockCard::AgentHistory));
         assert!(!ag.rail.contains(&DockCard::History));
+    }
+
+    #[test]
+    fn strip_for_respects_profiles_and_keeps_core_modules() {
+        let mut sb = config::Sidebar::default();
+        sb.apply_profile(config::AppProfile::Ops);
+        let ops_ids: Vec<_> = Tool::strip_for(&sb).into_iter().map(|t| t.id()).collect();
+        assert_eq!(ops_ids, vec!["hosts", "sftp", "ports", "tools"]);
+
+        sb.set_module_enabled("docker", true);
+        let custom_ids: Vec<_> = Tool::strip_for(&sb).into_iter().map(|t| t.id()).collect();
+        assert_eq!(custom_ids, vec!["hosts", "sftp", "docker", "ports", "tools"]);
+
+        sb.apply_profile(config::AppProfile::Full);
+        let full_ids: Vec<_> = Tool::strip_for(&sb).into_iter().map(|t| t.id()).collect();
+        assert!(full_ids.contains(&"agents"));
+        assert!(full_ids.contains(&"database"));
+        assert!(full_ids.contains(&"redis"));
+        assert!(full_ids.contains(&"docker"));
     }
 }

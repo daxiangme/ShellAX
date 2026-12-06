@@ -616,6 +616,68 @@ pub fn button_sm(
     button_base(id, label, kind, H_COMPACT, SP_2, fs_small(), true)
 }
 
+/// 禁用态紧凑按钮。
+pub fn button_sm_disabled(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: u8,
+) -> Stateful<Div> {
+    button_base(id, label, kind, H_COMPACT, SP_2, fs_small(), false)
+}
+
+/// 统一下拉触发按钮：高 28、圆角 6、统一控件边框与悬停态、右置展开/收起箭头。
+pub fn select_trigger(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    open: bool,
+    placeholder: bool,
+) -> Stateful<Div> {
+    let th = cur();
+    div()
+        .id(id)
+        .w_full()
+        .h(px(H_DEFAULT))
+        .px(px(INPUT_PX))
+        .rounded(px(R_MD))
+        .bg(c(th.surface0))
+        .border_1()
+        .border_color(if open {
+            c(th.accent)
+        } else {
+            crate::theme::control_border()
+        })
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SP_2))
+        .cursor_pointer()
+        .hover(|s| s.bg(hover_bg()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_size(px(fs_body()))
+                .text_color(if placeholder {
+                    c(th.overlay1)
+                } else {
+                    c(th.text)
+                })
+                .child(label.into()),
+        )
+        .child(icon(
+            if open {
+                IconName::ChevronUp
+            } else {
+                IconName::ChevronDown
+            },
+            IC_XS,
+            c(th.overlay1),
+        ))
+}
+
 fn button_base(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,

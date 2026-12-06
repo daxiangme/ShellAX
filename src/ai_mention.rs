@@ -29,6 +29,7 @@ pub enum MentionPick {
 #[derive(Clone)]
 pub struct MentionMenu {
     pub at: usize,
+    #[allow(dead_code)]
     pub query: String,
     pub items: Vec<MentionPick>,
     pub sel: usize,

@@ -232,7 +232,7 @@ impl Root {
             self.agent_session_open = true;
         }
         self.active = ti;
-        self.tabs[ti].focused = pane.clone();
+        self.tabs[ti].set_focused(pane.clone());
         self.leave_settings();
         self.overlay = crate::Overlay::None;
         if module == crate::activity::Tool::Agents {

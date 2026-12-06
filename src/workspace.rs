@@ -38,6 +38,7 @@ pub(crate) fn pane_module(v: &TermView, cx: &App) -> Tool {
         Some(Embed::Tool(_)) => Tool::Tools,
         Some(Embed::Brew(_)) => Tool::Brew,
         Some(Embed::Port(_)) => Tool::Ports,
+        Some(Embed::Rdp(_) | Embed::BatchOps(_)) => Tool::Hosts,
         None => Tool::Hosts,
     }
 }
@@ -70,6 +71,11 @@ impl Root {
     /// Called every frame: when code made another tab active (opened a DB tab from the tree, a
     /// container shell, a restored layout …) its module comes to the front.
     pub(crate) fn sync_workspace(&mut self, cx: &mut Context<Self>) {
+        if !self.tool.is_enabled() {
+            self.tool = Tool::Hosts;
+            let _ = config::update(|s| s.sidebar.tool = "hosts".into());
+            self.ws_seen = None;
+        }
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
@@ -98,7 +104,7 @@ impl Root {
             }
             Some(k) if k != key => {
                 self.ws_seen = Some(key);
-                if m != self.tool.workspace() {
+                if m != self.tool.workspace() && m.is_enabled() {
                     self.tool = m;
                     let _ = config::update(|s| s.sidebar.tool = m.id().into());
                 }
@@ -109,6 +115,36 @@ impl Root {
             self.ws_last.insert(m.id(), key);
         }
         self.wake_active_agent_tab_if_needed(cx);
+    }
+
+    /// If the currently active module was disabled in Settings, safely switch back to `Tool::Hosts`
+    /// without kicking the user out of the Settings tab if Settings is open.
+    pub(crate) fn ensure_active_tool_enabled(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tool.is_enabled() {
+            return;
+        }
+        self.tool = Tool::Hosts;
+        let _ = config::update(|s| s.sidebar.tool = "hosts".into());
+        if self.settings_active() {
+            let mine = self.ws_tabs(cx);
+            let last = self.ws_last.get("hosts").copied();
+            if let Some(i) = mine
+                .iter()
+                .copied()
+                .find(|&i| Some(Self::tab_key(&self.tabs[i])) == last)
+                .or(mine.last().copied())
+            {
+                self.active = i;
+            }
+            self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
+            cx.notify();
+        } else {
+            self.show_module(window, cx);
+        }
     }
 
     /// The module changed: show its last active tab (or its empty state).

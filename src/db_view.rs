@@ -1464,7 +1464,7 @@ impl DbView {
                 });
                 let inp = inp.clone();
                 let sub = cx.subscribe_in(&st, window, move |_, _, ev: &TimeFieldEvent, w, cx| {
-                    let TimeFieldEvent::Change(t) = ev else { return };
+                    let TimeFieldEvent::Change(t) = ev;
                     let v = t.format("%H:%M:%S").to_string();
                     inp.update(cx, |s, cx| s.set_value(v, w, cx));
                 });

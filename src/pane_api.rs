@@ -103,10 +103,11 @@ fn send_prompt_when_agent_ready(
                 .await;
         }
         while start.elapsed() < Duration::from_secs(30) {
-            let (st, sess) = pane.update(cx, |v, _| {
+            let (st, sess, bracketed) = pane.update(cx, |v, _| {
                 let st = v.agent.map(|(_, s)| s);
                 let sess = v.session.clone();
-                (st, sess)
+                let bracketed = v.bracketed_paste_enabled();
+                (st, sess, bracketed)
             });
             let Some(sess) = sess else {
                 let _ = reply.send(Err("pane closed".into()));
@@ -115,7 +116,12 @@ fn send_prompt_when_agent_ready(
             if matches!(st, Some(AgentState::Idle | AgentState::Done)) {
                 let clean = prompt.trim();
                 if !clean.is_empty() {
-                    sess.write(clean.as_bytes().to_vec());
+                    let payload = if clean.contains(['\n', '\r']) && bracketed {
+                        crate::termview::paste_bytes(clean, true)
+                    } else {
+                        clean.as_bytes().to_vec()
+                    };
+                    sess.write(payload);
                     cx.background_executor()
                         .timer(Duration::from_millis(120))
                         .await;
@@ -172,7 +178,7 @@ impl Root {
             return false;
         };
         let closed_mod = Self::tab_module(&self.tabs[ti], cx);
-        self.end_pane(target, cx);
+        self.end_pane(target, window, cx);
         if !self.tabs[ti].layout.remove(target) {
             self.tabs.remove(ti);
             if self.active >= self.tabs.len() {
@@ -180,7 +186,12 @@ impl Root {
             }
             self.after_close(closed_mod, ti, cx);
         } else {
-            self.tabs[ti].focused = self.tabs[ti].layout.leaves()[0].clone();
+            let tab = &mut self.tabs[ti];
+            if tab.zoomed == Some(target.entity_id()) || tab.layout.leaves().len() <= 1 {
+                tab.zoomed = None;
+            }
+            let next = tab.layout.leaves()[0].clone();
+            tab.set_focused(next);
         }
         self.focus_active(window, cx);
         cx.notify();
@@ -304,6 +315,7 @@ impl Root {
                 });
                 if let Some(tab) = self.tabs.get_mut(ti) {
                     tab.layout.split(&target, pane.clone(), dir);
+                    tab.zoomed = None;
                     if focus {
                         tab.focused = pane.clone();
                         self.active = ti;
@@ -450,6 +462,7 @@ impl Root {
                         focused: pane.clone(),
                         name: tab_name,
                         task: task_meta,
+                        zoomed: None,
                     });
                 }
                 send_when_shell_ready(pane.clone(), cli, cx);

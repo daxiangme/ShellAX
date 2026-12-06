@@ -927,7 +927,12 @@ impl DockView {
             if let Some(p) = &project {
                 hrow = hrow.child(div().flex_1());
                 if self.compose_busy.as_deref() == Some(p.as_str()) {
-                    hrow = hrow.child(icon(IconName::LoaderCircle, ui::IC_XS, c(th.accent)));
+                    hrow = hrow.child(ui::spinning_icon(
+                        ("dk-comp-spin", n),
+                        IconName::LoaderCircle,
+                        ui::IC_XS,
+                        c(th.accent),
+                    ));
                 }
                 let (wd, files) = (
                     cs.iter().find_map(|c| c.workdir.clone()),

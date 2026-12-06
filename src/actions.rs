@@ -11,6 +11,12 @@ pub enum Action {
     SplitAuto,
     SplitRight,
     SplitDown,
+    TogglePaneZoom,
+    ClearScrollback,
+    JumpPrevCommand,
+    JumpNextCommand,
+    CopyLastOutput,
+    QuickSelect,
     ClosePane,
     NextTab,
     PrevTab,
@@ -23,6 +29,7 @@ pub enum Action {
     OpenSftp,
     OpenPortForward,
     OpenHostTools,
+    BatchOps,
     OpenSnippets,
     OpenHistory,
     OpenDirectory,
@@ -85,6 +92,12 @@ impl Action {
         Action::SplitAuto,
         Action::SplitRight,
         Action::SplitDown,
+        Action::TogglePaneZoom,
+        Action::ClearScrollback,
+        Action::JumpPrevCommand,
+        Action::JumpNextCommand,
+        Action::CopyLastOutput,
+        Action::QuickSelect,
         Action::ClosePane,
         Action::NextTab,
         Action::PrevTab,
@@ -103,6 +116,7 @@ impl Action {
         Action::OpenSftp,
         Action::OpenPortForward,
         Action::OpenHostTools,
+        Action::BatchOps,
         Action::OpenSnippets,
         Action::OpenHistory,
         Action::OpenDirectory,
@@ -194,6 +208,48 @@ impl Action {
                 "",
                 I::LayoutGrid,
             ),
+            Action::TogglePaneZoom => i(
+                "toggle_pane_zoom",
+                t("ui.toggle_pane_zoom"),
+                t("ui.terminal"),
+                "ctrl-shift-enter",
+                I::Maximize2,
+            ),
+            Action::ClearScrollback => i(
+                "clear_scrollback",
+                t("ui.clear_scrollback"),
+                t("ui.terminal"),
+                "ctrl-shift-k",
+                I::Eraser,
+            ),
+            Action::JumpPrevCommand => i(
+                "jump_prev_cmd",
+                t("ui.jump_prev_cmd"),
+                t("ui.terminal"),
+                "ctrl-shift-up",
+                I::ChevronUp,
+            ),
+            Action::JumpNextCommand => i(
+                "jump_next_cmd",
+                t("ui.jump_next_cmd"),
+                t("ui.terminal"),
+                "ctrl-shift-down",
+                I::ChevronDown,
+            ),
+            Action::CopyLastOutput => i(
+                "copy_last_output",
+                t("ui.copy_last_output"),
+                t("ui.terminal"),
+                "ctrl-shift-y",
+                I::ClipboardCopy,
+            ),
+            Action::QuickSelect => i(
+                "quick_select",
+                t("ui.quick_select"),
+                t("ui.terminal"),
+                "ctrl-shift-h",
+                I::Zap,
+            ),
             Action::ClosePane => i(
                 "close_pane",
                 t("ui.close_current_pane"),
@@ -264,6 +320,13 @@ impl Action {
                 t("ui.tools"),
                 "",
                 I::Monitor,
+            ),
+            Action::BatchOps => i(
+                "batch_ops",
+                t("batch.title"),
+                t("ui.host"),
+                "",
+                I::ListChecks,
             ),
             Action::OpenSnippets => i(
                 "snippets",
@@ -577,9 +640,40 @@ impl Action {
             .cloned()
             .unwrap_or_else(|| info.key.to_string())
     }
-    /// Homebrew 只在 macOS 的命令面板和快捷键设置里出现。
+    /// Sidebar module ID this action belongs to, if any.
+    pub fn module_id(self) -> Option<&'static str> {
+        match self {
+            Action::ToolHosts | Action::BatchOps => Some("hosts"),
+            Action::ToolSftp | Action::OpenSftp => Some("sftp"),
+            Action::ToolPorts | Action::OpenPortForward => Some("ports"),
+            Action::ToolTools => Some("tools"),
+            Action::ToolAgents
+            | Action::AgentNextAttention
+            | Action::AgentPrevAttention
+            | Action::NewAgentTask
+            | Action::LaunchAgent1
+            | Action::LaunchAgent2
+            | Action::LaunchAgent3 => Some("agents"),
+            Action::ToolDatabase | Action::NewDbConnection | Action::OpenMcp => Some("database"),
+            Action::ToolRedis => Some("redis"),
+            Action::ToolDocker => Some("docker"),
+            Action::ToolBrew => Some("brew"),
+            _ => None,
+        }
+    }
+    /// Whether this action is visible for the given sidebar module configuration.
+    pub fn shown_for(self, sb: &crate::config::Sidebar) -> bool {
+        if matches!(self, Action::ToolBrew) && !cfg!(target_os = "macos") {
+            return false;
+        }
+        match self.module_id() {
+            Some(id) => sb.is_module_enabled(id),
+            None => true,
+        }
+    }
+    /// Homebrew 只在 macOS 出现；被工作模式停用的模块动作也会从命令面板和快捷键设置中隐藏。
     pub fn shown(self) -> bool {
-        !matches!(self, Action::ToolBrew) || cfg!(target_os = "macos")
+        self.shown_for(&crate::config::get().sidebar)
     }
 }
 
@@ -649,8 +743,10 @@ pub fn valid_binding(b: &str) -> bool {
 
 pub fn find(ks: &str) -> Option<Action> {
     Action::ALL.iter().copied().find(|a| {
-        let b = a.binding();
-        valid_binding(&b) && normalize(&b) == ks
+        a.shown() && {
+            let b = a.binding();
+            valid_binding(&b) && normalize(&b) == ks
+        }
     })
 }
 
@@ -699,5 +795,70 @@ mod tests {
         assert_eq!(normalize("shift-ctrl-p"), "ctrl-shift-p");
         assert_eq!(normalize("ctrl-comma"), "ctrl-,");
         assert!(!valid_binding("c") && !valid_binding("shift-x") && valid_binding("alt-x"));
+    }
+
+    #[test]
+    fn disabled_module_actions_are_hidden() {
+        let mut sb = crate::config::Sidebar::default();
+        sb.apply_profile(crate::config::AppProfile::Ops);
+        assert!(Action::ToolHosts.shown_for(&sb));
+        assert!(Action::ToolSftp.shown_for(&sb));
+        assert!(Action::ToolPorts.shown_for(&sb));
+        assert!(Action::ToolTools.shown_for(&sb));
+        assert!(!Action::ToolAgents.shown_for(&sb));
+        assert!(!Action::NewAgentTask.shown_for(&sb));
+        assert!(!Action::ToolDatabase.shown_for(&sb));
+        assert!(!Action::NewDbConnection.shown_for(&sb));
+        assert!(!Action::ToolRedis.shown_for(&sb));
+        assert!(!Action::ToolDocker.shown_for(&sb));
+        assert!(!Action::ToolBrew.shown_for(&sb));
+
+        sb.set_module_enabled("docker", true);
+        assert!(Action::ToolDocker.shown_for(&sb));
+        assert!(!Action::ToolRedis.shown_for(&sb));
+    }
+
+    #[test]
+    fn toggle_pane_zoom_action_and_binding() {
+        let info = Action::TogglePaneZoom.info();
+        assert_eq!(info.id, "toggle_pane_zoom");
+        assert_eq!(info.key, "ctrl-shift-enter");
+        assert!(valid_binding(info.key));
+        assert_eq!(normalize("Ctrl+Shift+Enter"), "ctrl-shift-enter");
+        assert!(Action::ALL.contains(&Action::TogglePaneZoom));
+        assert_eq!(Action::TogglePaneZoom.module_id(), None);
+    }
+
+    #[test]
+    fn tier1_terminal_actions_and_non_colliding_bindings() {
+        let cases = [
+            (Action::ClearScrollback, "clear_scrollback", "ctrl-shift-k"),
+            (Action::JumpPrevCommand, "jump_prev_cmd", "ctrl-shift-up"),
+            (Action::JumpNextCommand, "jump_next_cmd", "ctrl-shift-down"),
+            (Action::CopyLastOutput, "copy_last_output", "ctrl-shift-y"),
+            (Action::QuickSelect, "quick_select", "ctrl-shift-h"),
+        ];
+        for (act, id, key) in cases {
+            let info = act.info();
+            assert_eq!(info.id, id);
+            assert_eq!(info.key, key);
+            assert!(valid_binding(info.key));
+            assert!(Action::ALL.contains(&act));
+            assert_eq!(act.module_id(), None);
+            // Ensure zero collisions with any other Action's default binding.
+            for &other in Action::ALL {
+                if other != act {
+                    let ok = other.info().key;
+                    if !ok.is_empty() {
+                        assert_ne!(
+                            normalize(ok),
+                            normalize(key),
+                            "{id} collides with {}",
+                            other.info().id
+                        );
+                    }
+                }
+            }
+        }
     }
 }

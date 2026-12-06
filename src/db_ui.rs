@@ -416,7 +416,7 @@ impl Root {
                         .is_some_and(|v| v.read(cx).target == target)
                 }) {
                     self.active = ti;
-                    self.tabs[ti].focused = p.clone();
+                    self.tabs[ti].set_focused(p.clone());
                     self.leave_settings();
                     let fh = p.read(cx).focus.clone();
                     window.focus(&fh, cx);
@@ -432,6 +432,7 @@ impl Root {
             focused: pane,
             name: None,
             task: None,
+            zoomed: None,
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();

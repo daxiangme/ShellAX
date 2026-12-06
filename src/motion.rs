@@ -6,8 +6,6 @@ use std::time::Duration;
 pub const ENTER_MS: u64 = 140;
 /// Popover / menu / toast exit.
 pub const EXIT_MS: u64 = 90;
-/// Modal dialog enter.
-pub const MODAL_ENTER_MS: u64 = 180;
 /// Toast enter.
 pub const TOAST_ENTER_MS: u64 = 200;
 /// Toast exit.

@@ -11,9 +11,9 @@ use gpui::{
     div, prelude::*, px, AnyElement, App, ClipboardItem, Context, Entity, FontWeight, Hsla,
     KeyDownEvent, Point, Pixels, ScrollHandle, SharedString, WeakEntity, Window,
 };
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::switch::Switch;
-use gpui_component::Sizable;
+use gpui_component::{Disableable, Sizable};
 use ssh_term_proto::agent::{self, AgentState};
 use ssh_term_proto::agent_history::{
     self, BillingMode, ContextBreakdown, ContextCategoryKind, LocalUsageSummary, QuotaWindow,
@@ -56,13 +56,17 @@ pub(crate) struct NewTaskDialog {
     pub repo_input: Entity<InputState>,
     pub name_input: Entity<InputState>,
     pub base_input: Entity<InputState>,
-    pub prompt_input: Entity<InputState>,
+    pub prompt_input: Entity<TextareaState>,
+    pub cached_repo_dir: String,
+    pub is_git_repo: bool,
+    pub git_branch: Option<String>,
     pub use_worktree: bool,
     pub companion_shell: bool,
     pub multi_select: bool,
     pub selected_agents: Vec<String>,
     pub available_agents: Vec<(String, String, String)>, // (id, label, command)
     pub error: Option<String>,
+    pub _subs: Vec<gpui::Subscription>,
 }
 
 #[derive(Clone)]
@@ -178,6 +182,25 @@ fn format_model_bar_parts(
             speed_only_icon: false,
         },
     }
+}
+
+/// Split a trailing parenthesized reasoning-effort tag from a formatted model name,
+/// e.g. `"Gemini 4 Hydrogen (High)"` -> `("Gemini 4 Hydrogen", Some("High"))`.
+/// Non-effort parentheticals (such as `"Orchestrator (Neon)"`) are kept intact.
+fn split_model_effort(s: &str) -> (&str, Option<&str>) {
+    let trimmed = s.trim();
+    if let Some(open) = trimmed.rfind(" (") {
+        if let Some(tag) = trimmed[open + 2..].strip_suffix(')') {
+            let is_effort = matches!(
+                tag.to_ascii_lowercase().as_str(),
+                "low" | "med" | "medium" | "high" | "xhigh" | "max" | "fast" | "thinking"
+            );
+            if is_effort && open > 0 {
+                return (&trimmed[..open], Some(tag));
+            }
+        }
+    }
+    (trimmed, None)
 }
 
 #[derive(Clone)]
@@ -694,8 +717,8 @@ pub(crate) fn render_ctx_bar(ctx_frac: Option<f32>, ctx_label: &str, in_bar: boo
         })
         .child(ui::micro_bar(
             frac,
-            if in_bar { 44. } else { 22. },
-            if in_bar { 5. } else { 4. },
+            if in_bar { 32. } else { 22. },
+            4.,
             tone,
         ))
         .child(
@@ -857,15 +880,6 @@ fn resolve_pane_model_raw(
         v.last_screen_model.as_deref(),
         default_model.as_deref(),
     )
-}
-
-fn bar_sep() -> AnyElement {
-    div()
-        .w(px(1.))
-        .h(px(12.))
-        .flex_shrink_0()
-        .bg(crate::theme::divider())
-        .into_any_element()
 }
 
 fn quota_left_tone(left_pct: u8) -> Hsla {
@@ -1099,6 +1113,71 @@ fn set_agent_multi_select(
     if !next_multi && selected.len() > 1 {
         selected.truncate(1);
     }
+}
+
+fn inspect_repo_git_state(dir: &str) -> (bool, Option<String>) {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return (false, None);
+    }
+    let path = Path::new(trimmed);
+    if !path.is_dir() {
+        return (false, None);
+    }
+    let is_git = worktree::fast_git_toplevel(path).is_some();
+    let branch = if is_git {
+        worktree::fast_git_branch(path)
+    } else {
+        None
+    };
+    (is_git, branch)
+}
+
+fn worktree_branch_preview(raw_name: &str, fan_out: bool) -> Option<String> {
+    let trimmed = raw_name.trim();
+    if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let base = worktree::branch_for_task(trimmed, 0);
+    Some(if fan_out {
+        format!("{base}-*")
+    } else {
+        base
+    })
+}
+
+fn new_task_footer_summary(
+    selected: &[String],
+    choices: &[(String, String, String)],
+    effective_wt: bool,
+    effective_companion: bool,
+) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if selected.len() > 1 {
+        parts.push(tf(
+            "ag.task_summary_fanout",
+            &[("n", &selected.len().to_string())],
+        ));
+    } else if let Some(first) = selected.first() {
+        let label = choices
+            .iter()
+            .find(|(id, _, _)| id == first)
+            .map(|(_, l, _)| l.clone())
+            .unwrap_or_else(|| agent::display_name(first).to_string());
+        parts.push(label);
+    }
+    parts.push(
+        if effective_wt {
+            t("ag.task_summary_wt")
+        } else {
+            t("ag.task_summary_here")
+        }
+        .to_string(),
+    );
+    if effective_companion {
+        parts.push(t("ag.task_summary_comp").to_string());
+    }
+    parts.join(" · ")
 }
 
 fn available_agent_choices() -> Vec<(String, String, String)> {
@@ -3305,6 +3384,7 @@ impl Root {
             focused: pane.clone(),
             name: (!tab_title.is_empty()).then_some(tab_title),
             task: task_meta,
+            zoomed: None,
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();
@@ -3388,6 +3468,7 @@ impl Root {
         let fh = pane.read(cx).focus.clone();
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.layout.split(&target, pane.clone(), Dir::Vertical);
+            tab.zoomed = None;
             tab.focused = pane.clone();
         }
         self.leave_settings();
@@ -3438,6 +3519,7 @@ impl Root {
             focused: pane.clone(),
             name: None,
             task: None,
+            zoomed: None,
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();
@@ -3499,6 +3581,9 @@ impl Root {
             .map(|(id, _, _)| vec![id.clone()])
             .unwrap_or_default();
 
+        let (is_git_repo, git_branch) = inspect_repo_git_state(&init_dir);
+        let init_dir_cached = init_dir.trim().to_string();
+
         let repo_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx);
             st.set_value(init_dir, window, cx);
@@ -3506,26 +3591,75 @@ impl Root {
         });
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("ag.task_name_ph")));
         let base_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("ag.task_base_ph")));
-        let prompt_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t("ag.task_prompt_ph")));
-        name_input.update(cx, |i, cx| i.focus(window, cx));
+        let prompt_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(t("ag.task_prompt_ph"))
+                .auto_grow(2, 5)
+        });
+        prompt_input.update(cx, |i, cx| i.focus(window, cx));
+
+        let subs = vec![
+            cx.subscribe_in(&repo_input, window, |this, inp, ev: &InputEvent, w, cx| {
+                match ev {
+                    InputEvent::PressEnter { .. } => this.submit_new_task(w, cx),
+                    InputEvent::Change => {
+                        let cur_dir = inp.read(cx).value().trim().to_string();
+                        if let Some(d) = this.agent_hub.new_task.as_mut() {
+                            if d.cached_repo_dir != cur_dir {
+                                let (is_git, branch) = inspect_repo_git_state(&cur_dir);
+                                d.cached_repo_dir = cur_dir;
+                                d.is_git_repo = is_git;
+                                d.git_branch = branch;
+                            }
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }),
+            cx.subscribe_in(&name_input, window, |this, _, ev: &InputEvent, w, cx| {
+                match ev {
+                    InputEvent::PressEnter { .. } => this.submit_new_task(w, cx),
+                    InputEvent::Change => {
+                        if this
+                            .agent_hub
+                            .new_task
+                            .as_ref()
+                            .is_some_and(|d| d.use_worktree && d.is_git_repo)
+                        {
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            }),
+            cx.subscribe_in(&base_input, window, |this, _, ev: &InputEvent, w, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_new_task(w, cx);
+                }
+            }),
+        ];
 
         self.agent_hub.new_task = Some(NewTaskDialog {
             repo_input,
             name_input,
             base_input,
             prompt_input,
+            cached_repo_dir: init_dir_cached,
+            is_git_repo,
+            git_branch,
             use_worktree: false,
             companion_shell: false,
             multi_select: false,
             selected_agents: first_agent,
             available_agents: choices,
             error: None,
+            _subs: subs,
         });
         cx.notify();
     }
 
-    fn submit_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dlg) = self.agent_hub.new_task.as_ref() else {
             return;
         };
@@ -3731,6 +3865,7 @@ impl Root {
             focused: first_pane,
             name: (!is_auto_name).then_some(raw_name),
             task: Some(task_meta),
+            zoomed: None,
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();
@@ -3932,7 +4067,11 @@ impl Root {
                 remember_recent_project(&dir);
                 if let Some(d) = this.agent_hub.new_task.as_mut() {
                     let ri = d.repo_input.clone();
-                    if worktree::fast_git_toplevel(Path::new(&dir)).is_none() {
+                    let (is_git, branch) = inspect_repo_git_state(&dir);
+                    d.cached_repo_dir = dir.trim().to_string();
+                    d.is_git_repo = is_git;
+                    d.git_branch = branch;
+                    if !is_git {
                         d.use_worktree = false;
                     }
                     ri.update(cx, |inp, cx| inp.set_value(dir, window, cx));
@@ -7422,7 +7561,7 @@ fn render_running_row_el(
             .child(
                 gpui::deferred(
                     gpui::anchored()
-                        .anchor(gpui::Anchor::BottomRight)
+                        .anchor(gpui::Anchor::BottomLeft)
                         .position(pop.pos)
                         .snap_to_window_with_margin(px(ui::EDGE_MARGIN))
                         .child(crate::chrome::pop_in("ag-git-pop-anim", card)),
@@ -8812,6 +8951,7 @@ fn render_running_row_el(
                                     focused: pane,
                                     name: None,
                                     task: None,
+                                    zoomed: None,
                                 });
                                 this.active = this.tabs.len() - 1;
                                 w.focus(&fh, cx);
@@ -8975,6 +9115,7 @@ fn render_running_row_el(
                                     focused: pane,
                                     name: None,
                                     task: None,
+                                    zoomed: None,
                                 });
                                 this.active = this.tabs.len() - 1;
                                 w.focus(&fh, cx);
@@ -9078,17 +9219,43 @@ fn render_running_row_el(
 
     fn render_new_task_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let th = cur();
+        let cur_repo_val = self
+            .agent_hub
+            .new_task
+            .as_ref()
+            .unwrap()
+            .repo_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if let Some(d) = self.agent_hub.new_task.as_mut() {
+            if d.cached_repo_dir != cur_repo_val {
+                let (is_git, branch) = inspect_repo_git_state(&cur_repo_val);
+                d.cached_repo_dir = cur_repo_val.clone();
+                d.is_git_repo = is_git;
+                d.git_branch = branch;
+            }
+        }
+
         let dlg = self.agent_hub.new_task.as_ref().unwrap();
         let repo_inp = dlg.repo_input.clone();
         let name_inp = dlg.name_input.clone();
         let base_inp = dlg.base_input.clone();
         let prompt_inp = dlg.prompt_input.clone();
+        let is_git_repo = dlg.is_git_repo;
+        let git_branch = dlg.git_branch.clone();
         let use_wt = dlg.use_worktree;
+        let effective_wt = use_wt && is_git_repo;
         let companion = dlg.companion_shell;
         let multi_select = dlg.multi_select;
         let selected = dlg.selected_agents.clone();
         let choices = dlg.available_agents.clone();
         let err = dlg.error.clone();
+        let fan_out = selected.len() > 1;
+        let companion_allowed = !fan_out;
+        let effective_companion = companion && companion_allowed;
+        let cur_name_val = name_inp.read(cx).value().trim().to_string();
 
         let field_label = |s: &'static str| {
             div()
@@ -9098,35 +9265,67 @@ fn render_running_row_el(
                 .child(s)
         };
 
-        let mut agent_chips = div().flex().flex_wrap().gap(px(ui::SP_1));
-        for (i, (id, label, _)) in choices.iter().enumerate() {
-            let on = selected.iter().any(|x| x == id);
-            let id_c = id.clone();
-            agent_chips = agent_chips.child(ui::chip(("ag-nt-ag", i), label.clone(), on).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    if let Some(d) = this.agent_hub.new_task.as_mut() {
-                        apply_agent_chip_click(&mut d.selected_agents, &id_c, d.multi_select);
-                    }
-                    cx.notify();
-                }),
-            ));
-        }
+        let single_input = |state: &Entity<InputState>| {
+            gpui::Styled::h(ui::text_field(state, false), px(ui::H_DEFAULT))
+        };
 
+        // Recent project quick-picks: lighter visual weight + folder icon so they stay clearly
+        // subordinate to the primary Agent selector below.
         let recent_dirs = self.recent_project_dirs();
-        let cur_repo_val = repo_inp.read(cx).value().trim().to_string();
-        let mut recent_row = div().flex().flex_wrap().gap(px(ui::SP_1));
+        let has_recent = !recent_dirs.is_empty();
+        let mut recent_row = div().flex().flex_wrap().items_center().gap(px(6.));
         for (ri, (rname, rpath)) in recent_dirs.into_iter().take(4).enumerate() {
             let active = cur_repo_val == rpath;
             let ri_inp = repo_inp.clone();
             let rp_c = rpath.clone();
             recent_row = recent_row.child(
-                ui::chip(("ag-nt-proj", ri), rname, active)
+                div()
+                    .id(("ag-nt-proj", ri))
+                    .h(px(22.))
+                    .px(px(8.))
+                    .rounded(px(ui::R_MD))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .text_size(px(ui::fs_small()))
+                    .bg(if active {
+                        crate::theme::selected_bg()
+                    } else {
+                        crate::theme::sub_bg()
+                    })
+                    .text_color(if active { c(th.accent) } else { c(th.subtext) })
+                    .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                    .hover(move |s| {
+                        s.bg(if active {
+                            crate::theme::selected_bg()
+                        } else {
+                            crate::theme::hover_bg()
+                        })
+                        .text_color(if active {
+                            c(cur().accent)
+                        } else {
+                            c(cur().text)
+                        })
+                    })
                     .tooltip(ui::tip(abbreviate_home(&rpath)))
+                    .child(icon(
+                        IconName::Folder,
+                        11.,
+                        if active { c(th.accent) } else { c(th.overlay1) },
+                    ))
+                    .child(rname)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         let rp2 = rp_c.clone();
                         ri_inp.update(cx, |inp, cx| inp.set_value(rp2, w, cx));
                         if let Some(d) = this.agent_hub.new_task.as_mut() {
-                            if worktree::fast_git_toplevel(Path::new(&rp_c)).is_none() {
+                            let (is_git, branch) = inspect_repo_git_state(&rp_c);
+                            d.cached_repo_dir = rp_c.trim().to_string();
+                            d.is_git_repo = is_git;
+                            d.git_branch = branch;
+                            if !is_git {
                                 d.use_worktree = false;
                             }
                         }
@@ -9135,41 +9334,332 @@ fn render_running_row_el(
             );
         }
 
-        let toggle_row = |id: &'static str, checked: bool, label: &'static str| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(ui::SP_2))
-                .cursor_pointer()
-                .child(
-                    div()
-                        .size(px(16.))
-                        .rounded(px(ui::R_SM))
-                        .border_1()
-                        .border_color(if checked {
-                            c(th.accent)
+        // Primary Agent selector cards with brand icons and optional multi-select check badge.
+        let mut agent_chips = div().flex().flex_wrap().gap(px(ui::SP_2));
+        for (i, (id, label, _)) in choices.iter().enumerate() {
+            let on = selected.iter().any(|x| x == id);
+            let id_c = id.clone();
+            agent_chips = agent_chips.child(
+                div()
+                    .id(("ag-nt-ag", i))
+                    .h(px(34.))
+                    .px(px(11.))
+                    .rounded(px(ui::R_SUB))
+                    .border_1()
+                    .border_color(if on {
+                        crate::theme::active_border()
+                    } else {
+                        crate::theme::divider()
+                    })
+                    .bg(if on {
+                        crate::theme::accent_bg()
+                    } else {
+                        crate::theme::sub_bg()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .text_size(px(ui::fs_body()))
+                    .text_color(if on { c(th.text) } else { c(th.subtext) })
+                    .when(on, |d| d.font_weight(FontWeight::MEDIUM))
+                    .hover(move |s| {
+                        let cur_th = cur();
+                        s.bg(if on {
+                            c(cur_th.accent).opacity(0.18)
                         } else {
-                            crate::theme::divider()
+                            crate::theme::hover_bg()
                         })
-                        .bg(if checked {
-                            c(th.accent)
+                        .border_color(if on {
+                            crate::theme::active_border()
                         } else {
-                            gpui::transparent_black()
+                            crate::theme::control_border()
                         })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(checked, |d| {
-                            d.child(icon(IconName::Check, ui::IC_XS, c(th.base)))
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(ui::fs_body()))
-                        .text_color(c(th.text))
-                        .child(label),
-                )
+                        .text_color(c(cur_th.text))
+                    })
+                    .child(crate::file_icon::agent_color_icon(id, 15.))
+                    .child(label.clone())
+                    .when(multi_select, |d| {
+                        d.child(
+                            div()
+                                .size(px(14.))
+                                .rounded(px(ui::R_SM))
+                                .border_1()
+                                .border_color(if on {
+                                    c(th.accent)
+                                } else {
+                                    crate::theme::control_border()
+                                })
+                                .bg(if on {
+                                    c(th.accent)
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(on, |b| {
+                                    b.child(icon(IconName::Check, 10., crate::theme::on_accent()))
+                                }),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.agent_hub.new_task.as_mut() {
+                            apply_agent_chip_click(&mut d.selected_agents, &id_c, d.multi_select);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let wt_subtitle: String = if !is_git_repo {
+            t("ag.task_worktree_not_git").to_string()
+        } else if effective_wt {
+            if let Some(preview) = worktree_branch_preview(&cur_name_val, fan_out) {
+                tf("ag.task_worktree_preview", &[("b", &preview)])
+            } else {
+                t("ag.task_worktree_desc").to_string()
+            }
+        } else {
+            t("ag.task_worktree_desc").to_string()
+        };
+
+        let companion_subtitle = if companion_allowed {
+            t("ag.task_companion_desc")
+        } else {
+            t("ag.task_companion_fanout")
+        };
+
+        let browse_btn = div()
+            .id("ag-nt-browse")
+            .h(px(ui::H_DEFAULT))
+            .px(px(ui::SP_3))
+            .rounded(px(ui::R_MD))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .bg(crate::theme::elevated_surface())
+            .border_1()
+            .border_color(crate::theme::control_border())
+            .text_size(px(ui::fs_body()))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(c(th.text))
+            .cursor_pointer()
+            .hover(|s| {
+                s.bg(crate::theme::hover_bg())
+                    .border_color(crate::theme::control_border())
+            })
+            .child(icon(IconName::FolderOpen, ui::IC_SM, c(th.subtext)))
+            .child(t("ag.browse_dir"))
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.pick_directory_for_new_task(w, cx);
+            }));
+
+        let options_card = div()
+            .rounded(px(ui::R_SUB))
+            .bg(crate::theme::sub_bg())
+            .border_1()
+            .border_color(crate::theme::divider())
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .when(!is_git_repo, |d| d.opacity(0.62))
+                    .child(
+                        div()
+                            .px(px(ui::SP_3))
+                            .py(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(ui::SP_3))
+                            .child(
+                                div()
+                                    .id("ag-nt-wt-label")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .when(is_git_repo, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(d) = this.agent_hub.new_task.as_mut() {
+                                                if d.is_git_repo {
+                                                    d.use_worktree = !d.use_worktree;
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(ui::fs_body()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if is_git_repo {
+                                                c(th.text)
+                                            } else {
+                                                c(th.subtext)
+                                            })
+                                            .child(t("ag.task_worktree")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(ui::fs_small()))
+                                            .text_color(if effective_wt {
+                                                c(th.subtext)
+                                            } else {
+                                                c(th.overlay0)
+                                            })
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(wt_subtitle),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("ag-nt-wt")
+                                    .small()
+                                    .checked(effective_wt)
+                                    .disabled(!is_git_repo)
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        if let Some(d) = this.agent_hub.new_task.as_mut() {
+                                            if d.is_git_repo {
+                                                d.use_worktree = *on;
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(effective_wt, |d| {
+                        d.child(
+                            div()
+                                .px(px(ui::SP_3))
+                                .pb(px(10.))
+                                .pt(px(2.))
+                                .flex()
+                                .items_center()
+                                .gap(px(ui::SP_3))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(ui::fs_small()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(th.subtext))
+                                        .child(t("ag.task_base")),
+                                )
+                                .child(div().flex_1().min_w_0().child(single_input(&base_inp))),
+                        )
+                    }),
+            )
+            .child(div().h(px(1.)).w_full().bg(crate::theme::divider()))
+            .child(
+                div()
+                    .px(px(ui::SP_3))
+                    .py(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(ui::SP_3))
+                    .when(!companion_allowed, |d| d.opacity(0.62))
+                    .child(
+                        div()
+                            .id("ag-nt-comp-label")
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .when(companion_allowed, |d| {
+                                d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(d) = this.agent_hub.new_task.as_mut() {
+                                        if d.selected_agents.len() <= 1 {
+                                            d.companion_shell = !d.companion_shell;
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(ui::fs_body()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if companion_allowed {
+                                        c(th.text)
+                                    } else {
+                                        c(th.subtext)
+                                    })
+                                    .child(t("ag.task_companion")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(ui::fs_small()))
+                                    .text_color(c(th.overlay0))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(companion_subtitle),
+                            ),
+                    )
+                    .child(
+                        Switch::new("ag-nt-comp")
+                            .small()
+                            .checked(effective_companion)
+                            .disabled(!companion_allowed)
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                if let Some(d) = this.agent_hub.new_task.as_mut() {
+                                    if d.selected_agents.len() <= 1 {
+                                        d.companion_shell = *on;
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let submit_binding = if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        };
+        let footer_summary =
+            new_task_footer_summary(&selected, &choices, effective_wt, effective_companion);
+        let footer_left = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap(px(ui::SP_2))
+            .child(div().flex_shrink_0().child(ui::kbd(submit_binding)))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(px(ui::fs_small()))
+                    .text_color(c(th.subtext))
+                    .child(footer_summary),
+            )
+            .into_any_element();
+
+        let create_label: SharedString = if fan_out {
+            tf(
+                "ag.task_create_multi",
+                &[("n", &selected.len().to_string())],
+            )
+            .into()
+        } else {
+            t("ag.task_create").into()
         };
 
         let close_btn = ui::icon_button("ag-nt-x", IconName::X, ui::IconBtn::Md, t("ui.cancel"))
@@ -9180,7 +9670,7 @@ fn render_running_row_el(
             .into_any_element();
 
         ui::modal(
-            ui::card(520.)
+            ui::card(540.)
                 .child(ui::dialog_header(
                     Some(IconName::Workflow),
                     c(th.accent),
@@ -9197,13 +9687,51 @@ fn render_running_row_el(
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
-                        .gap(px(ui::SP_3))
+                        .gap(px(ui::SP_4))
+                        // 1. Project directory + Git branch badge + recent shortcuts
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(ui::SP_1))
-                                .child(field_label(t("ag.task_repo")))
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(ui::SP_2))
+                                        .child(field_label(t("ag.task_repo")))
+                                        .when_some(git_branch.filter(|_| is_git_repo), |d, br| {
+                                            d.child(
+                                                div()
+                                                    .h(px(20.))
+                                                    .max_w(px(190.))
+                                                    .px(px(7.))
+                                                    .rounded_full()
+                                                    .bg(crate::theme::sub_bg())
+                                                    .border_1()
+                                                    .border_color(crate::theme::divider())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(icon(
+                                                        IconName::GitBranch,
+                                                        11.,
+                                                        c(th.overlay1),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .whitespace_nowrap()
+                                                            .text_size(px(ui::fs_caption()))
+                                                            .text_color(c(th.subtext))
+                                                            .child(br),
+                                                    ),
+                                            )
+                                        }),
+                                )
                                 .child(
                                     div()
                                         .flex()
@@ -9213,58 +9741,46 @@ fn render_running_row_el(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .child(ui::text_field(&repo_inp, false)),
+                                                .child(single_input(&repo_inp)),
                                         )
-                                        .child(
-                                            ui::button("ag-nt-browse", t("ag.browse_dir"), 0)
-                                                .gap(px(ui::SP_1))
-                                                .on_click(cx.listener(|this, _, w, cx| {
-                                                    this.pick_directory_for_new_task(w, cx);
-                                                })),
-                                        ),
+                                        .child(browse_btn),
                                 )
-                                .child(recent_row),
+                                .when(has_recent, |d| d.child(recent_row)),
                         )
+                        // 2. Agent selector (visual focus with brand icons)
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(ui::SP_1))
-                                .child(field_label(t("ag.task_name")))
-                                .child(ui::text_field(&name_inp, false)),
-                        )
-                        .child(
-                            toggle_row("ag-nt-wt", use_wt, t("ag.task_worktree")).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(d) = this.agent_hub.new_task.as_mut() {
-                                        d.use_worktree = !d.use_worktree;
-                                    }
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .when(use_wt, |d| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(ui::SP_1))
-                                    .child(field_label(t("ag.task_base")))
-                                    .child(ui::text_field(&base_inp, false)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(ui::SP_1))
+                                .gap(px(6.))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_between()
                                         .gap(px(ui::SP_2))
-                                        .child(field_label(t("ag.task_agents")))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(field_label(t("ag.task_agents")))
+                                                .when(multi_select && selected.len() > 1, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .h(px(18.))
+                                                            .px(px(6.))
+                                                            .rounded_full()
+                                                            .bg(crate::theme::accent_bg())
+                                                            .text_size(px(ui::fs_caption()))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(c(th.accent))
+                                                            .flex()
+                                                            .items_center()
+                                                            .child(selected.len().to_string()),
+                                                    )
+                                                }),
+                                        )
                                         .child(
                                             div()
                                                 .id("ag-nt-multi-wrap")
@@ -9301,38 +9817,62 @@ fn render_running_row_el(
                                 )
                                 .child(agent_chips),
                         )
+                        // 3. Multiline opening prompt (auto-grow 2..5 lines)
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(ui::SP_1))
+                                .gap(px(6.))
                                 .child(field_label(t("ag.task_prompt")))
-                                .child(ui::text_field(&prompt_inp, true)),
+                                .child(
+                                    Textarea::new(&prompt_inp)
+                                        .w_full()
+                                        .rounded(px(ui::R_MD))
+                                        .text_size(px(ui::fs_body())),
+                                ),
                         )
-                        .when(selected.len() <= 1, |d| {
-                            d.child(
-                                toggle_row("ag-nt-comp", companion, t("ag.task_companion"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(d) = this.agent_hub.new_task.as_mut() {
-                                            d.companion_shell = !d.companion_shell;
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                        })
+                        // 4. Optional task name
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(field_label(t("ag.task_name")))
+                                .child(single_input(&name_inp)),
+                        )
+                        // 5. Launch options grouped card (Git Worktree + Companion Shell)
+                        .child(options_card)
                         .when_some(err, |d, e| d.child(ui::notice(ui::Notice::Error, e))),
                 )
                 .child(
-                    ui::dialog_footer(None, vec![])
-                        .child(ui::button("ag-nt-cancel", t("ui.cancel"), 0).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.agent_hub.new_task = None;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(ui::button("ag-nt-ok", t("ag.task_create"), 1).on_click(
-                            cx.listener(|this, _, w, cx| this.submit_new_task(w, cx)),
-                        )),
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(ui::SP_5))
+                        .py(px(ui::SP_3))
+                        .flex()
+                        .items_center()
+                        .gap(px(ui::SP_2))
+                        .border_t_1()
+                        .border_color(crate::theme::divider())
+                        .child(footer_left)
+                        .child(
+                            ui::button("ag-nt-cancel", t("ui.cancel"), 0)
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.agent_hub.new_task = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            ui::button("ag-nt-ok", create_label, 1)
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| this.submit_new_task(w, cx)),
+                                ),
+                        ),
                 ),
         )
         .into_any_element()
@@ -9466,6 +10006,7 @@ fn render_running_row_el(
                                     if let Some(tab) = this.tabs.get_mut(dlg.tab_idx) {
                                         let anchor = tab.focused.clone();
                                         tab.layout.split(&anchor, pane.clone(), Dir::Vertical);
+                                        tab.zoomed = None;
                                         tab.focused = pane.clone();
                                     }
                                     send_when_shell_ready(pane, "git diff".into(), cx);
@@ -9518,6 +10059,7 @@ fn render_running_row_el(
             agent_id: Option<String>,
             focus_label: String,
             focus_working: bool,
+            cwd_raw: String,
             cwd_short: String,
             branch_label: String,
             ctx_info: Option<ResolvedContext>,
@@ -9538,7 +10080,7 @@ fn render_running_row_el(
             .map(|tab| {
                 let v = tab.focused.read(cx);
                 let pane_id = v.pane_id.clone();
-                let cwd_short = v
+                let cwd_raw = v
                     .shell_cwd()
                     .or_else(|| {
                         tab.task
@@ -9547,8 +10089,12 @@ fn render_running_row_el(
                             .filter(|s| !s.is_empty())
                     })
                     .or_else(|| v.initial_cwd.clone())
-                    .map(|d| abbreviate_home(&d))
                     .unwrap_or_default();
+                let cwd_short = if cwd_raw.is_empty() {
+                    String::new()
+                } else {
+                    abbreviate_home(&cwd_raw)
+                };
                 let task_count = self
                     .agent_hub
                     .pane_tasks
@@ -9691,6 +10237,7 @@ fn render_running_row_el(
                     agent_id: aid,
                     focus_label: ag,
                     focus_working: working,
+                    cwd_raw,
                     cwd_short,
                     branch_label: br,
                     ctx_info,
@@ -9708,6 +10255,7 @@ fn render_running_row_el(
                 agent_id: None,
                 focus_label: String::new(),
                 focus_working: false,
+                cwd_raw: String::new(),
                 cwd_short: String::new(),
                 branch_label: String::new(),
                 ctx_info: None,
@@ -9721,171 +10269,239 @@ fn render_running_row_el(
                 active_tab_idx: 0,
             });
 
-        let has_quota_item = bar.quota_pct.is_some() || bar.local_5h_label.is_some();
+        let center_w = self.center_w.get();
+        let compact_bar = center_w > 1.0 && center_w < 600.0;
+        let ultra_narrow_bar = center_w > 1.0 && center_w < 480.0;
+        let has_quota_item =
+            !ultra_narrow_bar && (bar.quota_pct.is_some() || bar.local_5h_label.is_some());
         let has_model_pill = bar.model_short.is_some() || !bar.focus_label.is_empty();
         let has_tasks_pill = bar.task_count > 0;
         let active_tab_idx = bar.active_tab_idx;
+        let git_open = self.agent_hub.git_popover.is_some();
+        let ctx_open = self.agent_hub.ctx_popover.is_some();
+        let quota_open = self.agent_hub.quota_popover.is_some();
+        let model_open = self.agent_hub.model_popover.is_some();
+        let tasks_open = self.agent_hub.tasks_popover.is_some();
+        let has_left_workspace = !bar.cwd_short.is_empty() || !bar.branch_label.is_empty();
 
-        div()
-            .id("ag-center-bar")
-            .h(px(26.))
-            .w_full()
-            .flex_shrink_0()
-            .px(px(ui::SP_3))
-            .bg(crate::theme::bar_bg())
-            .border_t_1()
-            .border_color(crate::theme::divider())
-            .rounded_bl(px(crate::card_layout::CARD_RADIUS - 1.))
-            .rounded_br(px(crate::card_layout::CARD_RADIUS - 1.))
+        let left_group = div()
+            .min_w_0()
+            .flex_1()
             .flex()
             .items_center()
-            .gap(px(ui::SP_2))
-            .text_size(px(ui::fs_small()))
-            .text_color(c(th.subtext))
-            .child(if att_count > 0 {
-                div()
-                    .id("ag-bar-summary")
-                    .flex()
-                    .items_center()
-                    .gap(px(ui::SP_1))
-                    .cursor_pointer()
-                    .px(px(ui::SP_1 + 2.))
-                    .py(px(1.))
-                    .rounded(px(ui::R_SM))
-                    .bg(if att_urgent {
-                        c(th.error).opacity(0.12)
-                    } else {
-                        c(th.success).opacity(0.12)
-                    })
-                    .hover(|s| s.bg(crate::theme::hover_bg()))
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.jump_attention(true, w, cx);
-                    }))
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(if att_urgent {
-                                c(th.error)
-                            } else {
-                                c(th.success)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_color(if att_urgent {
-                                c(th.error)
-                            } else {
-                                c(th.success)
-                            })
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(tf(
-                                "ag.summary",
-                                &[
-                                    ("w", &att_count),
-                                    ("r", &run_count),
-                                    ("h", &self.collect_running_agent_rows(cx).len()),
-                                ],
-                            )),
-                    )
-                    .into_any_element()
-            } else if !bar.cwd_short.is_empty() {
-                div()
-                    .id("ag-bar-cwd")
-                    .min_w_0()
-                    .max_w(px(300.))
-                    .flex()
-                    .items_center()
-                    .gap(px(ui::SP_1))
-                    .child(icon(IconName::Folder, ui::IC_XS, c(th.overlay1)))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .font_family(ui::mono_family())
-                            .text_size(px(ui::fs_caption()))
-                            .text_color(c(th.subtext))
-                            .child(bar.cwd_short.clone()),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .id("ag-bar-summary")
-                    .flex()
-                    .items_center()
-                    .gap(px(ui::SP_1))
-                    .child(ui::icon_svg("shellax/agent.svg", ui::IC_XS, c(th.overlay1)))
-                    .child(tf(
-                        "ag.active_summary",
-                        &[("n", &self.collect_running_agent_rows(cx).len())],
-                    ))
-                    .into_any_element()
-            })
-            .child(div().flex_1())
-            .when(!bar.branch_label.is_empty(), |d| {
+            .gap(px(ui::SP_1))
+            .overflow_hidden()
+            .when(att_count > 0, |d| {
                 d.child(
                     div()
-                        .id("ag-bar-git")
+                        .id("ag-bar-summary")
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(ui::SP_1))
                         .cursor_pointer()
                         .px(px(ui::SP_1 + 2.))
+                        .py(px(1.))
+                        .rounded(px(ui::R_SM))
+                        .bg(if att_urgent {
+                            c(th.error).opacity(0.12)
+                        } else {
+                            c(th.success).opacity(0.12)
+                        })
+                        .hover(|s| s.bg(crate::theme::hover_bg()))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.jump_attention(true, w, cx);
+                        }))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(if att_urgent {
+                                    c(th.error)
+                                } else {
+                                    c(th.success)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ui::fs_caption()))
+                                .text_color(if att_urgent {
+                                    c(th.error)
+                                } else {
+                                    c(th.success)
+                                })
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(tf(
+                                    "ag.summary",
+                                    &[
+                                        ("w", &att_count),
+                                        ("r", &run_count),
+                                        ("h", &self.collect_running_agent_rows(cx).len()),
+                                    ],
+                                )),
+                        ),
+                )
+            })
+            .when(!bar.cwd_short.is_empty(), |d| {
+                let copy_path = if bar.cwd_raw.is_empty() {
+                    bar.cwd_short.clone()
+                } else {
+                    bar.cwd_raw.clone()
+                };
+                let tip = format!("{copy_path} · {}", t("cm.copy_path"));
+                d.child(
+                    div()
+                        .id("ag-bar-cwd")
+                        .min_w_0()
+                        .max_w(px(280.))
+                        .cursor_pointer()
+                        .px(px(ui::SP_1 + 1.))
                         .py(px(2.))
                         .rounded(px(ui::R_SM))
                         .hover(|s| s.bg(crate::theme::hover_bg()))
-                        .tooltip(ui::tip(t("ag.git_view")))
+                        .tooltip(ui::tip(tip))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            this.toast(t("dir.copied_path").to_string(), cx);
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap(px(ui::SP_1))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .child(icon(IconName::Folder, ui::IC_XS, c(th.overlay1))),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .font_family(ui::mono_family())
+                                .text_size(px(ui::fs_caption()))
+                                .text_color(c(th.subtext))
+                                .child(bar.cwd_short.clone()),
+                        ),
+                )
+            })
+            .when(!bar.branch_label.is_empty(), |d| {
+                let git_tip = format!("{} · {}", bar.branch_label, t("ag.git_view"));
+                d.child(
+                    div()
+                        .id("ag-bar-git")
+                        .min_w_0()
+                        .max_w(px(160.))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .px(px(ui::SP_1 + 1.))
+                        .py(px(2.))
+                        .rounded(px(ui::R_SM))
+                        .when(git_open, |el| el.bg(crate::theme::selected_bg()))
+                        .when(!git_open, |el| el.hover(|s| s.bg(crate::theme::hover_bg())))
+                        .tooltip(ui::tip(git_tip))
                         .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
                             this.toggle_git_popover_from_bar(ev.position(), cx);
                         }))
                         .flex()
                         .items_center()
                         .gap(px(ui::SP_1))
-                        .child(icon(IconName::FolderGit, ui::IC_XS, c(th.overlay1)))
-                        .child(ui::mono(bar.branch_label.clone())),
+                        .child(
+                            div().flex_shrink_0().child(icon(
+                                IconName::GitBranch,
+                                ui::IC_XS,
+                                if git_open {
+                                    c(th.accent)
+                                } else {
+                                    c(th.overlay1)
+                                },
+                            )),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .font_family(ui::mono_family())
+                                .text_size(px(ui::fs_caption()))
+                                .text_color(if git_open { c(th.text) } else { c(th.subtext) })
+                                .child(bar.branch_label.clone()),
+                        ),
                 )
             })
+            .when(att_count == 0 && !has_left_workspace, |d| {
+                d.child(
+                    div()
+                        .id("ag-bar-active-summary")
+                        .flex()
+                        .items_center()
+                        .gap(px(ui::SP_1))
+                        .text_size(px(ui::fs_caption()))
+                        .child(ui::icon_svg("shellax/agent.svg", ui::IC_XS, c(th.overlay1)))
+                        .child(tf(
+                            "ag.active_summary",
+                            &[("n", &self.collect_running_agent_rows(cx).len())],
+                        )),
+                )
+            });
+
+        let right_group = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(ui::SP_1 + 2.))
             .when_some(bar.ctx_info.as_ref(), |d, rc| {
                 let tip = format!("{} · {}", rc.tooltip, t("ag.ctx_view"));
-                d.when(!bar.branch_label.is_empty(), |el| el.child(bar_sep()))
-                    .child(
-                        div()
-                            .id("ag-bar-ctx")
-                            .cursor_pointer()
-                            .px(px(ui::SP_1 + 2.))
-                            .py(px(2.))
-                            .rounded(px(ui::R_SM))
-                            .hover(|s| s.bg(crate::theme::hover_bg()))
-                            .tooltip(ui::tip(tip))
-                            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
-                                this.toggle_context_popover_from_bar(ev.position(), cx);
-                            }))
-                            .child(render_ctx_bar(Some(rc.frac), &rc.bar_label, true)),
-                    )
+                d.child(
+                    div()
+                        .id("ag-bar-ctx")
+                        .cursor_pointer()
+                        .px(px(ui::SP_1 + 2.))
+                        .py(px(2.))
+                        .rounded(px(ui::R_SM))
+                        .when(ctx_open, |el| el.bg(crate::theme::selected_bg()))
+                        .when(!ctx_open, |el| el.hover(|s| s.bg(crate::theme::hover_bg())))
+                        .tooltip(ui::tip(tip))
+                        .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
+                            this.toggle_context_popover_from_bar(ev.position(), cx);
+                        }))
+                        .child(render_ctx_bar(Some(rc.frac), &rc.short_label, true)),
+                )
             })
             .when(has_quota_item, |d| {
-                let has_prev = bar.ctx_info.is_some() || !bar.branch_label.is_empty();
                 let (tip, inner): (String, AnyElement) = if let Some((lbl, left_pct, tip)) =
                     bar.quota_pct.as_ref()
                 {
                     let tone = quota_left_tone(*left_pct);
+                    let warn = *left_pct <= 20;
                     let el = div()
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(ui::SP_1 + 1.))
-                        .child(icon(IconName::Gauge, ui::IC_XS, c(th.overlay1)))
+                        .gap(px(ui::SP_1))
+                        .child(icon(
+                            IconName::Gauge,
+                            ui::IC_XS,
+                            if warn {
+                                tone
+                            } else if quota_open {
+                                c(th.accent)
+                            } else {
+                                c(th.overlay1)
+                            },
+                        ))
                         .child(
                             div()
                                 .text_size(px(ui::fs_caption()))
                                 .text_color(c(th.overlay1))
                                 .child(lbl.clone()),
                         )
-                        .child(ui::micro_bar((*left_pct as f32) / 100.0, 32., 5., tone))
                         .child(
                             div()
                                 .text_size(px(ui::fs_caption()))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(if *left_pct <= 20 { tone } else { c(th.subtext) })
+                                .text_color(if warn { tone } else { c(th.subtext) })
                                 .child(format!("{left_pct}%")),
                         )
                         .into_any_element();
@@ -9897,8 +10513,16 @@ fn render_running_row_el(
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(4.))
-                        .child(icon(IconName::Gauge, ui::IC_XS, c(th.overlay1)))
+                        .gap(px(ui::SP_1))
+                        .child(icon(
+                            IconName::Gauge,
+                            ui::IC_XS,
+                            if quota_open {
+                                c(th.accent)
+                            } else {
+                                c(th.overlay1)
+                            },
+                        ))
                         .child(
                             div()
                                 .text_size(px(ui::fs_caption()))
@@ -9909,14 +10533,15 @@ fn render_running_row_el(
                         .into_any_element();
                     (tip, el)
                 };
-                d.when(has_prev, |el| el.child(bar_sep())).child(
+                d.child(
                     div()
                         .id("ag-bar-quota")
                         .cursor_pointer()
                         .px(px(ui::SP_1 + 2.))
                         .py(px(2.))
                         .rounded(px(ui::R_SM))
-                        .hover(|s| s.bg(crate::theme::hover_bg()))
+                        .when(quota_open, |el| el.bg(crate::theme::selected_bg()))
+                        .when(!quota_open, |el| el.hover(|s| s.bg(crate::theme::hover_bg())))
                         .tooltip(ui::tip(tip))
                         .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
                             this.toggle_quota_popover_from_bar(ev.position(), cx);
@@ -9925,8 +10550,6 @@ fn render_running_row_el(
                 )
             })
             .when(has_model_pill, |d| {
-                let has_prev =
-                    has_quota_item || bar.ctx_info.is_some() || !bar.branch_label.is_empty();
                 let bar_mode = config::get().agents.model_bar_mode;
                 let bar_disp = format_model_bar_parts(
                     bar_mode,
@@ -9935,6 +10558,15 @@ fn render_running_row_el(
                     bar.speed_tps,
                     bar.working_secs,
                 );
+                let (primary_name, primary_effort) = split_model_effort(&bar_disp.primary);
+                let primary_name = primary_name.to_string();
+                let primary_effort = primary_effort.map(str::to_string);
+                let secondary = if compact_bar {
+                    None
+                } else {
+                    bar_disp.secondary
+                };
+
                 let mut tip_parts: Vec<String> = Vec::new();
                 if !bar.focus_label.is_empty() {
                     tip_parts.push(bar.focus_label.clone());
@@ -9961,12 +10593,12 @@ fn render_running_row_el(
                     )
                     .into_any_element()
                 } else if let Some(aid) = bar.agent_id.as_deref() {
-                    crate::file_icon::agent_color_icon(aid, ui::IC_SM)
+                    crate::file_icon::agent_color_icon(aid, ui::IC_XS)
                 } else {
                     icon(IconName::Cpu, ui::IC_XS, c(th.overlay1)).into_any_element()
                 };
 
-                d.when(has_prev, |el| el.child(bar_sep())).child(
+                d.child(
                     div()
                         .id("ag-bar-model")
                         .cursor_pointer()
@@ -9974,7 +10606,8 @@ fn render_running_row_el(
                         .px(px(ui::SP_1 + 2.))
                         .py(px(2.))
                         .rounded(px(ui::R_SM))
-                        .hover(|s| s.bg(crate::theme::hover_bg()))
+                        .when(model_open, |el| el.bg(crate::theme::selected_bg()))
+                        .when(!model_open, |el| el.hover(|s| s.bg(crate::theme::hover_bg())))
                         .tooltip(ui::tip(tip))
                         .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
                             this.toggle_model_popover_from_bar(ev.position(), cx);
@@ -9991,9 +10624,17 @@ fn render_running_row_el(
                                 .text_size(px(ui::fs_caption()))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(c(th.text))
-                                .child(bar_disp.primary),
+                                .child(primary_name),
                         )
-                        .when_some(bar_disp.secondary, |el, sec| {
+                        .when_some(primary_effort, |el, eff| {
+                            el.child(
+                                div()
+                                    .text_size(px(ui::fs_caption()))
+                                    .text_color(c(th.overlay1))
+                                    .child(eff),
+                            )
+                        })
+                        .when_some(secondary, |el, sec| {
                             el.child(
                                 div()
                                     .text_size(px(ui::fs_caption()))
@@ -10010,11 +10651,7 @@ fn render_running_row_el(
                 )
             })
             .when(has_tasks_pill, |d| {
-                let has_prev = has_model_pill
-                    || has_quota_item
-                    || bar.ctx_info.is_some()
-                    || !bar.branch_label.is_empty();
-                d.when(has_prev, |el| el.child(bar_sep())).child(
+                d.child(
                     div()
                         .id("ag-bar-tasks")
                         .cursor_pointer()
@@ -10022,7 +10659,8 @@ fn render_running_row_el(
                         .px(px(ui::SP_1 + 2.))
                         .py(px(2.))
                         .rounded(px(ui::R_SM))
-                        .hover(|s| s.bg(crate::theme::hover_bg()))
+                        .when(tasks_open, |el| el.bg(crate::theme::selected_bg()))
+                        .when(!tasks_open, |el| el.hover(|s| s.bg(crate::theme::hover_bg())))
                         .tooltip(ui::tip(t("ag.tasks_view")))
                         .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
                             this.toggle_tasks_popover_from_bar(ev.position(), cx);
@@ -10043,11 +10681,35 @@ fn render_running_row_el(
             .when(bar.has_wt_tab, |d| {
                 d.child(
                     ui::button_sm("ag-bar-finish", t("ag.finish_short"), 0)
+                        .h(px(20.))
+                        .px(px(6.))
+                        .text_size(px(ui::fs_caption()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_finish_task_dialog(active_tab_idx, cx);
                         })),
                 )
-            })
+            });
+
+        div()
+            .id("ag-center-bar")
+            .h(px(26.))
+            .w_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .px(px(ui::SP_3))
+            .bg(crate::theme::bar_bg())
+            .border_t_1()
+            .border_color(crate::theme::divider())
+            .rounded_bl(px(crate::card_layout::CARD_RADIUS - 1.))
+            .rounded_br(px(crate::card_layout::CARD_RADIUS - 1.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(ui::SP_3))
+            .text_size(px(ui::fs_caption()))
+            .text_color(c(th.subtext))
+            .child(left_group)
+            .child(right_group)
             .into_any_element()
     }
 }
@@ -11211,6 +11873,32 @@ mod tests {
     }
 
     #[test]
+    fn split_model_effort_separates_effort_tags_and_preserves_other_parens() {
+        assert_eq!(
+            split_model_effort("Gemini 4 Hydrogen (High)"),
+            ("Gemini 4 Hydrogen", Some("High"))
+        );
+        assert_eq!(
+            split_model_effort("Gemini 4 Neon (XHigh)"),
+            ("Gemini 4 Neon", Some("XHigh"))
+        );
+        assert_eq!(
+            split_model_effort("Opus 4.6 (Med)"),
+            ("Opus 4.6", Some("Med"))
+        );
+        assert_eq!(
+            split_model_effort("Orchestrator (Neon)"),
+            ("Orchestrator (Neon)", None)
+        );
+        assert_eq!(
+            split_model_effort("GPT-5.3 Codex"),
+            ("GPT-5.3 Codex", None)
+        );
+        assert_eq!(split_model_effort("54 tok/s"), ("54 tok/s", None));
+        assert_eq!(split_model_effort("(High)"), ("(High)", None));
+    }
+
+    #[test]
     fn new_task_agent_selection_defaults_to_single_and_toggles_multi_select() {
         let mut selected = vec!["claude".to_string()];
         let mut multi = false;
@@ -11239,5 +11927,37 @@ mod tests {
         set_agent_multi_select(&mut selected, &mut multi, false);
         assert!(!multi);
         assert_eq!(selected, vec!["codex"]);
+    }
+
+    #[test]
+    fn new_task_worktree_preview_and_footer_summary() {
+        assert_eq!(worktree_branch_preview("", false), None);
+        assert_eq!(worktree_branch_preview("   ", false), None);
+        assert_eq!(worktree_branch_preview("修复登录", false), None);
+        assert_eq!(
+            worktree_branch_preview("fix-sftp-resume", false),
+            Some("agent/fix-sftp-resume".into())
+        );
+        assert_eq!(
+            worktree_branch_preview("fix-sftp-resume", true),
+            Some("agent/fix-sftp-resume-*".into())
+        );
+
+        let choices = vec![
+            ("claude".into(), "Claude Code".into(), "claude".into()),
+            ("codex".into(), "Codex".into(), "codex".into()),
+        ];
+        let single_here = new_task_footer_summary(&["claude".into()], &choices, false, false);
+        assert!(single_here.starts_with("Claude Code · "));
+        let single_comp = new_task_footer_summary(&["claude".into()], &choices, true, true);
+        assert_eq!(single_comp.matches(" · ").count(), 2);
+        let fanout = new_task_footer_summary(
+            &["claude".into(), "codex".into()],
+            &choices,
+            true,
+            false,
+        );
+        assert!(fanout.contains('2'));
+        assert_eq!(fanout.matches(" · ").count(), 1);
     }
 }

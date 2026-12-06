@@ -907,7 +907,12 @@ impl DirView {
                         .gap_2()
                         .text_size(px(ui::fs_small()))
                         .text_color(c(th.subtext))
-                        .child(icon(IconName::LoaderCircle, ui::IC_SM, c(th.accent)))
+                        .child(ui::spinning_icon(
+                            "dir-conn-spin",
+                            IconName::LoaderCircle,
+                            ui::IC_SM,
+                            c(th.accent),
+                        ))
                         .child(
                             div()
                                 .min_w_0()
@@ -956,7 +961,12 @@ impl DirView {
                         .gap_2()
                         .text_size(px(ui::fs_small()))
                         .text_color(c(th.subtext))
-                        .child(icon(IconName::LoaderCircle, ui::IC_SM, c(th.accent)))
+                        .child(ui::spinning_icon(
+                            "dir-list-spin",
+                            IconName::LoaderCircle,
+                            ui::IC_SM,
+                            c(th.accent),
+                        ))
                         .child(t("sftp.listing")),
                 )
                 .child(filelist::listing_skeleton("dir-skel-load"))

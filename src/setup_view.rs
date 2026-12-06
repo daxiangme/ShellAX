@@ -10,8 +10,8 @@ use std::sync::Arc;
 windows_link::link!("kernel32.dll" "system" fn GetUserDefaultUILanguage() -> u16);
 
 use gpui::{
-    div, prelude::*, px, AnimationExt, AnyElement, App, Context, Entity, EventEmitter, FontWeight,
-    Render, Window,
+    div, prelude::*, px, AnimationExt, AnyElement, App, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, FontWeight, KeyDownEvent, Render, SharedString, Subscription, Window,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::Sizable;
@@ -20,12 +20,14 @@ use crate::theme::{c, cur, display_name, Appearance, Theme};
 use crate::ui::{self, icon, IconName};
 use ssh_term_proto::i18n::{t, tf};
 
-const STEPS: usize = 4;
+const STEPS: usize = 5;
 
 pub struct SetupView {
     step: usize,
     /// Language the user picked, or the one the system suggested.
     language: String,
+    /// Workspace role profile preset (`full` | `dev` | `ops` | `base`).
+    profile: crate::config::AppProfile,
     /// `system`, or a concrete theme name.
     theme: String,
     /// Terminal font size in points. Follows the detected terminal when it names one.
@@ -46,8 +48,10 @@ pub struct SetupView {
     prompt_detection: ssh_term_proto::prompt::PromptDetection,
     /// Which way the last step change went, so the new page slides in from that side.
     forward: bool,
+    focus_handle: FocusHandle,
     font_search: Entity<InputState>,
     themes: Vec<Arc<Theme>>,
+    _subs: Vec<Subscription>,
 }
 
 pub enum SetupEvent {
@@ -67,6 +71,8 @@ impl SetupView {
         themes: Vec<Arc<Theme>>,
         installed: &[String],
         font_search: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
         let (family, size, source, fonts) = terminal_fonts(installed);
         let prompt_detection = ssh_term_proto::prompt::detect_default_shell("");
@@ -77,9 +83,21 @@ impl SetupView {
         } else {
             ssh_term_proto::prompt::PromptStyle::System
         };
+        let language = suggested_language();
+        ssh_term_proto::i18n::set_language(&language);
+        font_search.update(cx, |s, cx| {
+            s.set_placeholder(t("setup.font_search"), window, cx)
+        });
+        let sub = cx.subscribe(
+            &font_search,
+            |_, _, _: &gpui_component::input::InputEvent, cx| cx.notify(),
+        );
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         Self {
             step: 0,
-            language: suggested_language(),
+            language,
+            profile: crate::config::AppProfile::Full,
             theme: "system".into(),
             font_size: size,
             font_family: family,
@@ -90,15 +108,75 @@ impl SetupView {
             prompt_style,
             prompt_detection,
             forward: true,
+            focus_handle,
             font_search,
             themes,
+            _subs: vec![sub],
         }
     }
 
-    fn choose_language(&mut self, lang: &str, cx: &mut Context<Self>) {
+    fn choose_language(&mut self, lang: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.language = lang.into();
         // The window restyles its text immediately; the config is written at the end.
         ssh_term_proto::i18n::set_language(lang);
+        self.font_search.update(cx, |s, cx| {
+            s.set_placeholder(t("setup.font_search"), window, cx)
+        });
+        cx.notify();
+    }
+
+    fn go_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step + 1 >= STEPS {
+            self.finish(true, cx);
+        } else {
+            self.forward = true;
+            self.step += 1;
+            if self.step == 2 {
+                self.apply(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
+        if self.step > 0 {
+            self.forward = false;
+            self.step -= 1;
+            cx.notify();
+        }
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = &ev.keystroke.modifiers;
+        if m.control || m.alt || m.platform {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                if self.font_search_open {
+                    self.font_search_open = false;
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                } else if self.font_picking {
+                    self.font_picking = false;
+                    cx.notify();
+                } else {
+                    self.finish(false, cx);
+                }
+            }
+            "enter" | "return" => {
+                if !self.font_search_open {
+                    cx.stop_propagation();
+                    self.go_next(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn choose_profile(&mut self, profile: crate::config::AppProfile, cx: &mut Context<Self>) {
+        self.profile = profile;
         cx.notify();
     }
 
@@ -134,6 +212,7 @@ impl SetupView {
         ssh_term_proto::i18n::set_language(&self.language);
         let mut s = (*crate::config::get()).clone();
         s.general.language = self.language.clone();
+        s.sidebar.apply_profile(self.profile);
         s.appearance.theme = self.theme.clone();
         s.font.family = self.font_family.clone();
         s.font.size = self.font_size;
@@ -148,12 +227,14 @@ impl SetupView {
     fn finish(&mut self, completed: bool, cx: &mut Context<Self>) {
         if completed {
             let language = self.language.clone();
+            let profile = self.profile;
             let theme = self.theme.clone();
             let family = self.font_family.clone();
             let size = self.font_size;
             let prompt_style = self.prompt_style.as_str().to_string();
             crate::config::update(|s| {
                 s.general.language = language;
+                s.sidebar.apply_profile(profile);
                 s.appearance.theme = theme;
                 s.font.family = family;
                 s.font.size = size;
@@ -168,8 +249,9 @@ impl SetupView {
     fn page_title(&self) -> &'static str {
         match self.step {
             0 => t("setup.welcome_title"),
-            1 => t("setup.look_title"),
-            2 => t("setup.font_title"),
+            1 => t("setup.profile_title"),
+            2 => t("setup.look_title"),
+            3 => t("setup.font_title"),
             _ => t("setup.done_title"),
         }
     }
@@ -177,8 +259,9 @@ impl SetupView {
     fn page_body(&self) -> &'static str {
         match self.step {
             0 => t("setup.welcome_body"),
-            1 => t("setup.look_body"),
-            2 => t("setup.font_body"),
+            1 => t("setup.profile_body"),
+            2 => t("setup.look_body"),
+            3 => t("setup.font_body"),
             _ => t("setup.done_body"),
         }
     }
@@ -188,12 +271,6 @@ impl Render for SetupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let th = cur();
         let step = self.step;
-        // Subscribed once: typing in the font search re-renders the filtered list.
-        cx.subscribe(
-            &self.font_search,
-            |_, _, _: &gpui_component::input::InputEvent, cx| cx.notify(),
-        )
-        .detach();
 
         let mut progress = div().flex().items_center().gap(px(6.));
         for i in 0..STEPS {
@@ -234,15 +311,11 @@ impl Render for SetupView {
                 ),
         );
 
-        // The look page opens on "follow the system", which was never applied, so paint it now
-        // rather than waiting for the row to be clicked.
-        if step == 1 {
-            self.apply(window, cx);
-        }
         let body = match step {
             0 => self.welcome(cx),
-            1 => self.look(window, cx),
-            2 => self.terminal(window, cx),
+            1 => self.profile_step(cx),
+            2 => self.look(window, cx),
+            3 => self.terminal(window, cx),
             _ => self.summary(),
         };
         // The body takes the leftover space, so the footer stays put even when a step has little
@@ -287,6 +360,8 @@ impl Render for SetupView {
             .bg(c(th.base))
             .font_family(crate::theme::ui_font())
             .text_color(c(th.text))
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .child(self.titlebar(window))
             .child(
                 div()
@@ -379,13 +454,13 @@ impl SetupView {
                         "setup-lang-zh",
                         zh,
                         "简体中文",
-                        cx.listener(|this, _, _w, cx| this.choose_language("zh-CN", cx)),
+                        cx.listener(|this, _, w, cx| this.choose_language("zh-CN", w, cx)),
                     ))
                     .child(self.lang_choice(
                         "setup-lang-en",
                         !zh,
                         "English",
-                        cx.listener(|this, _, _w, cx| this.choose_language("en", cx)),
+                        cx.listener(|this, _, w, cx| this.choose_language("en", w, cx)),
                     )),
             )
             .into_any_element()
@@ -416,7 +491,7 @@ impl SetupView {
                 crate::theme::divider()
             })
             .bg(if selected {
-                c(th.accent).opacity(0.1)
+                crate::theme::selected_bg()
             } else {
                 crate::theme::sub_bg()
             })
@@ -429,6 +504,144 @@ impl SetupView {
                 d.child(icon(IconName::Check, ui::IC_SM, c(th.accent)))
             })
             .child(label.to_string())
+            .into_any_element()
+    }
+
+    fn profile_step(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::config::AppProfile;
+        let card = |p: AppProfile,
+                    ic: IconName,
+                    title: &'static str,
+                    badge: Option<&'static str>,
+                    desc: &'static str,
+                    cx: &mut Context<Self>| {
+            let th = cur();
+            let selected = self.profile == p;
+            let id: &'static str = match p {
+                AppProfile::Full => "setup-profile-full",
+                AppProfile::Dev => "setup-profile-dev",
+                AppProfile::Ops => "setup-profile-ops",
+                AppProfile::Base => "setup-profile-base",
+                AppProfile::Custom => "setup-profile-custom",
+            };
+            div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .p(px(12.))
+                .rounded(px(ui::R_LG))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .border_1()
+                .border_color(if selected {
+                    c(th.accent)
+                } else {
+                    crate::theme::divider()
+                })
+                .bg(if selected {
+                    crate::theme::selected_bg()
+                } else {
+                    crate::theme::sub_bg()
+                })
+                .hover(|d| d.border_color(c(cur().accent).opacity(0.6)))
+                .on_click(cx.listener(move |this, _, _w, cx| this.choose_profile(p, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .size(px(26.))
+                                .flex_shrink_0()
+                                .rounded(px(ui::R_MD))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(if selected {
+                                    crate::theme::accent_bg()
+                                } else {
+                                    c(th.surface0)
+                                })
+                                .child(icon(
+                                    ic,
+                                    ui::IC_SM,
+                                    if selected {
+                                        c(th.accent)
+                                    } else {
+                                        c(th.overlay1)
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ui::fs_body()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c(th.text))
+                                .child(title),
+                        )
+                        .when_some(badge, |d, b| d.child(ui::tag(b, c(th.accent))))
+                        .child(div().flex_1())
+                        .when(selected, |d| {
+                            d.child(icon(IconName::Check, ui::IC_SM, c(th.accent)))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(ui::fs_small()))
+                        .text_color(c(th.subtext))
+                        .line_height(px(17.))
+                        .child(desc),
+                )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(card(
+                        AppProfile::Full,
+                        IconName::LayoutGrid,
+                        t("profile.full"),
+                        Some(t("profile.full_badge")),
+                        t("profile.full_desc"),
+                        cx,
+                    ))
+                    .child(card(
+                        AppProfile::Dev,
+                        IconName::Code,
+                        t("profile.dev"),
+                        None,
+                        t("profile.dev_desc"),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(card(
+                        AppProfile::Ops,
+                        IconName::Server,
+                        t("profile.ops"),
+                        None,
+                        t("profile.ops_desc"),
+                        cx,
+                    ))
+                    .child(card(
+                        AppProfile::Base,
+                        IconName::SquareTerminal,
+                        t("profile.base"),
+                        None,
+                        t("profile.base_desc"),
+                        cx,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -461,7 +674,7 @@ impl SetupView {
             } else {
                 IconName::Sun
             };
-            let id: &'static str = Box::leak(format!("setup-look-{name}").into_boxed_str());
+            let id = ElementId::Name(SharedString::from(format!("setup-look-{name}")));
             options = options.child(self.choice(
                 id,
                 selected,
@@ -564,7 +777,7 @@ impl SetupView {
                 };
                 let chosen = name.clone();
                 list = list.child(self.choice(
-                    Box::leak(format!("setup-font-{i}").into_boxed_str()),
+                    ("setup-font", i),
                     name.eq_ignore_ascii_case(&family),
                     if from_terminal {
                         IconName::Sparkles
@@ -590,10 +803,6 @@ impl SetupView {
             // popping in at full size. xsmall is the 20px input; the icon button is the same height.
             let open = self.font_search_open;
             let field = self.font_search.clone();
-            // Set on render so the placeholder follows the language chosen on the first step.
-            field.update(cx, |s, cx| {
-                s.set_placeholder(t("setup.font_search"), window, cx)
-            });
             let search = div()
                 .id("setup-font-search")
                 .h(px(32.))
@@ -661,7 +870,7 @@ impl SetupView {
                     .gap(px(12.))
                     .border_1()
                     .border_color(c(th.accent))
-                    .bg(c(th.accent).opacity(0.08))
+                    .bg(crate::theme::selected_bg())
                     .child(
                         div()
                             .size(px(30.))
@@ -786,11 +995,23 @@ impl SetupView {
         } else {
             t("setup.lang_en")
         };
+        let profile_label = match self.profile {
+            crate::config::AppProfile::Full => t("profile.full"),
+            crate::config::AppProfile::Dev => t("profile.dev"),
+            crate::config::AppProfile::Ops => t("profile.ops"),
+            crate::config::AppProfile::Base => t("profile.base"),
+            crate::config::AppProfile::Custom => t("profile.custom"),
+        };
         let mut rows = vec![
             (
                 IconName::Languages,
                 t("setup.summary_language"),
                 lang.to_string(),
+            ),
+            (
+                IconName::LayoutGrid,
+                t("setup.summary_profile"),
+                profile_label.to_string(),
             ),
             (IconName::Palette, t("setup.summary_look"), theme),
             (
@@ -851,7 +1072,7 @@ impl SetupView {
 
     fn choice(
         &self,
-        id: &'static str,
+        id: impl Into<ElementId>,
         selected: bool,
         ic: IconName,
         title: &str,
@@ -876,7 +1097,7 @@ impl SetupView {
                 crate::theme::divider()
             })
             .bg(if selected {
-                c(th.accent).opacity(0.08)
+                crate::theme::selected_bg()
             } else {
                 crate::theme::sub_bg()
             })
@@ -891,7 +1112,7 @@ impl SetupView {
                     .items_center()
                     .justify_center()
                     .bg(if selected {
-                        c(th.accent).opacity(0.16)
+                        crate::theme::accent_bg()
                     } else {
                         c(th.surface0)
                     })
@@ -948,11 +1169,7 @@ impl SetupView {
                     .into_any_element()
             } else {
                 ui::button("setup-back", t("setup.back"), 0)
-                    .on_click(cx.listener(|this, _, _w, cx| {
-                        this.forward = false;
-                        this.step -= 1;
-                        cx.notify();
-                    }))
+                    .on_click(cx.listener(|this, _, _w, cx| this.go_back(cx)))
                     .into_any_element()
             })
             .child(
@@ -976,15 +1193,7 @@ impl SetupView {
                             },
                             1,
                         )
-                        .on_click(cx.listener(move |this, _, _w, cx| {
-                            if last {
-                                this.finish(true, cx);
-                            } else {
-                                this.forward = true;
-                                this.step += 1;
-                                cx.notify();
-                            }
-                        })),
+                        .on_click(cx.listener(|this, _, w, cx| this.go_next(w, cx))),
                     ),
             )
             .into_any_element()
