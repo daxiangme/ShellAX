@@ -350,8 +350,16 @@ jobs:
           ref: ${{ env.TAG }}
       - uses: actions/download-artifact@v4
         with:
+          name: windows
           path: out
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: out
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: out
       - name: Legacy aliases pointing to Full (<= v1.5.0 & <= v1.3.18 auto-updater compatibility)
         run: |
           set -euo pipefail
@@ -371,7 +379,7 @@ jobs:
         run: |
           set -euo pipefail
           cd out
-          LC_ALL=C sha256sum $(ls -1 | grep -v '^SHA256SUMS\.txt$') > SHA256SUMS.txt
+          LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Release notes from CHANGELOG.md
         run: |
