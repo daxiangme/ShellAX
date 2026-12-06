@@ -50,11 +50,20 @@ pub fn download_url(m: &Manifest) -> String {
 /// 下载地址能否在应用内下载（指向文件，而不是 release 网页）。
 pub fn downloadable(m: &Manifest) -> bool {
     let u = download_url(m);
-    let name = file_name(&u);
+    let name = file_name(&u).to_ascii_lowercase();
     (u.starts_with("https://") || u.starts_with("http://"))
-        && [".exe", ".dmg", ".zip", ".msi", ".pkg"]
-            .iter()
-            .any(|x| name.to_ascii_lowercase().ends_with(x))
+        && [
+            ".exe",
+            ".dmg",
+            ".zip",
+            ".msi",
+            ".pkg",
+            ".appimage",
+            ".tar.gz",
+            ".deb",
+        ]
+        .iter()
+        .any(|x| name.ends_with(x))
 }
 
 fn file_name(url: &str) -> String {
@@ -132,15 +141,59 @@ fn http_err(e: ureq::Error) -> anyhow::Error {
     }
 }
 
-/// 期望的 SHA256：自定义 manifest 的 sha256 字段优先，否则读同一 release 的 SHA256SUMS.txt。
-/// 两者都没有时返回 None（不校验）。
-fn expected_sha(m: &Manifest, url: &str) -> Result<Option<String>> {
+/// 从 `SHA256SUMS.txt` 解析实际要下载的资产地址与校验值：
+/// 1. 优先匹配主地址（如 `ShellAX-vX.Y.Z-full-Setup-x64.exe` / `-base-` / Linux `.AppImage`）
+/// 2. Linux 若未发布 `.AppImage`，同版本形态退回 `.tar.gz`
+/// 3. 旧版 Release（不含 `-full-`/`-base-` 资产）或 `full` 版本形态可优雅退回无后缀旧命名
+pub fn pick_url_from_sums(primary_url: &str, sums: &str) -> Option<(String, String)> {
+    let primary_name = file_name(primary_url);
+    if let Some(h) = sum_for(sums, &primary_name) {
+        return Some((primary_url.to_string(), h));
+    }
+    let (dir, name) = primary_url.rsplit_once('/')?;
+
+    // Linux: if AppImage wasn't built in this release, fall back to same-edition .tar.gz.
+    if let Some(stem) = name.strip_suffix(".AppImage") {
+        let tar_name = format!("{stem}.tar.gz");
+        if let Some(h) = sum_for(sums, &tar_name) {
+            return Some((format!("{dir}/{tar_name}"), h));
+        }
+    }
+
+    // Legacy fallback: strip `-full-` or `-base-` for older releases that predate dual editions.
+    // Guard `-base-` so it never silently degrades into a `-full-` release when dual-edition assets exist.
+    let lower_sums = sums.to_ascii_lowercase();
+    let has_dual_assets = lower_sums.contains("-full-") || lower_sums.contains("-base-");
+    let lower_name = name.to_ascii_lowercase();
+    let allow_legacy = !has_dual_assets || lower_name.contains("-full-");
+    if allow_legacy {
+        for marker in ["-full-", "-base-"] {
+            if let Some(idx) = lower_name.find(marker) {
+                let legacy_name = format!("{}-{}", &name[..idx], &name[idx + marker.len()..]);
+                if let Some(h) = sum_for(sums, &legacy_name) {
+                    return Some((format!("{dir}/{legacy_name}"), h));
+                }
+                if let Some(stem) = legacy_name.strip_suffix(".AppImage") {
+                    let tar_name = format!("{stem}.tar.gz");
+                    if let Some(h) = sum_for(sums, &tar_name) {
+                        return Some((format!("{dir}/{tar_name}"), h));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 期望的下载地址与 SHA256：自定义 manifest 的 sha256 字段优先，否则读同一 release 的 SHA256SUMS.txt
+///（并在旧版 Release 或 Linux 无 AppImage 时自动回退到兼容文件名）。
+fn resolve_asset_and_sha(m: &Manifest, url: &str) -> Result<(String, Option<String>)> {
     let s = m.sha256.trim().to_ascii_lowercase();
     if !s.is_empty() && download_url(m) == m.url {
-        return Ok(Some(s));
+        return Ok((url.to_string(), Some(s)));
     }
     let Some(su) = sums_url(url) else {
-        return Ok(None);
+        return Ok((url.to_string(), None));
     };
     let body = retry(None, || {
         Ok(agent(&su, Duration::from_secs(20))?
@@ -151,14 +204,18 @@ fn expected_sha(m: &Manifest, url: &str) -> Result<Option<String>> {
             .into_string()?)
     })
     .with_context(|| "SHA256SUMS.txt")?;
-    sum_for(&body, &file_name(url))
-        .map(Some)
+    pick_url_from_sums(url, &body)
+        .map(|(resolved_url, hash)| (resolved_url, Some(hash)))
         .ok_or_else(|| anyhow!("SHA256SUMS.txt: no entry for {}", file_name(url)))
 }
 
 /// 下载并校验。成功后写入下载记录并返回。取消时返回错误 "cancelled"，并删除未完成的文件。
 pub fn download(m: &Manifest, data_dir: &Path, p: &Progress) -> Result<Record> {
-    let url = download_url(m);
+    let initial_url = download_url(m);
+    if file_name(&initial_url).is_empty() {
+        bail!("no installer for this platform");
+    }
+    let (url, expected) = resolve_asset_and_sha(m, &initial_url)?;
     let name = file_name(&url);
     if name.is_empty() {
         bail!("no installer for this platform");
@@ -166,7 +223,6 @@ pub fn download(m: &Manifest, data_dir: &Path, p: &Progress) -> Result<Record> {
     let dir = updates_dir(data_dir).join(&m.version);
     std::fs::create_dir_all(&dir)?;
     let dest = dir.join(&name);
-    let expected = expected_sha(m, &url)?;
     let size = fetch_to(&url, &dest, expected.as_deref(), p)?;
     let rec = Record {
         version: m.version.clone(),
@@ -439,7 +495,7 @@ try {
     Expand-Archive -LiteralPath $Source -DestinationPath $work -Force
     $new = Get-ChildItem -LiteralPath $work -Recurse -Filter 'shellax.exe' | Select-Object -First 1
     if (-not $new) { Note 'FAIL' '压缩包里没有 shellax.exe'; exit 1 }
-    foreach ($f in 'shellax.exe', 'shellax-cli.exe') {
+    foreach ($f in 'shellax.exe', 'shellax-cli.exe', 'edition.json', 'THIRD_PARTY_NOTICES.md') {
       $src = Join-Path $new.DirectoryName $f
       if (-not (Test-Path -LiteralPath $src)) { continue }
       $ok = $false
@@ -447,6 +503,33 @@ try {
         try { Copy-Item -LiteralPath $src -Destination (Join-Path $Dir $f) -Force; $ok = $true } catch { Start-Sleep -Milliseconds 500 }
       }
       if (-not $ok) { Note 'FAIL' "无法替换 $f（文件被占用或没有写入权限）"; exit 1 }
+    }
+    $extSrc = Join-Path $new.DirectoryName 'extensions'
+    if (Test-Path -LiteralPath $extSrc -PathType Container) {
+      $extDst = Join-Path $Dir 'extensions'
+      $extOld = Join-Path $Dir 'extensions.old'
+      $extNew = Join-Path $Dir 'extensions.new'
+      if (Test-Path -LiteralPath $extNew) { Remove-Item -LiteralPath $extNew -Recurse -Force -ErrorAction SilentlyContinue }
+      if (Test-Path -LiteralPath $extOld) { Remove-Item -LiteralPath $extOld -Recurse -Force -ErrorAction SilentlyContinue }
+      Copy-Item -LiteralPath $extSrc -Destination $extNew -Recurse -Force
+      $swapped = $false
+      for ($i = 0; $i -lt 60 -and -not $swapped; $i++) {
+        try {
+          if (Test-Path -LiteralPath $extDst) { Rename-Item -LiteralPath $extDst -NewName 'extensions.old' -Force }
+          Rename-Item -LiteralPath $extNew -NewName 'extensions' -Force
+          $swapped = $true
+        } catch {
+          if (-not (Test-Path -LiteralPath $extDst) -and (Test-Path -LiteralPath $extOld)) {
+            try { Rename-Item -LiteralPath $extOld -NewName 'extensions' -Force } catch {}
+          }
+          Start-Sleep -Milliseconds 500
+        }
+      }
+      if (-not $swapped) {
+        if (Test-Path -LiteralPath $extNew) { Remove-Item -LiteralPath $extNew -Recurse -Force -ErrorAction SilentlyContinue }
+        Note 'FAIL' '无法替换内置扩展目录 extensions（文件被占用或没有写入权限）'; exit 1
+      }
+      if (Test-Path -LiteralPath $extOld) { Remove-Item -LiteralPath $extOld -Recurse -Force -ErrorAction SilentlyContinue }
     }
   }
   Note 'OK' '更新完成'
@@ -744,13 +827,18 @@ mod tests {
             WIN_HELPER.matches('}').count()
         );
         assert!(WIN_HELPER.contains("Wait-Process"));
+        assert!(WIN_HELPER.contains("edition.json"));
+        assert!(WIN_HELPER.contains("Join-Path $new.DirectoryName 'extensions'"));
+        assert!(!WIN_HELPER.contains("LOCALAPPDATA"));
     }
     #[test]
     fn sums_and_urls() {
+        let h_full = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let h_base = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         let s = "abc  x\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF  ShellAX-v1.3.20-Setup-x64.exe\n";
         assert_eq!(
             sum_for(s, "ShellAX-v1.3.20-Setup-x64.exe").unwrap(),
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            h_full
         );
         assert!(sum_for(s, "x").is_none());
         assert_eq!(
@@ -758,5 +846,61 @@ mod tests {
             "https://github.com/a/b/releases/download/v1.3.20/SHA256SUMS.txt"
         );
         assert!(sums_url("https://example.com/x.exe").is_none());
+
+        // Legacy release fallback from edition-tagged URL
+        let (u, h) = pick_url_from_sums(
+            "https://github.com/a/b/releases/download/v1.3.20/ShellAX-v1.3.20-full-Setup-x64.exe",
+            s,
+        )
+        .unwrap();
+        assert_eq!(
+            u,
+            "https://github.com/a/b/releases/download/v1.3.20/ShellAX-v1.3.20-Setup-x64.exe"
+        );
+        assert_eq!(h, h_full);
+
+        // Dual-edition release picks exact edition and never downgrades base -> legacy full
+        let dual = format!(
+            "{h_full}  ShellAX-v1.6.0-full-Setup-x64.exe\n\
+             {h_full}  ShellAX-v1.6.0-Setup-x64.exe\n\
+             {h_base}  ShellAX-v1.6.0-base-linux-x86_64.tar.gz\n"
+        );
+        let (u_full, h_got) = pick_url_from_sums(
+            "https://github.com/a/b/releases/download/v1.6.0/ShellAX-v1.6.0-full-Setup-x64.exe",
+            &dual,
+        )
+        .unwrap();
+        assert!(u_full.ends_with("/ShellAX-v1.6.0-full-Setup-x64.exe"));
+        assert_eq!(h_got, h_full);
+
+        // Base Windows missing in dual-edition release must NOT silently fall back to legacy Full
+        assert!(pick_url_from_sums(
+            "https://github.com/a/b/releases/download/v1.6.0/ShellAX-v1.6.0-base-Setup-x64.exe",
+            &dual,
+        )
+        .is_none());
+
+        // Linux AppImage falls back to same-edition .tar.gz when AppImage isn't present
+        let (u_lin, h_lin) = pick_url_from_sums(
+            "https://github.com/a/b/releases/download/v1.6.0/ShellAX-v1.6.0-base-linux-x86_64.AppImage",
+            &dual,
+        )
+        .unwrap();
+        assert!(u_lin.ends_with("/ShellAX-v1.6.0-base-linux-x86_64.tar.gz"));
+        assert_eq!(h_lin, h_base);
+
+        // Linux packages are downloadable
+        assert!(downloadable(&Manifest {
+            version: "1.6.0".into(),
+            url: "https://github.com/a/b/releases/download/v1.6.0/ShellAX-v1.6.0-full-linux-x86_64.AppImage".into(),
+            notes: String::new(),
+            sha256: String::new(),
+        }));
+        assert!(downloadable(&Manifest {
+            version: "1.6.0".into(),
+            url: "https://github.com/a/b/releases/download/v1.6.0/ShellAX-v1.6.0-base-linux-x86_64.tar.gz".into(),
+            notes: String::new(),
+            sha256: String::new(),
+        }));
     }
 }

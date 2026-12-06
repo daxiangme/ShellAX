@@ -1,6 +1,8 @@
 name: ext-release
 
-# 扩展包发布：推送 ext-<id>-v<版本> 标签时构建并上传；手动触发默认只演练（dry run），不上传。
+# 扩展包发布：推送 ext-<id>-v<版本> 标签时构建并上传 WASM 扩展包与 win-ops 原生 sidecar；
+# 生成 extensions-v2.json（含 GitHub 主源与 Gitee 镜像）及兼容旧版的 index.json；
+# 手动触发默认演练（dry_run=true），不上传。
 on:
   push:
     tags: ["ext-*-v*"]
@@ -19,64 +21,512 @@ concurrency:
   group: ext-release
   cancel-in-progress: false
 
+env:
+  CARGO_TERM_COLOR: always
+  GITEE_REPO: daxiangme/ShellAX
+
 jobs:
-  build:
+  build-wasm:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - name: Test
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: extensions -> target
+      - name: Test WASM extensions
         working-directory: extensions
         run: cargo test --release
-      - name: Build wasm
+      - name: Build WASM packs
         working-directory: extensions
         run: cargo build --release --target wasm32-unknown-unknown
-      - name: Collect packs and index
+      - name: Collect WASM packs
+        run: |
+          set -euo pipefail
+          mkdir -p dist/wasm
+          python3 - <<'PY'
+          import hashlib, json, pathlib, re, shutil
+
+          root = pathlib.Path("extensions")
+          out_dir = pathlib.Path("dist/wasm")
+          packs = []
+          for d in sorted(root.iterdir()):
+              if not d.is_dir():
+                  continue
+              name = d.name
+              if name in ("sdk", "win-ops", "docker", "assets", "target") or name.startswith("."):
+                  continue
+              cargo = d / "Cargo.toml"
+              if not cargo.is_file():
+                  continue
+              text = cargo.read_text(encoding="utf-8")
+              m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+              if not m_ver:
+                  continue
+              ver = m_ver.group(1)
+              crate = ("ext_" + name).replace("-", "_")
+              src = root / "target" / "wasm32-unknown-unknown" / "release" / f"{crate}.wasm"
+              if not src.is_file():
+                  continue
+              dst = out_dir / f"{name}.wasm"
+              shutil.copy2(src, dst)
+              data = dst.read_bytes()
+              packs.append({
+                  "id": name,
+                  "version": ver,
+                  "size": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "file": f"{name}.wasm",
+              })
+          (pathlib.Path("dist") / "wasm-meta.json").write_text(
+              json.dumps(packs, indent=2) + "\n", encoding="utf-8"
+          )
+          print(f"Collected {len(packs)} WASM packs")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ext-wasm
+          path: dist/
+
+  build-winops:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: shellax-ext-winops.exe
+          - os: macos-15
+            target: aarch64-apple-darwin
+            bin: shellax-ext-winops
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bin: shellax-ext-winops
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check win-ops sidecar crate
+        id: check
+        shell: bash
+        run: |
+          if [ -f "extensions/win-ops/Cargo.toml" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Note: extensions/win-ops/Cargo.toml not present on this commit; skipping sidecar build."
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check.outputs.exists == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.exists == 'true'
+        with:
+          workspaces: extensions/win-ops -> target
+          key: winops-${{ matrix.target }}
+      - name: Test win-ops sidecar
+        if: steps.check.outputs.exists == 'true'
+        shell: bash
+        run: cargo test --manifest-path extensions/win-ops/Cargo.toml --release
+      - name: Build win-ops sidecar
+        if: steps.check.outputs.exists == 'true'
+        shell: bash
+        run: cargo build --manifest-path extensions/win-ops/Cargo.toml --release
+      - name: Ad-hoc sign macOS Mach-O sidecar
+        if: steps.check.outputs.exists == 'true' && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="extensions/win-ops/target/release/${{ matrix.bin }}"
+          chmod 755 "$BIN"
+          xattr -cr "$BIN"
+          codesign --force -s - "$BIN"
+          codesign --verify --strict --verbose=2 "$BIN"
+      - name: Package win-ops sidecar zip
+        if: steps.check.outputs.exists == 'true'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, time, zipfile
+
+          target = os.environ["TARGET"]
+          bin_name = os.environ["BIN_NAME"]
+          crate_dir = pathlib.Path("extensions/win-ops")
+          cargo_text = (crate_dir / "Cargo.toml").read_text(encoding="utf-8")
+          m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_text)
+          if not m_ver:
+              raise SystemExit("cannot read version from extensions/win-ops/Cargo.toml")
+          ver = m_ver.group(1)
+
+          bin_path = crate_dir / "target" / "release" / bin_name
+          if not bin_path.is_file():
+              raise SystemExit(f"missing built sidecar binary: {bin_path}")
+          bin_bytes = bin_path.read_bytes()
+          bin_sha = hashlib.sha256(bin_bytes).hexdigest()
+
+          meta = {
+              "id": "win-ops",
+              "version": ver,
+              "kind": "sidecar",
+              "category": "ops",
+              "protocol_api": 1,
+              "entry": bin_name,
+              "sha256": bin_sha,
+              "size": len(bin_bytes),
+              "installed_at": 0,
+          }
+          meta_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
+
+          out_dir = pathlib.Path("dist/sidecar")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          zip_name = f"shellax-ext-winops-{target}.zip"
+          zip_path = out_dir / zip_name
+
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              zi_bin = zipfile.ZipInfo(bin_name, date_time=(2026, 1, 1, 0, 0, 0))
+              zi_bin.compress_type = zipfile.ZIP_DEFLATED
+              zi_bin.external_attr = (0o100755 << 16)
+              zf.writestr(zi_bin, bin_bytes)
+
+              zi_meta = zipfile.ZipInfo("ext-meta.json", date_time=(2026, 1, 1, 0, 0, 0))
+              zi_meta.compress_type = zipfile.ZIP_DEFLATED
+              zi_meta.external_attr = (0o100644 << 16)
+              zf.writestr(zi_meta, meta_bytes)
+
+          zip_bytes = zip_path.read_bytes()
+          rec = {
+              "id": "win-ops",
+              "version": ver,
+              "target": target,
+              "entry": bin_name,
+              "file": zip_name,
+              "size": len(zip_bytes),
+              "sha256": hashlib.sha256(zip_bytes).hexdigest(),
+          }
+          (out_dir / f"meta-win-ops-{target}.json").write_text(
+              json.dumps(rec, indent=2) + "\n", encoding="utf-8"
+          )
+          print(f"Packaged {zip_path} ({len(zip_bytes)} bytes, sha256={rec['sha256']})")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.exists == 'true'
+        with:
+          name: ext-winops-${{ matrix.target }}
+          path: dist/sidecar/
+
+  publish:
+    needs: [build-wasm, build-winops]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: staging
+          merge-multiple: true
+      - name: Generate extensions-v2.json and legacy index.json
+        env:
+          REPO: ${{ github.repository }}
+          GITEE_REPO: ${{ env.GITEE_REPO }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          REPO="${GITHUB_REPOSITORY}"
-          echo '{"packs":[' > dist/index.json
-          first=1
-          for dir in extensions/*/; do
-            name=$(basename "$dir"); [ -f "$dir/Cargo.toml" ] || continue; [ "$name" = sdk ] && continue
-            id="$name"; crate=$(echo "ext_$id" | tr - _)
-            ver=$(grep -m1 '^version' "$dir/Cargo.toml" | cut -d'"' -f2)
-            src="extensions/target/wasm32-unknown-unknown/release/$crate.wasm"
-            [ -f "$src" ] || continue
-            cp "$src" "dist/$id.wasm"
-            sha=$(sha256sum "dist/$id.wasm" | cut -d' ' -f1); size=$(stat -c%s "dist/$id.wasm")
-            [ $first = 1 ] || echo ',' >> dist/index.json; first=0
-            printf '{"id":"%s","version":"%s","size":%s,"sha256":"%s","url":"https://github.com/%s/releases/download/ext-%s-v%s/%s.wasm"}' \
-              "$id" "$ver" "$size" "$sha" "$REPO" "$id" "$ver" "$id" >> dist/index.json
-          done
-          echo ']}' >> dist/index.json
-          python3 -m json.tool dist/index.json
+          python3 - <<'PY'
+          import datetime, json, os, pathlib, shutil
+
+          repo = os.environ["REPO"]
+          gitee_repo = os.environ["GITEE_REPO"]
+          staging = pathlib.Path("staging")
+          dist = pathlib.Path("dist")
+
+          gh_base = f"https://github.com/{repo}/releases/download"
+          gt_base = f"https://gitee.com/{gitee_repo}/releases/download"
+
+          WASM_META = {
+              "lang-zh": (
+                  "Chinese Language",
+                  "Pinyin conversion and Simplified/Traditional Chinese tools",
+                  [("pinyin", "lang"), ("zh_convert", "lang")],
+              ),
+              "worldtime": (
+                  "World Time",
+                  "World clock and IANA timezone conversion tools",
+                  [("world_clock", "time"), ("tz_convert", "time")],
+              ),
+              "image": (
+                  "Images & Barcodes",
+                  "QR code, barcode, image compression and watermark tools",
+                  [
+                      ("qr_gen", "image"),
+                      ("qr_decode", "image"),
+                      ("barcode", "image"),
+                      ("img_compress", "image"),
+                      ("img_watermark", "image"),
+                  ],
+              ),
+              "pdf": (
+                  "PDF Tools",
+                  "Merge, split, rotate, reorder, watermark and inspect PDF files",
+                  [
+                      ("pdf_merge", "pdf"),
+                      ("pdf_split", "pdf"),
+                      ("pdf_rotate", "pdf"),
+                      ("pdf_delete", "pdf"),
+                      ("pdf_reorder", "pdf"),
+                      ("pdf_watermark", "pdf"),
+                      ("pdf_pagenum", "pdf"),
+                      ("img_to_pdf", "pdf"),
+                      ("pdf_text", "pdf"),
+                      ("pdf_clean", "pdf"),
+                  ],
+              ),
+              "pdf-render": (
+                  "PDF Rendering",
+                  "Render PDF pages to PNG/JPEG images offline",
+                  [("pdf_to_img", "pdf")],
+              ),
+          }
+
+          extensions = []
+          v1_packs = []
+
+          # 1. Native win-ops sidecar artifacts across targets
+          winops_meta_files = sorted(staging.glob("meta-win-ops-*.json"))
+          if winops_meta_files:
+              artifacts = {}
+              winops_ver = "0.1.0"
+              for mf in winops_meta_files:
+                  rec = json.loads(mf.read_text(encoding="utf-8"))
+                  winops_ver = rec["version"]
+                  target = rec["target"]
+                  fname = rec["file"]
+                  src_zip = staging / fname
+                  if src_zip.is_file():
+                      shutil.copy2(src_zip, dist / fname)
+                  tag = f"ext-win-ops-v{winops_ver}"
+                  artifacts[target] = {
+                      "url": f"{gh_base}/{tag}/{fname}",
+                      "mirrors": [f"{gt_base}/{tag}/{fname}"],
+                      "size": rec["size"],
+                      "sha256": rec["sha256"],
+                      "entry": rec["entry"],
+                  }
+              extensions.append({
+                  "id": "win-ops",
+                  "name": "Windows Server Ops Suite",
+                  "description": "Embedded RDP, WinRM/PSRP remote management, and Windows Server operations suite",
+                  "kind": "sidecar",
+                  "category": "ops",
+                  "version": winops_ver,
+                  "protocol_api": 1,
+                  "min_app_version": "1.5.0",
+                  "sidebar_tool": "hosts",
+                  "presets": ["ops", "full"],
+                  "requires": [],
+                  "entry": "shellax-ext-winops",
+                  "artifacts": artifacts,
+                  "tools": [],
+              })
+
+          # 2. WASM toolbox packs
+          wasm_meta_path = staging / "wasm-meta.json"
+          wasm_packs = json.loads(wasm_meta_path.read_text(encoding="utf-8")) if wasm_meta_path.is_file() else []
+          for p in wasm_packs:
+              pid = p["id"]
+              ver = p["version"]
+              fname = p["file"]
+              src_wasm = staging / "wasm" / fname
+              if src_wasm.is_file():
+                  shutil.copy2(src_wasm, dist / fname)
+              tag = f"ext-{pid}-v{ver}"
+              gh_url = f"{gh_base}/{tag}/{fname}"
+              gt_url = f"{gt_base}/{tag}/{fname}"
+              name, desc, tools_spec = WASM_META.get(pid, (pid, "", []))
+              tools = [{"id": tid, "cat": cat} for tid, cat in tools_spec]
+
+              v1_packs.append({
+                  "id": pid,
+                  "version": ver,
+                  "size": p["size"],
+                  "sha256": p["sha256"],
+                  "url": gh_url,
+                  "tools": tools,
+              })
+              extensions.append({
+                  "id": pid,
+                  "name": name,
+                  "description": desc,
+                  "kind": "wasm",
+                  "category": "toolbox",
+                  "version": ver,
+                  "protocol_api": 1,
+                  "min_app_version": "1.0.0",
+                  "sidebar_tool": "tools",
+                  "presets": ["full"],
+                  "requires": [],
+                  "entry": "pack.wasm",
+                  "url": gh_url,
+                  "mirrors": [gt_url],
+                  "size": p["size"],
+                  "sha256": p["sha256"],
+                  "artifacts": {
+                      "wasm32": {
+                          "url": gh_url,
+                          "mirrors": [gt_url],
+                          "size": p["size"],
+                          "sha256": p["sha256"],
+                          "entry": "pack.wasm",
+                      }
+                  },
+                  "tools": tools,
+              })
+
+          catalog_v2 = {
+              "schema_version": 2,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "extensions": extensions,
+              "presets": {
+                  "base": {
+                      "sidebar": ["hosts", "sftp", "ports", "tools"],
+                      "packs": [],
+                  },
+                  "ops": {
+                      "sidebar": ["hosts", "sftp", "ports", "tools"],
+                      "packs": ["win-ops"],
+                  },
+                  "dev": {
+                      "sidebar": ["hosts", "agents", "sftp", "database", "redis", "docker", "brew", "ports", "tools"],
+                      "packs": ["docker"],
+                  },
+                  "full": {
+                      "sidebar": ["hosts", "agents", "sftp", "database", "redis", "docker", "brew", "ports", "tools"],
+                      "packs": ["win-ops", "docker", "lang-zh", "worldtime", "image", "pdf", "pdf-render"],
+                  },
+              },
+          }
+
+          (dist / "extensions-v2.json").write_text(
+              json.dumps(catalog_v2, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+          )
+          (dist / "index.json").write_text(
+              json.dumps({"packs": v1_packs}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+          )
+          PY
+          python3 -m json.tool dist/extensions-v2.json >/dev/null
+          python3 -m json.tool dist/index.json >/dev/null
           ls -la dist
       - uses: actions/upload-artifact@v4
         with:
           name: ext-packs
           path: dist/
-      - name: Publish
+      - name: Publish to GitHub Releases
         # 扩展包 Release 一律不标为“最新”，应用内更新检查只看 v* 正式版
         if: github.event_name == 'push' || inputs.dry_run == false
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # 标签推送：只发布该标签对应的包；手动触发（dry_run=false）：发布索引里全部包，缺的 Release 补建（标签不存在时在当前提交上创建）。
           if [ "${GITHUB_EVENT_NAME}" = push ]; then
-            ids=$(echo "${GITHUB_REF_NAME}" | sed -E 's/^ext-(.*)-v[^-]+$/\1/')
+            ids=$(echo "${GITHUB_REF_NAME}" | sed -E 's/^ext-(.+)-v[0-9].*$/\1/')
           else
-            ids=$(python3 -c "import json;print(' '.join(p['id'] for p in json.load(open('dist/index.json'))['packs']))")
+            ids=$(python3 -c "import json;print(' '.join(e['id'] for e in json.load(open('dist/extensions-v2.json'))['extensions']))")
           fi
           for id in $ids; do
-            ver=$(python3 -c "import json,sys;print(next(p['version'] for p in json.load(open('dist/index.json'))['packs'] if p['id']==sys.argv[1]))" "$id")
+            ver=$(python3 -c "import json,sys;print(next(e['version'] for e in json.load(open('dist/extensions-v2.json'))['extensions'] if e['id']==sys.argv[1]))" "$id")
+            files=$(python3 -c "import json,sys; e=next(x for x in json.load(open('dist/extensions-v2.json'))['extensions'] if x['id']==sys.argv[1]); print(' '.join(sorted({a['url'].rsplit('/',1)[-1] for a in e.get('artifacts',{}).values() if a.get('url')})))" "$id")
             tag="ext-$id-v$ver"
             gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --target "${GITHUB_SHA}" --title "$tag" --notes "扩展包 $id $ver" --latest=false
-            gh release upload "$tag" "dist/$id.wasm" --clobber
+            for f in $files; do
+              [ -f "dist/$f" ] || continue
+              gh release upload "$tag" "dist/$f" --clobber
+            done
           done
-          gh release view ext-index >/dev/null 2>&1 || gh release create ext-index --target "${GITHUB_SHA}" --title ext-index --notes "扩展包索引" --latest=false
-          gh release upload ext-index dist/index.json --clobber
+          gh release view ext-index >/dev/null 2>&1 || gh release create ext-index --target "${GITHUB_SHA}" --title ext-index --notes "扩展包索引 (v1 + v2)" --latest=false
+          gh release upload ext-index dist/index.json dist/extensions-v2.json --clobber
+      - name: Mirror to Gitee Releases (optional, when GITEE_TOKEN secret is configured)
+        if: github.event_name == 'push' || inputs.dry_run == false
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_REPO: ${{ env.GITEE_REPO }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_TOKEN:-}" ]; then
+            echo "GITEE_TOKEN not configured; skipping automated Gitee mirror upload (mirror URLs are already embedded in extensions-v2.json)."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, pathlib, re, subprocess, urllib.error, urllib.parse, urllib.request
+
+          token = os.environ["GITEE_TOKEN"]
+          repo = os.environ["GITEE_REPO"]
+          event = os.environ["GITHUB_EVENT_NAME"]
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          sha = os.environ["GITHUB_SHA"]
+          api = f"https://gitee.com/api/v5/repos/{repo}/releases"
+
+          catalog = json.loads(pathlib.Path("dist/extensions-v2.json").read_text(encoding="utf-8"))
+          if event == "push":
+              m = re.match(r"^ext-(.+)-v[0-9].*$", ref_name)
+              target_ids = [m.group(1)] if m else []
+          else:
+              target_ids = [e["id"] for e in catalog["extensions"]]
+
+          def ensure_release(tag: str, title: str, body: str) -> int:
+              url = f"{api}/tags/{urllib.parse.quote(tag, safe='')}?access_token={urllib.parse.quote(token, safe='')}"
+              try:
+                  with urllib.request.urlopen(url, timeout=30) as resp:
+                      return json.loads(resp.read().decode("utf-8"))["id"]
+              except urllib.error.HTTPError as e:
+                  if e.code != 404:
+                      raise
+              payload = urllib.parse.urlencode({
+                  "access_token": token,
+                  "tag_name": tag,
+                  "name": title,
+                  "body": body,
+                  "target_commitish": sha,
+                  "prerelease": "true",
+              }).encode("utf-8")
+              req = urllib.request.Request(api, data=payload, method="POST")
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))["id"]
+
+          def upload_asset(rel_id: int, file_path: pathlib.Path) -> None:
+              # Delete same-named attach file if already present, then upload fresh copy.
+              list_url = f"{api}/{rel_id}/attach_files?access_token={urllib.parse.quote(token, safe='')}"
+              with urllib.request.urlopen(list_url, timeout=30) as resp:
+                  existing = json.loads(resp.read().decode("utf-8"))
+              for item in existing:
+                  if item.get("name") == file_path.name:
+                      del_url = f"{api}/{rel_id}/attach_files/{item['id']}?access_token={urllib.parse.quote(token, safe='')}"
+                      urllib.request.urlopen(urllib.request.Request(del_url, method="DELETE"), timeout=30).read()
+              subprocess.run(
+                  [
+                      "curl", "-fsSL", "-X", "POST",
+                      "-F", f"access_token={token}",
+                      "-F", f"file=@{file_path}",
+                      f"{api}/{rel_id}/attach_files",
+                  ],
+                  check=True,
+              )
+
+          for ext in catalog["extensions"]:
+              eid = ext["id"]
+              if eid not in target_ids:
+                  continue
+              tag = f"ext-{eid}-v{ext['version']}"
+              rel_id = ensure_release(tag, tag, f"ShellAX extension {eid} {ext['version']}")
+              files = sorted({a["url"].rsplit("/", 1)[-1] for a in ext.get("artifacts", {}).values() if a.get("url")})
+              for fname in files:
+                  fp = pathlib.Path("dist") / fname
+                  if fp.is_file():
+                      upload_asset(rel_id, fp)
+
+          idx_rel = ensure_release("ext-index", "ext-index", "ShellAX extension index (v1 + v2)")
+          upload_asset(idx_rel, pathlib.Path("dist/index.json"))
+          upload_asset(idx_rel, pathlib.Path("dist/extensions-v2.json"))
+          print("Gitee mirror upload complete.")
+          PY

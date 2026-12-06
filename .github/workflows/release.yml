@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to build and publish (e.g. v0.1.11)'
+        description: 'Existing tag to build and publish (e.g. v1.5.1)'
         required: true
 
 permissions:
@@ -17,7 +17,78 @@ env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
+  extensions-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: extensions -> target
+      - name: Build WASM extension packs
+        working-directory: extensions
+        run: cargo build --release --target wasm32-unknown-unknown
+      - name: Stage WASM packs for offline Full installers
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, pathlib, re, shutil
+
+          root = pathlib.Path("extensions")
+          stage = pathlib.Path("ext-wasm")
+          stage.mkdir(parents=True, exist_ok=True)
+          count = 0
+          for d in sorted(root.iterdir()):
+              if not d.is_dir():
+                  continue
+              name = d.name
+              if name in ("sdk", "win-ops", "docker", "assets", "target") or name.startswith("."):
+                  continue
+              cargo = d / "Cargo.toml"
+              if not cargo.is_file():
+                  continue
+              text = cargo.read_text(encoding="utf-8")
+              m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+              if not m_ver:
+                  continue
+              ver = m_ver.group(1)
+              crate = ("ext_" + name).replace("-", "_")
+              src = root / "target" / "wasm32-unknown-unknown" / "release" / f"{crate}.wasm"
+              if not src.is_file():
+                  continue
+              pack_dir = stage / name
+              pack_dir.mkdir(parents=True, exist_ok=True)
+              dst = pack_dir / "pack.wasm"
+              shutil.copy2(src, dst)
+              data = dst.read_bytes()
+              meta = {
+                  "id": name,
+                  "version": ver,
+                  "kind": "wasm",
+                  "category": "toolbox",
+                  "protocol_api": 1,
+                  "entry": "pack.wasm",
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "size": len(data),
+                  "installed_at": 0,
+              }
+              (pack_dir / "ext-meta.json").write_text(
+                  json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+              )
+              count += 1
+          print(f"Staged {count} WASM packs into ext-wasm/")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ext-wasm
+          path: ext-wasm/
+
   windows:
+    needs: [extensions-wasm]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,21 +98,73 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-targets: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ext-wasm
+          path: stage-ext
       - name: Install NSIS
         shell: pwsh
         run: |
           if (-not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) { choco install nsis -y --no-progress }
-      - name: Build and package (installer + portable zip)
+      - name: Build core binaries
         shell: pwsh
-        run: pwsh -File tools\package_win.ps1 -Out dist -Makensis 'C:\Program Files (x86)\NSIS\makensis.exe'
+        run: cargo build --profile dist --bin shellax --bin shellax-cli
+      - name: Build win-ops sidecar and offline ops pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = 'extensions\win-ops\Cargo.toml'
+          if (-not (Test-Path $manifest)) {
+            Write-Host 'Note: extensions\win-ops not present on this tag; skipping sidecar.'
+            exit 0
+          }
+          cargo build --manifest-path $manifest --release
+          $bin = 'extensions\win-ops\target\release\shellax-ext-winops.exe'
+          if (-not (Test-Path $bin)) { throw "missing $bin" }
+
+          $cargoToml = Get-Content $manifest -Raw
+          $ver = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.1.0' }
+          $sha = (Get-FileHash $bin -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $bin).Length
+
+          $winOpsStage = 'stage-ext\win-ops'
+          New-Item -ItemType Directory -Path $winOpsStage -Force | Out-Null
+          Copy-Item $bin (Join-Path $winOpsStage 'shellax-ext-winops.exe') -Force
+
+          $meta = [ordered]@{
+            id           = 'win-ops'
+            version      = $ver
+            kind         = 'sidecar'
+            category     = 'ops'
+            protocol_api = 1
+            entry        = 'shellax-ext-winops.exe'
+            sha256       = $sha
+            size         = $size
+            installed_at = 0
+          }
+          $metaJson = ($meta | ConvertTo-Json -Depth 4) + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $winOpsStage 'ext-meta.json'), $metaJson, [System.Text.UTF8Encoding]::new($false))
+
+          New-Item -ItemType Directory -Path 'dist' -Force | Out-Null
+          $opsZip = "dist\ShellAX-$($env:TAG)-extensions-ops-x86_64-pc-windows-msvc.zip"
+          Remove-Item $opsZip -ErrorAction SilentlyContinue
+          Compress-Archive -Path (Join-Path $winOpsStage '*') -DestinationPath $opsZip -CompressionLevel Optimal
+      - name: Package Full edition (default, offline extensions)
+        shell: pwsh
+        run: pwsh -File tools\package_win.ps1 -SkipBuild -Edition full -ExtDir stage-ext -Out dist -Makensis 'C:\Program Files (x86)\NSIS\makensis.exe'
+      - name: Package Base edition (core only)
+        shell: pwsh
+        run: pwsh -File tools\package_win.ps1 -SkipBuild -Edition base -Out dist -Makensis 'C:\Program Files (x86)\NSIS\makensis.exe'
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: |
             dist/ShellAX-*-Setup-x64.exe
             dist/ShellAX-*-portable-x64.zip
+            dist/ShellAX-*-extensions-ops-*.zip
 
   macos:
+    needs: [extensions-wasm]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -51,81 +174,175 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-targets: false
-      - name: Build
+      - uses: actions/download-artifact@v4
+        with:
+          name: ext-wasm
+          path: stage-ext
+      - name: Build core binaries
         run: cargo build --profile dist --bin shellax --bin shellax-cli
-      - name: Package .app and .dmg (unsigned)
+      - name: Build win-ops sidecar and offline ops pack
         run: |
           set -euo pipefail
-          VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          NUM=${VER%%-*}  # 预发布后缀不进数字版本号
-          APP=dist/ShellAX.app
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp target/dist/shellax target/dist/shellax-cli "$APP/Contents/MacOS/"
-          cp packaging/macos/shellax.icns "$APP/Contents/Resources/ShellAX.icns"
-          cat > "$APP/Contents/Info.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>CFBundleName</key><string>ShellAX</string>
-            <key>CFBundleDisplayName</key><string>ShellAX</string>
-            <key>CFBundleIdentifier</key><string>com.daxiangme.shellax</string>
-            <key>CFBundleExecutable</key><string>shellax</string>
-            <key>CFBundleIconFile</key><string>ShellAX</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>${NUM}</string>
-            <key>CFBundleVersion</key><string>${NUM}</string>
-            <key>LSMinimumSystemVersion</key><string>12.0</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict></plist>
-          PLIST
-          # ad-hoc 签名（无 Developer ID，不做公证）；arm64 必须有一致的签名，否则会提示"已损坏"
-          xattr -cr "$APP"
-          codesign --force -s - "$APP/Contents/MacOS/shellax-cli"
-          codesign --force --deep -s - "$APP"
-          codesign --verify --deep --strict --verbose=2 "$APP"
-          # 拖拽安装布局：ShellAX.app + Applications 快捷方式
-          brew install create-dmg || true
-          VER_TAG="v${VER}"
-          DMG="dist/ShellAX-${VER_TAG}-macos-aarch64.dmg"
-          ZIP="ShellAX-${VER_TAG}-macos-aarch64.zip"
-          STAGE=$(mktemp -d); ditto "$APP" "$STAGE/ShellAX.app"
-          ok=0
-          for i in 1 2 3 4 5; do
-            rm -f "$DMG"
-            if command -v create-dmg >/dev/null && create-dmg --volname ShellAX \
-                 --window-pos 200 120 --window-size 600 380 --icon-size 110 \
-                 --icon ShellAX.app 160 180 --hide-extension ShellAX.app \
-                 --app-drop-link 440 180 --no-internet-enable --hdiutil-retries 10 \
-                 "$DMG" "$STAGE"; then ok=1; break; fi
-            echo "create-dmg 第 $i 次失败，稍后重试"; sleep 10
-          done
-          if [ $ok = 0 ]; then
-            echo "改用 hdiutil 生成（无窗口布局）"
-            ln -s /Applications "$STAGE/Applications"
-            for i in 1 2 3 4 5; do
-              rm -f "$DMG"
-              hdiutil create -volname ShellAX -srcfolder "$STAGE" -ov -format UDZO "$DMG" && ok=1 && break
-              sleep 10
-            done
+          if [ ! -f extensions/win-ops/Cargo.toml ]; then
+            echo "Note: extensions/win-ops not present on this tag; skipping sidecar."
+            exit 0
           fi
-          [ $ok = 1 ]
-          # 校验 dmg 内容
-          MNT=$(mktemp -d)
-          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
-          ls -la "$MNT"
-          test -d "$MNT/ShellAX.app" && test -L "$MNT/Applications"
-          codesign --verify --deep --strict "$MNT/ShellAX.app"
-          for i in 1 2 3 4 5; do hdiutil detach "$MNT" && break || sleep 5; done
-          (cd dist && ditto -c -k --keepParent ShellAX.app "$ZIP")
+          cargo build --manifest-path extensions/win-ops/Cargo.toml --release
+          BIN="extensions/win-ops/target/release/shellax-ext-winops"
+          chmod 755 "$BIN"
+          xattr -cr "$BIN"
+          codesign --force -s - "$BIN"
+          codesign --verify --strict --verbose=2 "$BIN"
+
+          mkdir -p stage-ext/win-ops dist
+          cp "$BIN" stage-ext/win-ops/shellax-ext-winops
+          chmod 755 stage-ext/win-ops/shellax-ext-winops
+          codesign --force -s - stage-ext/win-ops/shellax-ext-winops
+
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, zipfile
+
+          cargo_text = pathlib.Path("extensions/win-ops/Cargo.toml").read_text(encoding="utf-8")
+          m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_text)
+          ver = m_ver.group(1) if m_ver else "0.1.0"
+          bin_path = pathlib.Path("stage-ext/win-ops/shellax-ext-winops")
+          bin_bytes = bin_path.read_bytes()
+          meta = {
+              "id": "win-ops",
+              "version": ver,
+              "kind": "sidecar",
+              "category": "ops",
+              "protocol_api": 1,
+              "entry": "shellax-ext-winops",
+              "sha256": hashlib.sha256(bin_bytes).hexdigest(),
+              "size": len(bin_bytes),
+              "installed_at": 0,
+          }
+          meta_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
+          (pathlib.Path("stage-ext/win-ops/ext-meta.json")).write_bytes(meta_bytes)
+
+          ops_zip = pathlib.Path(f"dist/ShellAX-{os.environ['TAG']}-extensions-ops-aarch64-apple-darwin.zip")
+          with zipfile.ZipFile(ops_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              zi_bin = zipfile.ZipInfo("shellax-ext-winops", date_time=(2026, 1, 1, 0, 0, 0))
+              zi_bin.compress_type = zipfile.ZIP_DEFLATED
+              zi_bin.external_attr = (0o100755 << 16)
+              zf.writestr(zi_bin, bin_bytes)
+
+              zi_meta = zipfile.ZipInfo("ext-meta.json", date_time=(2026, 1, 1, 0, 0, 0))
+              zi_meta.compress_type = zipfile.ZIP_DEFLATED
+              zi_meta.external_attr = (0o100644 << 16)
+              zf.writestr(zi_meta, meta_bytes)
+          PY
+      - name: Install create-dmg
+        run: brew install create-dmg || true
+      - name: Package Full edition (.dmg + .zip, unified icon/notices + offline extensions)
+        run: bash tools/package_mac.sh --no-build --edition full --ext-dir stage-ext --out dist
+      - name: Package Base edition (.dmg + .zip, core only)
+        run: bash tools/package_mac.sh --no-build --edition base --out dist
       - uses: actions/upload-artifact@v4
         with:
           name: macos
           path: |
             dist/ShellAX-*-macos-aarch64.dmg
             dist/ShellAX-*-macos-aarch64.zip
+            dist/ShellAX-*-extensions-ops-*.zip
+
+  linux:
+    needs: [extensions-wasm]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake clang \
+            libssl-dev libfontconfig1-dev libfreetype-dev \
+            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libvulkan-dev libasound2-dev libdbus-1-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ext-wasm
+          path: stage-ext
+      - name: Build core binaries
+        run: cargo build --profile dist --bin shellax --bin shellax-cli
+      - name: Build win-ops sidecar and offline ops pack
+        run: |
+          set -euo pipefail
+          if [ ! -f extensions/win-ops/Cargo.toml ]; then
+            echo "Note: extensions/win-ops not present on this tag; skipping sidecar."
+            exit 0
+          fi
+          cargo build --manifest-path extensions/win-ops/Cargo.toml --release
+          BIN="extensions/win-ops/target/release/shellax-ext-winops"
+          chmod 755 "$BIN"
+          mkdir -p stage-ext/win-ops dist
+          cp "$BIN" stage-ext/win-ops/shellax-ext-winops
+          chmod 755 stage-ext/win-ops/shellax-ext-winops
+
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, zipfile
+
+          cargo_text = pathlib.Path("extensions/win-ops/Cargo.toml").read_text(encoding="utf-8")
+          m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_text)
+          ver = m_ver.group(1) if m_ver else "0.1.0"
+          bin_path = pathlib.Path("stage-ext/win-ops/shellax-ext-winops")
+          bin_bytes = bin_path.read_bytes()
+          meta = {
+              "id": "win-ops",
+              "version": ver,
+              "kind": "sidecar",
+              "category": "ops",
+              "protocol_api": 1,
+              "entry": "shellax-ext-winops",
+              "sha256": hashlib.sha256(bin_bytes).hexdigest(),
+              "size": len(bin_bytes),
+              "installed_at": 0,
+          }
+          meta_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
+          (pathlib.Path("stage-ext/win-ops/ext-meta.json")).write_bytes(meta_bytes)
+
+          ops_zip = pathlib.Path(f"dist/ShellAX-{os.environ['TAG']}-extensions-ops-x86_64-unknown-linux-gnu.zip")
+          with zipfile.ZipFile(ops_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              zi_bin = zipfile.ZipInfo("shellax-ext-winops", date_time=(2026, 1, 1, 0, 0, 0))
+              zi_bin.compress_type = zipfile.ZIP_DEFLATED
+              zi_bin.external_attr = (0o100755 << 16)
+              zf.writestr(zi_bin, bin_bytes)
+
+              zi_meta = zipfile.ZipInfo("ext-meta.json", date_time=(2026, 1, 1, 0, 0, 0))
+              zi_meta.compress_type = zipfile.ZIP_DEFLATED
+              zi_meta.external_attr = (0o100644 << 16)
+              zf.writestr(zi_meta, meta_bytes)
+          PY
+      - name: Install appimagetool (best-effort)
+        run: |
+          if curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage; then
+            chmod +x /tmp/appimagetool
+            echo "APPIMAGETOOL=/tmp/appimagetool" >> "$GITHUB_ENV"
+          else
+            echo "Warning: failed to download appimagetool; continuing with tar.gz only."
+          fi
+      - name: Package Full edition (tar.gz + AppImage)
+        run: bash tools/package_linux.sh --no-build --edition full --ext-dir stage-ext --out dist
+      - name: Package Base edition (tar.gz + AppImage)
+        run: bash tools/package_linux.sh --no-build --edition base --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/ShellAX-*-linux-x86_64.tar.gz
+            dist/ShellAX-*-linux-x86_64.AppImage
+            dist/ShellAX-*-extensions-ops-*.zip
 
   publish:
-    needs: [windows, macos]
+    needs: [windows, macos, linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -135,24 +352,46 @@ jobs:
         with:
           path: out
           merge-multiple: true
-      - name: Legacy unversioned aliases (<= v1.3.18 auto-update compatibility)
+      - name: Legacy aliases pointing to Full (<= v1.5.0 & <= v1.3.18 auto-updater compatibility)
         run: |
           set -euo pipefail
           cd out
+          rm -f SHA256SUMS.txt
           for suffix in Setup-x64.exe portable-x64.zip macos-aarch64.dmg macos-aarch64.zip; do
-            src=$(ls -1 ShellAX-v*-"${suffix}" | head -n1)
+            src="ShellAX-${TAG}-full-${suffix}"
+            if [ ! -f "$src" ]; then
+              src=$(ls -1 ShellAX-v*-full-"${suffix}" | head -n1)
+            fi
+            # <= v1.5.0 versioned legacy alias
+            cp -f "$src" "ShellAX-${TAG}-${suffix}"
+            # <= v1.3.18 unversioned legacy alias
             cp -f "$src" "ShellAX-${suffix}"
           done
-      - name: Checksums
-        run: cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Generate complete SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd out
+          LC_ALL=C sha256sum $(ls -1 | grep -v '^SHA256SUMS\.txt$') > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - name: Release notes from CHANGELOG.md
         run: |
           set -euo pipefail
           python3 tools/release_notes.py "$TAG" changelog.md
           {
             echo "### 下载 / Downloads（${TAG}）"
-            echo "- Windows x64：\`ShellAX-${TAG}-Setup-x64.exe\`（安装包）或 \`ShellAX-${TAG}-portable-x64.zip\`（便携版）"
-            echo "- macOS Apple Silicon：\`ShellAX-${TAG}-macos-aarch64.dmg\` 或 \`ShellAX-${TAG}-macos-aarch64.zip\`"
+            echo
+            echo "**完整版（Full，默认推荐 — 内置全部官方扩展，完全离线可用）**"
+            echo "- Windows x64：\`ShellAX-${TAG}-full-Setup-x64.exe\`（安装包，支持组件选择）或 \`ShellAX-${TAG}-full-portable-x64.zip\`（便携版）"
+            echo "- macOS Apple Silicon：\`ShellAX-${TAG}-full-macos-aarch64.dmg\` 或 \`ShellAX-${TAG}-full-macos-aarch64.zip\`"
+            echo "- Linux x86_64：\`ShellAX-${TAG}-full-linux-x86_64.AppImage\` 或 \`ShellAX-${TAG}-full-linux-x86_64.tar.gz\`"
+            echo
+            echo "**基础版（Base — 仅核心程序，体积更小，按需在应用内在线或离线安装扩展）**"
+            echo "- Windows x64：\`ShellAX-${TAG}-base-Setup-x64.exe\` 或 \`ShellAX-${TAG}-base-portable-x64.zip\`"
+            echo "- macOS Apple Silicon：\`ShellAX-${TAG}-base-macos-aarch64.dmg\` 或 \`ShellAX-${TAG}-base-macos-aarch64.zip\`"
+            echo "- Linux x86_64：\`ShellAX-${TAG}-base-linux-x86_64.AppImage\` 或 \`ShellAX-${TAG}-base-linux-x86_64.tar.gz\`"
+            echo
+            echo "**离线运维扩展包（供基础版或内网环境本地导入）**"
+            echo "- \`ShellAX-${TAG}-extensions-ops-<target>.zip\`（含 Windows 运维套件 \`win-ops\`）"
             echo
             echo "### 注意 / Notes"
             echo "- macOS：打开 dmg 后把 ShellAX 拖到 Applications。应用仅做 ad-hoc 签名、未公证，首次打开若提示“无法验证”，请在“应用程序”里右键 ShellAX →“打开”，或到“系统设置 → 隐私与安全性”点“仍要打开”，或执行 \`xattr -dr com.apple.quarantine /Applications/ShellAX.app\`。"

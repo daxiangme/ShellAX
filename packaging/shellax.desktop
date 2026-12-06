@@ -2,7 +2,7 @@
 Type=Application
 Name=ShellAX
 Comment=SSH / Agent terminal
-Exec=shellax-app %u
+Exec=shellax %u
 Icon=shellax
 Terminal=false
 Categories=System;TerminalEmulator;Network;
