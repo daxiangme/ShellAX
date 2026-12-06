@@ -18,11 +18,12 @@ impl Root {
         if i >= self.tabs.len() {
             return;
         }
-        let node = Self::save_node(&self.tabs[i].layout, cx);
-        let name = self.tabs[i].name.clone();
-        self.closed_tabs.push((node, name));
-        if self.closed_tabs.len() > CLOSED_MAX {
-            self.closed_tabs.remove(0);
+        if let Some(node) = Self::save_node(&self.tabs[i].layout, cx) {
+            let name = self.tabs[i].name.clone();
+            self.closed_tabs.push((node, name));
+            if self.closed_tabs.len() > CLOSED_MAX {
+                self.closed_tabs.remove(0);
+            }
         }
         let module = Self::tab_module(&self.tabs[i], cx);
         let tab = self.tabs.remove(i);
@@ -90,7 +91,9 @@ impl Root {
     /// Same panes (fresh shells in the same cwd / hosts), inserted right after `i`.
     fn duplicate_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(i) else { return };
-        let mut node = Self::save_node(&tab.layout, cx);
+        let Some(mut node) = Self::save_node(&tab.layout, cx) else {
+            return;
+        };
         node.strip_agent_sessions();
         let name = tab.name.clone();
         self.insert_tab_from(node, name, i + 1, window, cx);
@@ -109,20 +112,19 @@ impl Root {
     /// file (shells start fresh in the same cwd / reconnect, like a restored layout).
     fn move_to_window(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(i) else { return };
+        let mut ids = Vec::new();
+        let Some(node) = Self::save_node_with_ids(&tab.layout, cx, &mut ids) else {
+            return;
+        };
         let l = ssh_term_proto::session_store::LayoutSave {
             version: 1,
             saved_at: chrono::Local::now().to_rfc3339(),
             active: 0,
-            tabs: vec![Self::save_node(&tab.layout, cx)],
+            tabs: vec![node],
             names: vec![tab.name.clone()],
             tasks: vec![tab.task.clone()],
             agent_tabs: vec![Self::tab_module(tab, cx) == crate::activity::Tool::Agents],
-            pane_ids: vec![tab
-                .layout
-                .leaves()
-                .iter()
-                .map(|p| p.read(cx).pane_id.clone())
-                .collect()],
+            pane_ids: vec![ids],
             active_by_module: Default::default(),
         };
         let dir = crate::data_dir().join("windows");

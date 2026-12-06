@@ -3282,25 +3282,40 @@ impl Root {
 
     // ---- layout persistence (PRD 3.6)
     /// Saved form of one tab's split tree (layout file, duplicate, reopen, move to window).
-    fn save_node(n: &Node<Entity<TermView>>, cx: &App) -> ssh_term_proto::session_store::NodeSave {
+    /// Returns `None` for non-persisted embedded views (Tool / Brew / Port / BatchOps) so they
+    /// are dropped on save instead of turning into phantom local terminals.
+    pub(crate) fn save_node(
+        n: &Node<Entity<TermView>>,
+        cx: &App,
+    ) -> Option<ssh_term_proto::session_store::NodeSave> {
+        let mut ids = Vec::new();
+        Self::save_node_with_ids(n, cx, &mut ids)
+    }
+    pub(crate) fn save_node_with_ids(
+        n: &Node<Entity<TermView>>,
+        cx: &App,
+        ids: &mut Vec<String>,
+    ) -> Option<ssh_term_proto::session_store::NodeSave> {
         use ssh_term_proto::session_store::{resume_command, NodeSave, PaneSave};
         match n {
             Node::Leaf(v) => {
                 let v = v.read(cx);
                 if let Some(sv) = &v.sftp {
-                    return NodeSave::Leaf {
+                    ids.push(v.pane_id.clone());
+                    return Some(NodeSave::Leaf {
                         pane: sv.read(cx).save(),
-                    };
+                    });
                 }
                 if let Some(dv) = &v.db {
-                    return NodeSave::Leaf {
+                    ids.push(v.pane_id.clone());
+                    return Some(NodeSave::Leaf {
                         pane: dv.read(cx).save(cx),
-                    };
+                    });
                 }
                 if let Some(e) = &v.embed {
-                    if let Some(pane) = e.save(cx) {
-                        return NodeSave::Leaf { pane };
-                    }
+                    let pane = e.save(cx)?;
+                    ids.push(v.pane_id.clone());
+                    return Some(NodeSave::Leaf { pane });
                 }
                 let resume = v
                     .resume_command_for_snapshot()
@@ -3332,54 +3347,56 @@ impl Root {
                         agent_session,
                     },
                 };
-                NodeSave::Leaf { pane }
+                ids.push(v.pane_id.clone());
+                Some(NodeSave::Leaf { pane })
             }
-            Node::Split { dir, ratio, a, b } => NodeSave::Split {
-                vertical: *dir == Dir::Vertical,
-                ratio: *ratio,
-                a: Box::new(Self::save_node(a, cx)),
-                b: Box::new(Self::save_node(b, cx)),
-            },
+            Node::Split { dir, ratio, a, b } => {
+                let sa = Self::save_node_with_ids(a, cx, ids);
+                let sb = Self::save_node_with_ids(b, cx, ids);
+                collapse_split_save(*dir == Dir::Vertical, *ratio, sa, sb)
+            }
         }
     }
     fn snapshot(&self, cx: &App) -> ssh_term_proto::session_store::LayoutSave {
-        let names: Vec<Option<String>> = self.tabs.iter().map(|t| t.name.clone()).collect();
-        let tasks: Vec<Option<ssh_term_proto::session_store::TaskMeta>> =
-            self.tabs.iter().map(|t| t.task.clone()).collect();
-        let agent_tabs: Vec<bool> = self
-            .tabs
-            .iter()
-            .map(|t| Self::tab_module(t, cx) == activity::Tool::Agents)
-            .collect();
-        let pane_ids: Vec<Vec<String>> = self
-            .tabs
-            .iter()
-            .map(|t| {
-                t.layout
-                    .leaves()
-                    .into_iter()
-                    .map(|p| p.read(cx).pane_id.clone())
-                    .collect()
-            })
-            .collect();
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        let mut names: Vec<Option<String>> = Vec::with_capacity(self.tabs.len());
+        let mut tasks: Vec<Option<ssh_term_proto::session_store::TaskMeta>> =
+            Vec::with_capacity(self.tabs.len());
+        let mut agent_tabs: Vec<bool> = Vec::with_capacity(self.tabs.len());
+        let mut pane_ids: Vec<Vec<String>> = Vec::with_capacity(self.tabs.len());
+        let mut index_map: Vec<Option<usize>> = Vec::with_capacity(self.tabs.len());
+        for t in &self.tabs {
+            let mut ids = Vec::new();
+            if let Some(node) = Self::save_node_with_ids(&t.layout, cx, &mut ids) {
+                let new_idx = tabs.len();
+                index_map.push(Some(new_idx));
+                tabs.push(node);
+                names.push(t.name.clone());
+                tasks.push(t.task.clone());
+                agent_tabs.push(Self::tab_module(t, cx) == activity::Tool::Agents);
+                pane_ids.push(ids);
+            } else {
+                index_map.push(None);
+            }
+        }
         let mut active_by_module = HashMap::new();
         for (&mod_id, &key) in &self.ws_last {
-            if let Some(idx) = self.tabs.iter().position(|t| Self::tab_key(t) == key) {
-                active_by_module.insert(mod_id.to_string(), idx);
+            if let Some(orig_idx) = self.tabs.iter().position(|t| Self::tab_key(t) == key) {
+                if let Some(new_idx) = index_map.get(orig_idx).copied().flatten() {
+                    active_by_module.insert(mod_id.to_string(), new_idx);
+                }
             }
         }
         if self.active_in_ws(cx) {
-            active_by_module.insert(self.tool.workspace().id().to_string(), self.active);
+            if let Some(new_idx) = index_map.get(self.active).copied().flatten() {
+                active_by_module.insert(self.tool.workspace().id().to_string(), new_idx);
+            }
         }
         ssh_term_proto::session_store::LayoutSave {
             version: 1,
             saved_at: chrono::Local::now().to_rfc3339(),
-            active: self.active,
-            tabs: self
-                .tabs
-                .iter()
-                .map(|t| Self::save_node(&t.layout, cx))
-                .collect(),
+            active: remap_saved_active(&index_map, self.active),
+            tabs,
             names: if names.iter().any(|n| n.is_some()) {
                 names
             } else {
@@ -3691,25 +3708,60 @@ impl Root {
         self.wake_active_agent_tab_if_needed(cx);
         true
     }
+    fn quit_summary(&self, cx: &App) -> QuitSummary {
+        let mut active_panes = 0usize;
+        let mut live_non_daemon = 0usize;
+        let mut daemon_panes = 0usize;
+        let mut counts: Vec<(activity::Tool, usize)> = Vec::new();
+        for v in self.tabs.iter().flat_map(|t| t.layout.leaves()) {
+            let v = v.read(cx);
+            if v.embedded() {
+                continue;
+            }
+            let alive = v
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.exited.load(Ordering::Acquire));
+            if !alive {
+                continue;
+            }
+            active_panes += 1;
+            if v.daemon_id.is_some() {
+                daemon_panes += 1;
+            } else {
+                live_non_daemon += 1;
+            }
+            let module = workspace::pane_module(v, cx);
+            if let Some((_, c)) = counts.iter_mut().find(|(m, _)| *m == module) {
+                *c += 1;
+            } else {
+                counts.push((module, 1));
+            }
+        }
+        // Stable display order: Hosts, Agents, Docker, then any other module.
+        counts.sort_by_key(|(m, _)| match m {
+            activity::Tool::Hosts => 0,
+            activity::Tool::Agents => 1,
+            activity::Tool::Docker => 2,
+            _ => 3,
+        });
+        QuitSummary {
+            active_panes,
+            live_non_daemon,
+            daemon_panes,
+            running_agents: self.running_agents(cx),
+            by_module: counts,
+        }
+    }
     fn should_close(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_layout(cx);
         if self.quit_ok {
             return true;
         }
-        let agents = self.running_agents(cx);
-        let live = self
-            .tabs
-            .iter()
-            .flat_map(|t| t.layout.leaves())
-            .filter(|v| {
-                let v = v.read(cx);
-                v.daemon_id.is_none()
-                    && v.session
-                        .as_ref()
-                        .is_some_and(|s| !s.exited.load(Ordering::Acquire))
-            })
-            .count();
-        if config::get().session.confirm_close && (agents > 0 || live > 0) {
+        let summary = self.quit_summary(cx);
+        if config::get().session.confirm_close
+            && (summary.running_agents > 0 || summary.live_non_daemon > 0)
+        {
             self.quit_confirm = true;
             cx.notify();
             return false;
@@ -7465,18 +7517,15 @@ impl Render for Root {
             }
         }
         if self.quit_confirm {
-            let agents = self.running_agents(cx);
-            let panes = self
-                .tabs
-                .iter()
-                .map(|t| t.layout.leaves().len())
-                .sum::<usize>();
-            let daemon = self
-                .tabs
-                .iter()
-                .flat_map(|t| t.layout.leaves())
-                .filter(|v| v.read(cx).daemon_id.is_some())
-                .count();
+            let summary = self.quit_summary(cx);
+            let breakdown = (!summary.by_module.is_empty()).then(|| {
+                summary
+                    .by_module
+                    .iter()
+                    .map(|(m, n)| format!("{} {n}", m.label()))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            });
             root = root.child(ui::modal(
                 ui::card(520.)
                     .child(ui::dialog_header(
@@ -7494,9 +7543,21 @@ impl Render for Root {
                                     .text_color(c(th.subtext))
                                     .child(tf(
                                         "main.quit_body",
-                                        &[("p", &panes), ("a", &agents), ("d", &daemon)],
+                                        &[
+                                            ("p", &summary.active_panes),
+                                            ("a", &summary.running_agents),
+                                            ("d", &summary.daemon_panes),
+                                        ],
                                     )),
                             )
+                            .when_some(breakdown, |el, detail| {
+                                el.child(
+                                    div()
+                                        .text_size(px(ui::fs_small()))
+                                        .text_color(c(th.text))
+                                        .child(tf("main.quit_breakdown", &[("detail", &detail)])),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_size(px(ui::fs_small()))
@@ -8934,9 +8995,50 @@ fn reorder_tabs_and_active<T>(tabs: &mut Vec<T>, active: &mut usize, src: usize,
     true
 }
 
+struct QuitSummary {
+    active_panes: usize,
+    live_non_daemon: usize,
+    daemon_panes: usize,
+    running_agents: usize,
+    by_module: Vec<(activity::Tool, usize)>,
+}
+
+fn collapse_split_save(
+    vertical: bool,
+    ratio: f32,
+    a: Option<ssh_term_proto::session_store::NodeSave>,
+    b: Option<ssh_term_proto::session_store::NodeSave>,
+) -> Option<ssh_term_proto::session_store::NodeSave> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(ssh_term_proto::session_store::NodeSave::Split {
+            vertical,
+            ratio,
+            a: Box::new(a),
+            b: Box::new(b),
+        }),
+        (Some(only), None) | (None, Some(only)) => Some(only),
+        (None, None) => None,
+    }
+}
+
+fn remap_saved_active(index_map: &[Option<usize>], active: usize) -> usize {
+    index_map
+        .get(active)
+        .copied()
+        .flatten()
+        .or_else(|| {
+            index_map
+                .get(..active.min(index_map.len()))
+                .and_then(|s| s.iter().rev().flatten().copied().next())
+        })
+        .or_else(|| index_map.iter().flatten().copied().next())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tab_reorder_tests {
-    use super::reorder_tabs_and_active;
+    use super::{collapse_split_save, remap_saved_active, reorder_tabs_and_active};
+    use ssh_term_proto::session_store::{NodeSave, PaneSave};
 
     #[test]
     fn move_right_and_left_updates_active_tab_index() {
@@ -8972,5 +9074,42 @@ mod tab_reorder_tests {
         assert!(!reorder_tabs_and_active(&mut tabs, &mut active, 0, 2));
         assert_eq!(tabs, vec!["a", "b"]);
         assert_eq!(active, 1);
+    }
+
+    #[test]
+    fn collapse_split_drops_non_persisted_children() {
+        let leaf = NodeSave::Leaf {
+            pane: PaneSave::Local {
+                cwd: "/tmp".into(),
+                daemon_id: None,
+                resume: None,
+                agent_session: None,
+            },
+        };
+        assert!(collapse_split_save(true, 0.5, None, None).is_none());
+        assert!(matches!(
+            collapse_split_save(true, 0.5, Some(leaf.clone()), None),
+            Some(NodeSave::Leaf { .. })
+        ));
+        assert!(matches!(
+            collapse_split_save(false, 0.5, None, Some(leaf.clone())),
+            Some(NodeSave::Leaf { .. })
+        ));
+        assert!(matches!(
+            collapse_split_save(true, 0.5, Some(leaf.clone()), Some(leaf)),
+            Some(NodeSave::Split { vertical: true, .. })
+        ));
+    }
+
+    #[test]
+    fn remap_saved_active_handles_dropped_tabs() {
+        // Tabs 0 (saved -> 0), 1 (dropped), 2 (saved -> 1), 3 (dropped)
+        let map = vec![Some(0), None, Some(1), None];
+        assert_eq!(remap_saved_active(&map, 0), 0);
+        assert_eq!(remap_saved_active(&map, 1), 0);
+        assert_eq!(remap_saved_active(&map, 2), 1);
+        assert_eq!(remap_saved_active(&map, 3), 1);
+        assert_eq!(remap_saved_active(&[None, Some(0)], 0), 0);
+        assert_eq!(remap_saved_active(&[None, None], 1), 0);
     }
 }
