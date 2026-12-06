@@ -6,6 +6,18 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.5.3
+
+### 问题修复与优化
+
+- **测试版更新通道稳定性修复**：解析 GitHub `releases.atom` 时通过零体积 `HEAD` 探测校验 `SHA256SUMS.txt` 是否已存在，自动跳过刚打标、CI 仍在构建中的纯 Git Tag；GitHub API 兜底路径同步过滤尚无资产的 Release，彻底解决构建窗口期误报“发布页上找不到对应的安装包”的问题。
+- **GitHub Release 下载页优化**：重构为中英双语发布说明，按完整版 Full、基础版 Base 与离线扩展包分组呈现一键直链下载表格及选型说明，并补齐 macOS 首次打开 Gatekeeper 授权步骤（含一键终端命令与系统设置放行路径）、Windows SmartScreen 与 Linux AppImage 指引。
+
+### English
+
+- **Beta update channel reliability**: Probing `SHA256SUMS.txt` via a lightweight `HEAD` request when parsing GitHub `releases.atom` now skips bare Git tags still being built by CI; the GitHub API fallback also filters out releases with no assets, preventing false “installer not found” errors during build windows.
+- **Bilingual GitHub Release download page**: Redesigned Release notes in both Chinese and English with direct download tables for Full, Base, and Offline Extension Packs, edition selection guidance, and step-by-step macOS Gatekeeper authorization (CLI + System Settings), Windows SmartScreen, and Linux AppImage instructions.
+
 ## 1.5.2
 
 ### 问题修复
