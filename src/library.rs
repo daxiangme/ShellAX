@@ -3,14 +3,88 @@ use gpui::{
     anchored, deferred, div, prelude::*, px, AnyElement, ClipboardItem, Context, Entity,
     FontWeight, Pixels, Point, SharedString, Window,
 };
-use gpui_component::input::{InputState, Textarea, TextareaState};
+use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use ssh_term_proto::i18n::{t, tf};
-use ssh_term_proto::snippets::Snippet;
+use ssh_term_proto::snippets::{self, CmdTokenKind, PlaceholderSpec, Snippet};
 use ssh_term_proto::suggest::HistItem;
 
 use crate::theme::{c, cur};
-use crate::ui::{self, IconName};
+use crate::ui::{self, icon, IconName};
 use crate::{data_dir, Root};
+
+/// Render a command string with syntax + variable highlights using `StyledText`.
+fn styled_command_text(
+    body: &str,
+    spans: &[(CmdTokenKind, std::ops::Range<usize>)],
+) -> gpui::StyledText {
+    let th = cur();
+    let hl: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = spans
+        .iter()
+        .filter(|(_, r)| r.start < r.end && r.end <= body.len())
+        .map(|(k, r)| {
+            let style = match k {
+                CmdTokenKind::Keyword => gpui::HighlightStyle {
+                    color: Some(c(th.accent)),
+                    font_weight: Some(FontWeight::MEDIUM),
+                    ..Default::default()
+                },
+                CmdTokenKind::Flag => gpui::HighlightStyle {
+                    color: Some(c(th.info)),
+                    ..Default::default()
+                },
+                CmdTokenKind::Variable => gpui::HighlightStyle {
+                    color: Some(c(th.warning)),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    background_color: Some(c(th.warning).opacity(0.14)),
+                    ..Default::default()
+                },
+                CmdTokenKind::FilledVar => gpui::HighlightStyle {
+                    color: Some(c(th.success)),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    background_color: Some(c(th.success).opacity(0.14)),
+                    ..Default::default()
+                },
+                CmdTokenKind::StringLit => gpui::HighlightStyle {
+                    color: Some(c(th.success)),
+                    ..Default::default()
+                },
+                CmdTokenKind::Operator => gpui::HighlightStyle {
+                    color: Some(c(th.accent)),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                },
+                CmdTokenKind::Comment => gpui::HighlightStyle {
+                    color: Some(c(th.overlay1)),
+                    ..Default::default()
+                },
+                CmdTokenKind::Plain => gpui::HighlightStyle::default(),
+            };
+            (r.clone(), style)
+        })
+        .collect();
+    gpui::StyledText::new(SharedString::from(body.to_string())).with_highlights(hl)
+}
+
+/// Append a placeholder snippet cleanly to a `TextareaState` (adding a space when needed).
+fn append_placeholder_to_body(
+    body_in: &Entity<TextareaState>,
+    token: &str,
+    window: &mut Window,
+    cx: &mut Context<Root>,
+) {
+    let cur_val = body_in.read(cx).value().to_string();
+    let next = if cur_val.is_empty()
+        || cur_val.ends_with([' ', '\t', '\n', '=', '/', ':', '"', '\''])
+    {
+        format!("{cur_val}{token}")
+    } else {
+        format!("{cur_val} {token}")
+    };
+    body_in.update(cx, |s, cx| {
+        s.set_value(next, window, cx);
+        s.focus(window, cx);
+    });
+}
 
 /// Filter value for snippets that have no group. Not a name a user can type.
 const UNGROUPED: &str = "\u{1}";
@@ -22,14 +96,16 @@ pub(crate) struct LibEditor {
     pub group: Entity<InputState>,
     pub note: Entity<InputState>,
     pub body: Entity<TextareaState>,
+    pub _subs: Vec<std::rc::Rc<gpui::Subscription>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct LibVars {
     pub body: String,
     pub exec: bool,
-    pub names: Vec<String>,
+    pub specs: Vec<PlaceholderSpec>,
     pub inputs: Vec<Entity<InputState>>,
+    pub _subs: Vec<std::rc::Rc<gpui::Subscription>>,
 }
 
 #[derive(Clone)]
@@ -114,27 +190,29 @@ impl Root {
             });
         let mut actions: Vec<AnyElement> = vec![];
         let mut body = div().flex_1().min_h_0().flex().flex_col();
-        body = body.child(
-            ui::field_row()
-                .pb(px(ui::SP_2))
-                .child(ui::search_field(&search, false)),
-        );
-        if !target {
+        let in_form = snippets_mode && (editor.is_some() || vars.is_some() || confirm.is_some());
+        if !in_form {
             body = body.child(
-                ui::notice(
-                    ui::Notice::Info,
-                    t(if snippets_mode {
-                        "lib.no_target_hint"
-                    } else {
-                        "lib.need_terminal"
-                    }),
-                )
-                .mb(px(ui::SP_2)),
+                ui::field_row()
+                    .pb(px(ui::SP_2))
+                    .child(ui::search_field(&search, false)),
             );
+            if !target {
+                body = body.child(
+                    ui::notice(
+                        ui::Notice::Info,
+                        t(if snippets_mode {
+                            "lib.no_target_hint"
+                        } else {
+                            "lib.need_terminal"
+                        }),
+                    )
+                    .mb(px(ui::SP_2)),
+                );
+            }
         }
         if snippets_mode {
-            let all = ssh_term_proto::snippets::load();
-            body = body.child(self.snippet_groups(&all, &group, cx));
+            let all = snippets::load();
             if let Some(ed) = editor {
                 body = body.child(self.snippet_editor(&ed, &all, cx));
             } else if let Some(v) = vars {
@@ -142,6 +220,7 @@ impl Root {
             } else if let Some(cfn) = confirm {
                 body = body.child(self.confirm_form(&cfn, cx));
             } else {
+                body = body.child(self.snippet_groups(&all, &group, cx));
                 actions.push(
                     ui::icon_button("lib-new", IconName::Plus, ui::IconBtn::Md, t("lib.new"))
                         .on_click(cx.listener(|this, _, w, cx| {
@@ -347,6 +426,8 @@ impl Root {
                 .chars()
                 .take(80)
                 .collect();
+            let var_count = snippets::placeholders(&s.body).len();
+            let preview_spans = snippets::tokenize_command(&preview);
             let run_body = body.clone();
             let ins_body = body.clone();
             let copy_body = body.clone();
@@ -386,9 +467,32 @@ impl Root {
                                                 .flex_shrink_0()
                                                 .child(ui::tag(group_name.clone(), c(th.subtext))),
                                         )
+                                    })
+                                    .when(var_count > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(ui::R_SM))
+                                                .bg(c(th.warning).opacity(0.14))
+                                                .font_family(ui::mono_family())
+                                                .text_size(px(10.))
+                                                .text_color(c(th.warning))
+                                                .child(format!("{{{{{var_count}}}}}")),
+                                        )
                                     }),
                             )
-                            .child(self.mono_line(preview, c(th.subtext))),
+                            .child(
+                                div()
+                                    .font_family(ui::mono_family())
+                                    .text_size(px(ui::fs_small()))
+                                    .text_color(c(th.subtext))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(styled_command_text(&preview, &preview_spans)),
+                            ),
                     )
                     .child(
                         ui::row_actions(gid)
@@ -426,29 +530,40 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let th = cur();
-        let label = |s: &'static str| {
-            div()
-                .text_size(px(ui::fs_small()))
-                .text_color(c(th.subtext))
-                .child(t(s))
-        };
-        let field = |name: &'static str, input: &Entity<InputState>| {
+        let req_label = |s: &'static str, required: bool| {
             div()
                 .flex()
-                .flex_col()
-                .gap(px(ui::SP_1))
-                .child(label(name))
-                .child(ui::text_field(input, false))
+                .items_center()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .text_size(px(ui::fs_caption()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(th.subtext))
+                        .child(t(s)),
+                )
+                .when(required, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(ui::fs_caption()))
+                            .text_color(c(th.accent))
+                            .child("*"),
+                    )
+                })
         };
-        let typed = ed.group.read(cx).value();
-        let choices = matching_groups(&group_names(all), &typed);
-        let selected = typed.trim().to_lowercase();
-        let mut chips = div().flex().flex_wrap().gap(px(ui::SP_1));
-        for (i, name) in choices.iter().enumerate() {
+
+        let typed_group = ed.group.read(cx).value();
+        let mut choices = matching_groups(&group_names(all), &typed_group);
+        if choices.is_empty() && typed_group.trim().is_empty() {
+            choices = vec!["ops".into(), "docker".into(), "sql".into()];
+        }
+        let selected_group = typed_group.trim().to_lowercase();
+        let mut group_chips = div().flex().items_center().flex_wrap().gap(px(ui::SP_1));
+        for (i, name) in choices.iter().take(8).enumerate() {
             let pick = name.clone();
-            let on = !selected.is_empty() && name.to_lowercase() == selected;
+            let on = !selected_group.is_empty() && name.to_lowercase() == selected_group;
             let input = ed.group.clone();
-            chips = chips.child(
+            group_chips = group_chips.child(
                 ui::chip(("lib-eg", i), name.clone(), on).on_click(cx.listener(
                     move |_this, _, w, cx| {
                         input.update(cx, |s, cx| s.set_value(pick.clone(), w, cx));
@@ -457,42 +572,351 @@ impl Root {
                 )),
             );
         }
-        let group = div()
+
+        let body_val = ed.body.read(cx).value().to_string();
+        let specs = snippets::placeholders(&body_val);
+        let tok_spans = snippets::tokenize_command(&body_val);
+
+        let editor_title = if ed.id.is_some() {
+            t("lib.edit_snippet")
+        } else {
+            t("lib.new_snippet")
+        };
+
+        // Top sub-view header
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(ui::SP_2))
+            .pb(px(ui::SP_2))
+            .border_b_1()
+            .border_color(crate::theme::divider())
+            .child(
+                ui::icon_button("lib-ed-back", IconName::ArrowLeft, ui::IconBtn::Sm, t("ui.cancel"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.lib_editor = None;
+                        this.lib_notice.clear();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(ui::fs_body()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(th.text))
+                    .child(editor_title),
+            )
+            .when(!specs.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(ui::R_SM))
+                        .bg(c(th.warning).opacity(0.14))
+                        .text_size(px(ui::fs_caption()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(th.warning))
+                        .child(tf("lib.var_count", &[("n", &specs.len())])),
+                )
+            });
+
+        // Card 1: Basic metadata (Name + Group side-by-side, group chips, Description)
+        let meta_card = div()
+            .p_3()
+            .rounded(px(ui::R_SUB))
+            .bg(crate::theme::sub_bg())
+            .border_1()
+            .border_color(crate::theme::divider())
             .flex()
             .flex_col()
-            .gap(px(ui::SP_1))
-            .child(label("lib.group"))
-            .child(ui::text_field(&ed.group, false))
-            .when(!choices.is_empty(), |d| d.child(chips));
+            .gap(px(ui::SP_2))
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(ui::SP_2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(ui::SP_1))
+                            .child(req_label("lib.name", true))
+                            .child(ui::text_field(&ed.name, false)),
+                    )
+                    .child(
+                        div()
+                            .w(px(128.))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(ui::SP_1))
+                            .child(req_label("lib.group", false))
+                            .child(ui::text_field(&ed.group, false)),
+                    ),
+            )
+            .when(!choices.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .flex_wrap()
+                        .child(icon(IconName::Folder, ui::IC_XS, c(th.overlay1)))
+                        .child(group_chips),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(ui::SP_1))
+                    .child(req_label("lib.note", false))
+                    .child(ui::text_field(&ed.note, false)),
+            );
+
+        // Card 2: Command editor + format button + variable syntax hints + live highlighted preview
+        let body_for_fmt = ed.body.clone();
+        let body_for_add_var = ed.body.clone();
+        let next_var_token = {
+            let mut n = specs.len() + 1;
+            let mut candidate = if n == 1 {
+                "var".to_string()
+            } else {
+                format!("var{n}")
+            };
+            while specs.iter().any(|p| p.name == candidate) {
+                n += 1;
+                candidate = format!("var{n}");
+            }
+            format!("{{{{{candidate}}}}}")
+        };
+
+        let quick_vars: [(&str, &str); 5] = [
+            ("{{file}}", "file"),
+            ("{{host}}", "host"),
+            ("{{port:8080}}", "port"),
+            ("{{container}}", "container"),
+            ("{{table}}", "table"),
+        ];
+        let mut quick_var_row = div().flex().items_center().flex_wrap().gap(px(4.));
+        for (idx, (tok, _short)) in quick_vars.iter().enumerate() {
+            let body_e = ed.body.clone();
+            let tok_owned = (*tok).to_string();
+            quick_var_row = quick_var_row.child(
+                div()
+                    .id(("lib-qvar", idx))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(ui::R_SM))
+                    .border_1()
+                    .border_color(crate::theme::divider())
+                    .bg(c(th.base))
+                    .cursor_pointer()
+                    .hover(|d| {
+                        d.bg(crate::theme::selected_bg())
+                            .border_color(c(th.accent).opacity(0.45))
+                    })
+                    .font_family(ui::mono_family())
+                    .text_size(px(11.))
+                    .text_color(c(th.accent))
+                    .on_click(cx.listener(move |_this, _, w, cx| {
+                        append_placeholder_to_body(&body_e, &tok_owned, w, cx);
+                        cx.notify();
+                    }))
+                    .child(format!("+ {tok}")),
+            );
+        }
+
+        let mut detected_row = div().flex().items_center().flex_wrap().gap(px(4.));
+        for (idx, sp) in specs.iter().enumerate() {
+            let text = match &sp.default {
+                Some(def) => format!("{} = {def}", sp.name),
+                None => sp.name.clone(),
+            };
+            detected_row = detected_row.child(
+                div()
+                    .id(("lib-dvar", idx))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(ui::R_SM))
+                    .bg(c(th.warning).opacity(0.14))
+                    .border_1()
+                    .border_color(c(th.warning).opacity(0.32))
+                    .font_family(ui::mono_family())
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(th.warning))
+                    .child(format!("{{{{{text}}}}}")),
+            );
+        }
+
+        let cmd_card = div()
+            .p_3()
+            .rounded(px(ui::R_SUB))
+            .bg(crate::theme::sub_bg())
+            .border_1()
+            .border_color(crate::theme::divider())
+            .flex()
+            .flex_col()
+            .gap(px(ui::SP_2))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(ui::SP_2))
+                    .child(req_label("lib.body", true))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                ui::button_sm("lib-ed-fmt", t("lib.format_cmd"), 0)
+                                    .tooltip(ui::tip(t("lib.format_cmd_tip")))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        let raw = body_for_fmt.read(cx).value().to_string();
+                                        if raw.trim().is_empty() {
+                                            return;
+                                        }
+                                        let formatted = snippets::format_command(&raw);
+                                        if formatted != raw {
+                                            body_for_fmt.update(cx, |s, cx| {
+                                                s.set_value(formatted, w, cx);
+                                            });
+                                            this.lib_ok(t("lib.formatted").into(), cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                ui::button_sm("lib-ed-add-var", t("lib.insert_var"), 3)
+                                    .on_click(cx.listener(move |_this, _, w, cx| {
+                                        append_placeholder_to_body(
+                                            &body_for_add_var,
+                                            &next_var_token,
+                                            w,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .rounded(px(ui::R_MD))
+                    .bg(c(th.base))
+                    .child(
+                        Textarea::new(&ed.body)
+                            .min_h(px(108.))
+                            .font_family(ui::mono_family())
+                            .text_size(px(ui::fs_mono())),
+                    ),
+            )
+            // Variable syntax hint & quick-insert pills (always visible so users discover `{{var}}`)
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(ui::R_MD))
+                    .bg(c(th.accent).opacity(0.07))
+                    .border_1()
+                    .border_color(c(th.accent).opacity(0.20))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .pt(px(2.))
+                                    .flex_shrink_0()
+                                    .child(icon(IconName::Info, ui::IC_XS, c(th.accent))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(ui::fs_caption()))
+                                    .text_color(c(th.subtext))
+                                    .whitespace_normal()
+                                    .child(t("lib.var_hint")),
+                            ),
+                    )
+                    .child(quick_var_row),
+            )
+            // Detected variables confirmation chips
+            .when(!specs.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(ui::fs_caption()))
+                                .text_color(c(th.overlay1))
+                                .child(t("lib.detected_vars")),
+                        )
+                        .child(detected_row),
+                )
+            })
+            // Live syntax-highlighted formatted preview
+            .when(!body_val.trim().is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(ui::fs_caption()))
+                                .text_color(c(th.overlay1))
+                                .child(t("lib.cmd_preview")),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(ui::R_MD))
+                                .bg(c(th.base))
+                                .border_1()
+                                .border_color(crate::theme::divider())
+                                .font_family(ui::mono_family())
+                                .text_size(px(ui::fs_small()))
+                                .text_color(c(th.text))
+                                .whitespace_normal()
+                                .child(styled_command_text(&body_val, &tok_spans)),
+                        ),
+                )
+            });
+
         div()
             .id("lib-editor")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .px(px(ui::PANEL_PX))
-            .py(px(ui::SP_3))
+            .py(px(ui::SP_2))
             .flex()
             .flex_col()
             .gap(px(ui::SP_3))
-            .child(field("lib.name", &ed.name))
-            .child(group)
-            .child(field("lib.note", &ed.note))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(ui::SP_1))
-                    .child(label("lib.body"))
-                    .child(
-                        Textarea::new(&ed.body)
-                            .min_h(px(120.))
-                            .font_family(ui::mono_family())
-                            .text_size(px(ui::fs_mono())),
-                    ),
-            )
+            .child(header)
+            .child(meta_card)
+            .child(cmd_card)
             .child(
                 div()
                     .pt(px(ui::SP_1))
+                    .pb(px(ui::SP_2))
                     .flex()
                     .gap(px(ui::SP_2))
                     .justify_end()
@@ -500,6 +924,7 @@ impl Root {
                         ui::button("lib-ed-cancel", t("ui.cancel"), 0).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.lib_editor = None;
+                                this.lib_notice.clear();
                                 cx.notify();
                             },
                         )),
@@ -514,65 +939,176 @@ impl Root {
 
     fn var_form(&mut self, v: &LibVars, cx: &mut Context<Self>) -> AnyElement {
         let th = cur();
-        let mut col = div()
+        let live_pairs: Vec<(String, String)> = v
+            .specs
+            .iter()
+            .zip(v.inputs.iter())
+            .map(|(sp, inp)| (sp.name.clone(), inp.read(cx).value().to_string()))
+            .collect();
+        let (preview_text, preview_spans) = snippets::preview_with_values(&v.body, &live_pairs);
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(ui::SP_2))
+            .pb(px(ui::SP_2))
+            .border_b_1()
+            .border_color(crate::theme::divider())
+            .child(
+                ui::icon_button("lib-var-back", IconName::ArrowLeft, ui::IconBtn::Sm, t("ui.cancel"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.lib_vars = None;
+                        this.lib_notice.clear();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(ui::fs_body()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(th.text))
+                    .child(t("lib.fill_title")),
+            )
+            .child(ui::tag(
+                if v.exec { t("lib.run") } else { t("lib.insert") },
+                c(th.accent),
+            ));
+
+        // Live substituted command preview card
+        let preview_card = div()
+            .p_3()
+            .rounded(px(ui::R_SUB))
+            .bg(crate::theme::sub_bg())
+            .border_1()
+            .border_color(crate::theme::divider())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(ui::fs_caption()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(th.subtext))
+                    .child(t("lib.cmd_preview")),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(ui::R_MD))
+                    .bg(c(th.base))
+                    .border_1()
+                    .border_color(crate::theme::divider())
+                    .font_family(ui::mono_family())
+                    .text_size(px(ui::fs_small()))
+                    .text_color(c(th.text))
+                    .whitespace_normal()
+                    .child(styled_command_text(&preview_text, &preview_spans)),
+            );
+
+        let mut inputs_card = div()
+            .p_3()
+            .rounded(px(ui::R_SUB))
+            .bg(crate::theme::sub_bg())
+            .border_1()
+            .border_color(crate::theme::divider())
+            .flex()
+            .flex_col()
+            .gap(px(ui::SP_2));
+        for (sp, inp) in v.specs.iter().zip(v.inputs.iter()) {
+            inputs_card = inputs_card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(ui::R_SM))
+                                    .bg(c(th.warning).opacity(0.14))
+                                    .font_family(ui::mono_family())
+                                    .text_size(px(ui::fs_caption()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(th.warning))
+                                    .child(format!("{{{{{}}}}}", sp.name)),
+                            )
+                            .when_some(sp.default.as_ref(), |d, def| {
+                                d.child(
+                                    div()
+                                        .text_size(px(ui::fs_caption()))
+                                        .text_color(c(th.overlay1))
+                                        .child(tf("lib.var_default_hint", &[("val", def)])),
+                                )
+                            }),
+                    )
+                    .child(ui::text_field(inp, false)),
+            );
+        }
+
+        div()
             .id("lib-vars")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .px(px(ui::PANEL_PX))
-            .py(px(ui::SP_3))
+            .py(px(ui::SP_2))
             .flex()
             .flex_col()
             .gap(px(ui::SP_3))
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, w, cx| {
+                if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.shift {
+                    cx.stop_propagation();
+                    this.submit_vars(w, cx);
+                } else if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.lib_vars = None;
+                    this.lib_notice.clear();
+                    cx.notify();
+                }
+            }))
+            .child(header)
+            .child(preview_card)
+            .child(inputs_card)
             .child(
                 div()
-                    .text_size(px(ui::fs_body()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(th.text))
-                    .child(t("lib.fill_title")),
-            );
-        for (name, inp) in v.names.iter().zip(v.inputs.iter()) {
-            col = col.child(
-                div()
+                    .pt(px(ui::SP_1))
+                    .pb(px(ui::SP_2))
                     .flex()
-                    .flex_col()
-                    .gap(px(ui::SP_1))
+                    .gap(px(ui::SP_2))
+                    .justify_end()
                     .child(
-                        div()
-                            .text_size(px(ui::fs_small()))
-                            .text_color(c(th.subtext))
-                            .child(name.clone()),
+                        ui::button("lib-var-cancel", t("ui.cancel"), 0).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.lib_vars = None;
+                                this.lib_notice.clear();
+                                cx.notify();
+                            },
+                        )),
                     )
-                    .child(ui::text_field(inp, false)),
-            );
-        }
-        col.child(
-            div()
-                .flex()
-                .gap(px(ui::SP_2))
-                .justify_end()
-                .child(
-                    ui::button("lib-var-cancel", t("ui.cancel"), 0).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.lib_vars = None;
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(
-                    ui::button(
-                        "lib-var-ok",
-                        if v.exec {
-                            t("lib.run")
-                        } else {
-                            t("lib.insert")
-                        },
-                        1,
-                    )
-                    .on_click(cx.listener(|this, _, w, cx| this.submit_vars(w, cx))),
-                ),
-        )
-        .into_any_element()
+                    .child(
+                        ui::button(
+                            "lib-var-ok",
+                            if v.exec {
+                                t("lib.run")
+                            } else {
+                                t("lib.insert")
+                            },
+                            1,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.submit_vars(w, cx))),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn confirm_form(&mut self, cfn: &LibConfirm, cx: &mut Context<Self>) -> AnyElement {
@@ -974,32 +1510,44 @@ impl Root {
     ) {
         let name_in = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t("lib.name"))
+                .placeholder(t("lib.name_placeholder"))
                 .default_value(name)
         });
         let group_in = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t("lib.group"))
+                .placeholder(t("lib.group_placeholder"))
                 .default_value(group)
         });
         let note_in = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t("lib.note"))
+                .placeholder(t("lib.note_placeholder"))
                 .default_value(note)
         });
         let body_in = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder(t("lib.body"))
-                .auto_grow(3, 8)
+                .placeholder(t("lib.body_placeholder"))
+                .auto_grow(4, 10)
         });
         let text = body.clone();
         body_in.update(cx, |s, cx| s.set_value(text, window, cx));
+        name_in.update(cx, |s, cx| s.focus(window, cx));
+        let sub_body = std::rc::Rc::new(cx.subscribe(&body_in, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+        let sub_group = std::rc::Rc::new(cx.subscribe(&group_in, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
         self.lib_editor = Some(LibEditor {
             id,
             name: name_in,
             group: group_in,
             note: note_in,
             body: body_in,
+            _subs: vec![sub_body, sub_group],
         });
         self.lib_vars = None;
         self.lib_confirm = None;
@@ -1018,24 +1566,30 @@ impl Root {
             cx.notify();
             return;
         }
+        let var_count = snippets::placeholders(&body).len();
         let item = Snippet {
             module: String::new(),
             id: ed
                 .id
                 .clone()
-                .unwrap_or_else(ssh_term_proto::snippets::new_id),
+                .unwrap_or_else(snippets::new_id),
             name,
             group: canonical_group(
                 &ed.group.read(cx).value(),
-                &group_names(&ssh_term_proto::snippets::load()),
+                &group_names(&snippets::load()),
             ),
             note: ed.note.read(cx).value().trim().to_string(),
             body,
         };
-        match ssh_term_proto::snippets::upsert(item) {
+        match snippets::upsert(item) {
             Ok(()) => {
                 self.lib_editor = None;
-                self.lib_ok(t("lib.saved").into(), cx);
+                let msg = if var_count > 0 {
+                    tf("lib.saved_with_vars", &[("n", &var_count)])
+                } else {
+                    t("lib.saved").into()
+                };
+                self.lib_ok(msg, cx);
             }
             Err(e) => {
                 self.lib_notice = e;
@@ -1051,20 +1605,45 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let names = ssh_term_proto::snippets::placeholder_names(&body);
-        if !names.is_empty() {
-            let inputs = names
+        let specs = snippets::placeholders(&body);
+        if !specs.is_empty() {
+            let inputs: Vec<Entity<InputState>> = specs
                 .iter()
-                .map(|n| {
-                    let ph = n.clone();
-                    cx.new(|cx| InputState::new(window, cx).placeholder(ph))
+                .map(|sp| {
+                    let ph = match &sp.default {
+                        Some(d) => d.clone(),
+                        None => sp.name.clone(),
+                    };
+                    let def = sp.default.clone().unwrap_or_default();
+                    cx.new(|cx| InputState::new(window, cx).placeholder(ph).default_value(def))
                 })
                 .collect();
+            // Focus the first variable without a default value (or the first variable overall)
+            let focus_idx = specs
+                .iter()
+                .position(|sp| sp.default.is_none())
+                .unwrap_or(0);
+            if let Some(first_in) = inputs.get(focus_idx) {
+                first_in.update(cx, |s, cx| s.focus(window, cx));
+            }
+            let mut subs = Vec::with_capacity(inputs.len());
+            for inp in &inputs {
+                subs.push(std::rc::Rc::new(cx.subscribe_in(
+                    inp,
+                    window,
+                    |this, _, ev: &InputEvent, w, cx| match ev {
+                        InputEvent::Change => cx.notify(),
+                        InputEvent::PressEnter { .. } => this.submit_vars(w, cx),
+                        _ => {}
+                    },
+                )));
+            }
             self.lib_vars = Some(LibVars {
                 body,
                 exec,
-                names,
+                specs,
                 inputs,
+                _subs: subs,
             });
             self.lib_confirm = None;
             self.lib_notice.clear();
@@ -1080,12 +1659,16 @@ impl Root {
         };
         let mut pairs = vec![];
         let mut missing = vec![];
-        for (name, inp) in vars.names.iter().zip(vars.inputs.iter()) {
+        for (sp, inp) in vars.specs.iter().zip(vars.inputs.iter()) {
             let val = inp.read(cx).value().to_string();
             if val.trim().is_empty() {
-                missing.push(name.clone());
+                if let Some(def) = &sp.default {
+                    pairs.push((sp.name.clone(), def.clone()));
+                } else {
+                    missing.push(sp.name.clone());
+                }
             } else {
-                pairs.push((name.clone(), val));
+                pairs.push((sp.name.clone(), val));
             }
         }
         if !missing.is_empty() {
@@ -1094,7 +1677,7 @@ impl Root {
             cx.notify();
             return;
         }
-        match ssh_term_proto::snippets::fill(&vars.body, &pairs) {
+        match snippets::fill(&vars.body, &pairs) {
             Ok(body) => self.apply_filled(body, vars.exec, window, cx),
             Err(names) => {
                 self.lib_notice = tf("lib.fill_empty", &[("name", &names.join(", "))]);
