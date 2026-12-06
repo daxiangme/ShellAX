@@ -349,7 +349,7 @@ pub fn check_github(channel: &str) -> anyhow::Result<Option<Manifest>> {
     let base = format!("https://api.github.com/repos/{REPO}");
     let rel: Release = if channel == "beta" {
         let all: Vec<Release> = get(&format!("{base}/releases?per_page=10"))?.into_json()?;
-        match all.into_iter().find(|r| !r.draft) {
+        match all.into_iter().find(|r| !r.draft && !r.assets.is_empty()) {
             Some(r) => r,
             None => return Ok(None),
         }
@@ -518,24 +518,68 @@ fn atom_body() -> Result<String, String> {
         .map_err(|e| format!("atom: {e}"))
 }
 
-/// releases.atom 里第一条不含预发布后缀（-beta 等）的标签。
-fn latest_stable_from_atom() -> Result<String, String> {
-    let body = atom_body()?;
-    body.split("<entry>")
-        .skip(1)
-        .filter_map(tag_from_url)
-        .find(|t| !t.contains('-'))
-        .ok_or_else(|| "atom: no stable release in feed".to_string())
+fn atom_tags(body: &str, stable_only: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in body.split("<entry>").skip(1).filter_map(tag_from_url) {
+        if stable_only && t.contains('-') {
+            continue;
+        }
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
 }
 
-/// 测试版：releases.atom 的第一条即最新发布（含预发布），不受 API 限流。
+/// 探测标签是否已真正发布带校验清单的安装包（跳过刚推送、CI 仍在构建中的纯 Git Tag）。
+/// GitHub 对已发布 Release 资产的 HEAD 请求直接返回 302（零体积、不占 API 限额），
+/// 对纯 Tag 或草稿 Release 返回 404。
+fn release_has_sums(tag: &str) -> Result<bool, String> {
+    let url = format!("https://github.com/{REPO}/releases/download/{tag}/SHA256SUMS.txt");
+    let agent = web_agent(&url, 0).map_err(|e| format!("probe({tag}): {e}"))?;
+    match agent
+        .head(&url)
+        .set("User-Agent", &format!("shellax/{CURRENT}"))
+        .call()
+    {
+        Ok(r) => Ok((200..400).contains(&r.status())),
+        Err(ureq::Error::Status(404, _)) => Ok(false),
+        Err(e) => Err(web_err(&format!("probe({tag})"), e)),
+    }
+}
+
+/// 从 Atom feed 候选标签中选出最新已发布（存在安装包）的标签；跳过刚打标仍在 CI 构建中的空 Tag。
+fn pick_published_tag_for(
+    tags: &[String],
+    current: &str,
+    mut has_assets: impl FnMut(&str) -> Result<bool, String>,
+) -> Result<String, String> {
+    if tags.is_empty() {
+        return Err("atom: no release tag in feed".to_string());
+    }
+    for tag in tags.iter().take(5) {
+        if !is_newer(tag, current) {
+            return Ok(tag.clone());
+        }
+        if has_assets(tag)? {
+            return Ok(tag.clone());
+        }
+    }
+    Err("atom: no published release with assets yet".to_string())
+}
+
+/// releases.atom 里第一条不含预发布后缀（-beta 等）且已产出安装包的标签。
+fn latest_stable_from_atom() -> Result<String, String> {
+    let body = atom_body()?;
+    let tags = atom_tags(&body, true);
+    pick_published_tag_for(&tags, CURRENT, release_has_sums)
+}
+
+/// 测试版：releases.atom 里最新一条已产出安装包的标签（含预发布，跳过构建中的纯 Tag），不受 API 限流。
 fn latest_tag_atom() -> anyhow::Result<String> {
     let body = atom_body().map_err(|e| anyhow::anyhow!(e))?;
-    let entry = body
-        .find("<entry>")
-        .map(|i| &body[i..])
-        .ok_or_else(|| anyhow::anyhow!("atom: no release published yet"))?;
-    tag_from_url(entry).ok_or_else(|| anyhow::anyhow!("atom: no release tag in feed"))
+    let tags = atom_tags(&body, false);
+    pick_published_tag_for(&tags, CURRENT, release_has_sums).map_err(|e| anyhow::anyhow!(e))
 }
 
 /// GitHub：先用网页重定向 / Atom feed 取标签，都失败再退回 API（API 还能带上更新说明）。
@@ -865,6 +909,56 @@ mod tests {
         assert!(mf_base.url.ends_with("/ShellAX-v1.6.0-base-Setup-x64.exe"));
         let mf_full = from_release_for_edition(&rel, "macos", "aarch64", Edition::Full).unwrap();
         assert!(mf_full.url.ends_with("/ShellAX-v1.6.0-full-macos-aarch64.dmg"));
+    }
+
+    #[test]
+    fn atom_skips_bare_tags_still_building_in_ci() {
+        let feed = r#"
+        <feed>
+          <entry>
+            <link href="https://github.com/daxiangme/ShellAX/releases/tag/v1.5.2"/>
+            <title>v1.5.2</title>
+          </entry>
+          <entry>
+            <link href="https://github.com/daxiangme/ShellAX/releases/tag/v1.5.2-beta.1"/>
+            <title>v1.5.2-beta.1</title>
+          </entry>
+          <entry>
+            <link href="https://github.com/daxiangme/ShellAX/releases/tag/v1.5.1"/>
+            <title>ShellAX v1.5.1</title>
+          </entry>
+        </feed>"#;
+        let beta_tags = atom_tags(feed, false);
+        assert_eq!(beta_tags, vec!["v1.5.2", "v1.5.2-beta.1", "v1.5.1"]);
+        let stable_tags = atom_tags(feed, true);
+        assert_eq!(stable_tags, vec!["v1.5.2", "v1.5.1"]);
+
+        // Bare tag v1.5.2 (404) is skipped in favor of published v1.5.2-beta.1 (beta) / v1.5.1 (stable)
+        let picked_beta = pick_published_tag_for(&beta_tags, "1.5.0", |t| {
+            Ok(t != "v1.5.2")
+        })
+        .unwrap();
+        assert_eq!(picked_beta, "v1.5.2-beta.1");
+
+        let picked_stable = pick_published_tag_for(&stable_tags, "1.5.0", |t| {
+            Ok(t != "v1.5.2")
+        })
+        .unwrap();
+        assert_eq!(picked_stable, "v1.5.1");
+
+        // When already on v1.5.1 and v1.5.2 is still a bare tag, short-circuits without probing v1.5.1
+        let mut probed = Vec::new();
+        let picked_current = pick_published_tag_for(&stable_tags, "1.5.1", |t| {
+            probed.push(t.to_string());
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(picked_current, "v1.5.1");
+        assert_eq!(probed, vec!["v1.5.2"]);
+
+        // Network error propagates so caller can fall back to GitHub API
+        let err = pick_published_tag_for(&stable_tags, "1.5.0", |_| Err("timeout".into()));
+        assert!(err.is_err());
     }
 }
 #[cfg(test)]
