@@ -412,7 +412,12 @@ jobs:
         with:
           tag_name: ${{ env.TAG }}
           name: ShellAX ${{ env.TAG }}
+          draft: true
           prerelease: ${{ contains(env.TAG, '-beta') || contains(env.TAG, '-rc') }}
           generate_release_notes: false
           body_path: notes.md
           files: out/*
+      - name: Publish release atomically
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "${{ env.TAG }}" --draft=false

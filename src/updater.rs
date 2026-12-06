@@ -699,20 +699,32 @@ pub fn apply(rec: &Record, data_dir: &Path) -> Result<Apply> {
             return fallback(rec);
         };
         let script = work.join("replace.sh");
+        let log = log_path(data_dir);
+        if let Some(dir) = log.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+        let qs = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
         let body = format!(
             r#"#!/bin/sh
-PID={pid}; APP={app}; NEW={new}; OLD={app_old}
+PID={pid}; APP={app}; NEW={new}; OLD={app_old}; LOG={log}; VER={ver}
+note() {{ printf '%s\t%s\t%s\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$1" "$VER" "$2" >> "$LOG" 2>/dev/null || true; }}
 i=0; while kill -0 "$PID" 2>/dev/null && [ $i -lt 120 ]; do sleep 0.5; i=$((i+1)); done
 rm -rf "$OLD"
-if mv "$APP" "$OLD" && ditto "$NEW" "$APP"; then
-  xattr -dr com.apple.quarantine "$APP" 2>/dev/null
-  rm -rf "$OLD"
-  open "$APP"
-else
+if mv "$APP" "$OLD" 2>/dev/null; then
+  if ERR=$(ditto "$NEW" "$APP" 2>&1); then
+    xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+    rm -rf "$OLD"
+    note "OK" "更新完成"
+    open "$APP"
+    exit 0
+  fi
   [ -d "$OLD" ] && [ ! -d "$APP" ] && mv "$OLD" "$APP"
-  open -R "$NEW"
+  note "FAIL" "ditto failed: $(printf '%s' "$ERR" | tr '\r\n\t' '   ')"
+else
+  note "FAIL" "mv $APP failed (permission denied or app in use)"
 fi
+open -R "$NEW"
 "#,
             pid = std::process::id(),
             app = q(&app),
@@ -720,7 +732,9 @@ fi
             app_old = q(&parent.join(format!(
                 ".{}.old",
                 app.file_name().unwrap_or_default().to_string_lossy()
-            )))
+            ))),
+            log = q(&log),
+            ver = qs(&rec.version),
         );
         std::fs::write(&script, body)?;
         std::process::Command::new("/bin/sh")
