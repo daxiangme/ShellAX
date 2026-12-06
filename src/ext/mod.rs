@@ -12,14 +12,55 @@
 //! 因为扩展包里没有时钟。
 //! 响应 JSON：`op=manifest` 时为 [`PackManifest`]；`op=run` 时为 [`RunReply`]，附加字节是输出文件内容。
 //! `RunReply` 的 `rows` / `meta` 是可选的按行结果，旧包不带这两个字段时按 `text` 显示。
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::tools::{Args, Output, Row, RowFmt, Tone, ToolSpec};
+
+mod catalog;
+mod install;
+mod registry;
+pub mod sidecar_rpc;
+mod zip_extract;
+
+pub use catalog::{
+    builtin_catalog, cached_catalog, cached_catalog_in, catalog_from_v1_index, catalog_url,
+    catalog_url_for_source, current_target_triple, default_sidecar_entry_for, fetch_catalog,
+    fetch_catalog_for_source, fetch_catalog_for_source_in, fetch_catalog_in, merge_with_builtin,
+    parse_catalog_json, resolve_catalog_url, resolve_catalog_url_for_source, resolve_download_urls,
+    rewrite_url_for_source, take_pending_extensions, take_pending_extensions_in, target_triple_for,
+    v1_fallback_url_for, ArtifactSpec, CatalogEntry, ExtCatalog, ExtCategory, ExtDataSource,
+    ExtKind, ExtSource, PresetSpec, CATALOG_SCHEMA_VERSION, CATALOG_URL, GITHUB_CATALOG_URL,
+    GITHUB_INDEX_URL, GITHUB_RELEASE_BASE, GITEE_CATALOG_URL, GITEE_INDEX_URL, GITEE_RELEASE_BASE,
+    NATIVE_TARGETS, PROTOCOL_API, TARGET_LINUX_ARM64, TARGET_LINUX_X64, TARGET_MAC_ARM64,
+    TARGET_MAC_X64, TARGET_WASM32, TARGET_WIN_X64,
+};
+pub use install::{
+    cleanup_pending_deletes_in, install_local_package, install_local_package_in,
+    install_local_package_verified, install_remote, install_remote_for_source,
+    install_remote_for_source_in, install_remote_in, install_remote_with_progress, sha256_file,
+    uninstall_extension, uninstall_extension_in, verify_sha256,
+};
+pub use sidecar_rpc::{
+    decode_rdp_frame_bgra, encode_rpc_request, inflate_zlib, parse_wire_line,
+    probe_sidecar_manifest, resolve_winops_binary, PingResult, RdpConnectParams, RdpConnectResult,
+    RdpFrameEvent, RdpInput, RdpMouseButton, RdpResizeResult, RpcRequest, RpcResponse,
+    SidecarEvent, SidecarManifest, WinOpsClient, WinRmExecResult, WinRmTarget, WinRmTestResult,
+    WireMessage,
+};
+pub use registry::{
+    app_data_dir, bundled_dirs_from_exe, bundled_ext_dirs, extensions_dir, find_installed,
+    is_installed, legacy_ext_dir, list_installed, list_installed_in, read_lock,
+    resolve_sidecar_binary, resolve_sidecar_binary_in, validate_ext_id, write_lock_atomic,
+    InstalledExt, LockedExt, PackMeta, RegistryLock, StorageRoots, LOCK_FILE_NAME, LOCK_VERSION,
+    PACK_META_FILE_NAME,
+};
+pub use zip_extract::{extract_zip, extract_zip_bytes, is_zip_file};
 
 pub const ABI: u32 = 1;
 /// 扩展索引：发布在 ext-index 版本下的 index.json。
@@ -168,31 +209,92 @@ fn lang() -> &'static str {
     }
 }
 
+const MODULE_CACHE_MAX: usize = 32;
+
+fn shared_engine() -> &'static wasmi::Engine {
+    static ENGINE: OnceLock<wasmi::Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        let mut cfg = wasmi::Config::default();
+        cfg.consume_fuel(true);
+        wasmi::Engine::new(&cfg)
+    })
+}
+
+type ModuleCacheKey = (PathBuf, u64, u64);
+
+fn module_cache() -> &'static RwLock<HashMap<ModuleCacheKey, wasmi::Module>> {
+    static CACHE: OnceLock<RwLock<HashMap<ModuleCacheKey, wasmi::Module>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn wasm_file_cache_key(path: &Path) -> Result<ModuleCacheKey> {
+    let meta = std::fs::metadata(path).with_context(|| path.display().to_string())?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Ok((path.to_path_buf(), mtime, meta.len()))
+}
+
+fn load_cached_module(path: &Path) -> Result<wasmi::Module> {
+    let key = wasm_file_cache_key(path)?;
+    if let Some(m) = module_cache()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(m);
+    }
+    let wasm = std::fs::read(path).with_context(|| path.display().to_string())?;
+    let engine = shared_engine();
+    let module =
+        wasmi::Module::new(engine, &wasm).map_err(|e| anyhow!("invalid extension module: {e}"))?;
+    if module.imports().len() > 0 {
+        bail!("extension modules must not import anything");
+    }
+    let mut guard = module_cache().write().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MODULE_CACHE_MAX && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(key, module.clone());
+    Ok(module)
+}
+
 /// 在全新实例里调用一次 `shellax_run`。每次调用都重新实例化，调用之间不共享状态。
 pub fn call(wasm: &[u8], req: &[u8]) -> Result<Vec<u8>> {
     call_with(wasm, req, FUEL)
 }
 
 fn call_with(wasm: &[u8], req: &[u8], fuel: u64) -> Result<Vec<u8>> {
-    use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
-    let mut cfg = Config::default();
-    cfg.consume_fuel(true);
-    let engine = Engine::new(&cfg);
+    let engine = shared_engine();
     let module =
-        Module::new(&engine, wasm).map_err(|e| anyhow!("invalid extension module: {e}"))?;
+        wasmi::Module::new(engine, wasm).map_err(|e| anyhow!("invalid extension module: {e}"))?;
     if module.imports().len() > 0 {
         bail!("extension modules must not import anything");
     }
+    call_module(engine, &module, req, fuel)
+}
+
+fn call_module(
+    engine: &wasmi::Engine,
+    module: &wasmi::Module,
+    req: &[u8],
+    fuel: u64,
+) -> Result<Vec<u8>> {
+    use wasmi::{Linker, Store, StoreLimits, StoreLimitsBuilder};
     let limits = StoreLimitsBuilder::new()
         .memory_size(MEMORY_LIMIT)
         .instances(1)
         .build();
-    let mut store: Store<StoreLimits> = Store::new(&engine, limits);
+    let mut store: Store<StoreLimits> = Store::new(engine, limits);
     store.limiter(|l| l);
     store.set_fuel(fuel).map_err(|e| anyhow!("{e}"))?;
-    let linker = Linker::<StoreLimits>::new(&engine);
+    let linker = Linker::<StoreLimits>::new(engine);
     let inst = linker
-        .instantiate_and_start(&mut store, &module)
+        .instantiate_and_start(&mut store, module)
         .map_err(|e| anyhow!("instantiate: {e}"))?;
     let mem = inst
         .get_memory(&store, "memory")
@@ -246,8 +348,7 @@ pub fn manifest_of(wasm: &[u8]) -> Result<PackManifest> {
     Ok(m)
 }
 
-/// 运行包里的一个工具。文件字段的内容由宿主读出后传入。
-pub fn run_tool(wasm: &[u8], tool: &str, a: &Args) -> Result<Output> {
+fn build_run_request(tool: &str, a: &Args) -> Result<(Vec<u8>, u64)> {
     let mut files = vec![];
     let mut bytes = vec![];
     for (field, paths) in &a.files {
@@ -269,19 +370,39 @@ pub fn run_tool(wasm: &[u8], tool: &str, a: &Args) -> Result<Output> {
     let now = chrono::Local::now();
     let req = serde_json::json!({ "op": "run", "lang": lang(), "tool": tool, "args": args, "files": files,
         "now_ms": now.timestamp_millis(), "utc_offset": now.offset().local_minus_utc() }).to_string();
-    let out = call(wasm, &frame(req.as_bytes(), &bytes))?;
-    let (j, rest) = unframe(&out)?;
+    let in_size = bytes.len() as u64;
+    Ok((frame(req.as_bytes(), &bytes), in_size))
+}
+
+fn finish_run_reply(out: &[u8], in_size: u64) -> Result<Output> {
+    let (j, rest) = unframe(out)?;
     let r: RunReply = serde_json::from_slice(j).context("bad reply")?;
     if let Some(e) = r.error {
         bail!(e);
     }
-    Ok(output_of(r, rest, bytes.len() as u64))
+    Ok(output_of(r, rest, in_size))
+}
+
+/// 运行包里的一个工具。文件字段的内容由宿主读出后传入。
+pub fn run_tool(wasm: &[u8], tool: &str, a: &Args) -> Result<Output> {
+    let (req, in_size) = build_run_request(tool, a)?;
+    let out = call(wasm, &req)?;
+    finish_run_reply(&out, in_size)
+}
+
+/// 从路径运行 Wasm 工具，复用 `(path, mtime, len)` 缓存的已编译 `wasmi::Module`。
+pub fn run_tool_path(path: &Path, tool: &str, a: &Args) -> Result<Output> {
+    let module = load_cached_module(path)?;
+    let (req, in_size) = build_run_request(tool, a)?;
+    let out = call_module(shared_engine(), &module, &req, FUEL)?;
+    finish_run_reply(&out, in_size)
 }
 
 // ---------- 本地安装 ----------
 
+/// User extensions directory (`<data_dir>/extensions`). Legacy `<config_dir>/ext` is still scanned read-only.
 pub fn ext_dir() -> PathBuf {
-    crate::platform::config_dir().join("ext")
+    extensions_dir()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -292,6 +413,7 @@ pub struct Installed {
 
 static INSTALLED: RwLock<Option<Vec<Installed>>> = RwLock::new(None);
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn scan(dir: &Path) -> Vec<Installed> {
     let mut v = vec![];
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -314,29 +436,28 @@ fn scan(dir: &Path) -> Vec<Installed> {
     v
 }
 
-/// 已安装的包（缓存；安装、卸载、切换语言后调用 [`reload`]）。
+/// 已安装的 WASM 包（跨用户 v2 目录、内置只读目录与旧版 config 目录；安装、卸载、切换语言后调用 [`reload`]）。
 pub fn installed() -> Vec<Installed> {
-    if let Some(v) = INSTALLED.read().unwrap().as_ref() {
+    if let Some(v) = INSTALLED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
         return v.clone();
     }
-    let v = scan(&ext_dir());
-    *INSTALLED.write().unwrap() = Some(v.clone());
+    let v = registry::scan_wasm_packs_in(&StorageRoots::default_paths(), false);
+    *INSTALLED.write().unwrap_or_else(|e| e.into_inner()) = Some(v.clone());
     v
 }
 
-/// 重新扫描；清单按当前语言重新生成（失败时保留旧清单）。
+/// 重新扫描；可写包清单按当前语言重新生成（只读内置包仅在内存中更新，失败时保留旧清单）。
 pub fn reload() {
-    let dir = ext_dir();
-    for i in scan(&dir) {
-        if let Ok(b) = std::fs::read(&i.wasm) {
-            if let Ok(m) = manifest_of(&b) {
-                if m != i.manifest {
-                    let _ = write_manifest(&dir.join(&m.id), &m);
-                }
-            }
-        }
-    }
-    *INSTALLED.write().unwrap() = Some(scan(&dir));
+    let v = registry::scan_wasm_packs_in(&StorageRoots::default_paths(), true);
+    *INSTALLED.write().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    module_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 fn write_manifest(dir: &Path, m: &PackManifest) -> Result<()> {
@@ -352,14 +473,13 @@ pub fn installed_tools() -> Vec<ToolSpec> {
         .collect()
 }
 
-/// 运行已安装包里的工具。
+/// 运行已安装包里的工具（复用已编译的 `wasmi::Module` 缓存）。
 pub fn run_installed(pack: &str, tool: &str, a: &Args) -> Result<Output> {
     let i = installed()
         .into_iter()
         .find(|i| i.manifest.id == pack)
         .ok_or_else(|| anyhow!(crate::i18n::tf("ext.err_not_installed", &[("id", &pack)])))?;
-    let wasm = std::fs::read(&i.wasm)?;
-    run_tool(&wasm, tool, a)
+    run_tool_path(&i.wasm, tool, a)
 }
 
 /// 从本地 wasm 字节安装（下载完成后、或测试时调用）。返回清单。
@@ -374,48 +494,62 @@ pub fn install_bytes(dir: &Path, wasm: &[u8]) -> Result<PackManifest> {
     Ok(m)
 }
 
-/// 下载、校验 SHA-256 并安装（覆盖旧版本即为更新）。走系统代理，失败自动重试。
+/// 下载、校验 SHA-256 并安装到 v2 存储目录（覆盖旧版本即为更新）。走系统代理，失败自动重试。
 pub fn install(p: &IndexPack, prog: &crate::updater::Progress) -> Result<PackManifest> {
-    let dir = ext_dir();
-    std::fs::create_dir_all(&dir)?;
-    let dl = dir.join(format!("{}.download", p.id));
-    let sha = (!p.sha256.is_empty()).then_some(p.sha256.as_str());
-    crate::updater::fetch_to(&p.url, &dl, sha, prog)?;
-    let res = std::fs::read(&dl)
-        .map_err(anyhow::Error::from)
-        .and_then(|b| install_bytes(&dir, &b));
-    let _ = std::fs::remove_file(&dl);
-    let m = res?;
-    if m.id != p.id {
-        let _ = std::fs::remove_dir_all(dir.join(&m.id));
-        bail!("pack id mismatch ({} ≠ {})", m.id, p.id);
-    }
-    reload();
+    let mut artifacts = BTreeMap::new();
+    artifacts.insert(
+        TARGET_WASM32.to_string(),
+        ArtifactSpec {
+            url: p.url.clone(),
+            mirrors: Vec::new(),
+            size: p.size,
+            sha256: p.sha256.clone(),
+            entry: "pack.wasm".to_string(),
+        },
+    );
+    let entry = CatalogEntry {
+        id: p.id.clone(),
+        kind: ExtKind::Wasm,
+        category: ExtCategory::Toolbox,
+        version: p.version.clone(),
+        protocol_api: ABI,
+        entry: "pack.wasm".to_string(),
+        url: p.url.clone(),
+        size: p.size,
+        sha256: p.sha256.clone(),
+        artifacts,
+        tools: p.tools.clone(),
+        ..Default::default()
+    };
+    let installed = install_remote_with_progress(&entry, prog).map_err(|e| anyhow!(e))?;
+    let mf_bytes =
+        std::fs::read(installed.path.join("manifest.json")).context("read installed manifest")?;
+    let m: PackManifest = serde_json::from_slice(&mf_bytes).context("parse installed manifest")?;
     Ok(m)
 }
 
 pub fn uninstall(id: &str) -> Result<()> {
-    if id.is_empty() || id.contains(['/', '\\', '.']) {
-        bail!("bad id");
+    validate_ext_id(id).map_err(|e| anyhow!(e))?;
+    match uninstall_extension(id) {
+        Ok(()) => Ok(()),
+        Err(e) if e.contains("is not installed") => {
+            reload();
+            Ok(())
+        }
+        Err(e) => Err(anyhow!(e)),
     }
-    let d = ext_dir().join(id);
-    if d.exists() {
-        std::fs::remove_dir_all(&d)?;
-    }
-    reload();
-    Ok(())
 }
 
 // ---------- 远程索引 ----------
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexTool {
     pub id: String,
     #[serde(default)]
     pub cat: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexPack {
     pub id: String,
     pub version: String,
@@ -428,29 +562,44 @@ pub struct IndexPack {
     pub tools: Vec<IndexTool>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Index {
     #[serde(default)]
     pub packs: Vec<IndexPack>,
 }
 
 fn index_cache() -> PathBuf {
-    ext_dir().join("index.json")
+    extensions_dir().join("index.json")
 }
 
-/// 上次成功获取的索引（离线时使用）。
+/// 上次成功获取的索引（离线时使用；兼容 v2 与旧版缓存）。
 pub fn cached_index() -> Option<Index> {
-    std::fs::read(index_cache())
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+    let v2 = extensions_dir().join("extensions-v2.json");
+    if let Ok(raw) = std::fs::read_to_string(&v2) {
+        if let Ok(cat) = parse_catalog_json(&raw) {
+            let idx = cat.to_v1_index();
+            if !idx.packs.is_empty() {
+                return Some(idx);
+            }
+        }
+    }
+    for path in [index_cache(), legacy_ext_dir().join("index.json")] {
+        if let Ok(b) = std::fs::read(&path) {
+            if let Ok(idx) = serde_json::from_slice::<Index>(&b) {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
-/// 获取远程索引并缓存。
+/// 获取远程索引并缓存（优先尝试 v2 目录并自动兼容旧版 `ext-index/index.json`）。
 pub fn fetch_index() -> Result<Index> {
-    let s = crate::updater::fetch_text(INDEX_URL)?;
-    let idx: Index = serde_json::from_str(&s).context("bad extension index")?;
-    let _ = std::fs::create_dir_all(ext_dir());
-    let _ = std::fs::write(index_cache(), &s);
+    let cat = fetch_catalog(None).map_err(|e| anyhow!(e))?;
+    let idx = cat.to_v1_index();
+    if let Ok(bytes) = serde_json::to_vec_pretty(&idx) {
+        let _ = registry::atomic_write_bytes(&index_cache(), &bytes);
+    }
     Ok(idx)
 }
 
@@ -570,3 +719,64 @@ pub fn placeholders(inst: &[Installed]) -> Vec<ToolSpec> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn wasm_module_cache_hits_and_invalidates_on_change() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "shellax_alloc") (param i32) (result i32) (i32.const 1024))
+                (func (export "shellax_run") (param i32 i32) (result i64) (i64.const 0))
+            )"#,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "shellax-wasm-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("pack.wasm");
+        std::fs::write(&p, &wasm).unwrap();
+
+        let key1 = wasm_file_cache_key(&p).unwrap();
+        let _m1 = load_cached_module(&p).unwrap();
+        assert!(module_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key1));
+
+        // Second call reuses cached entry
+        let _m2 = load_cached_module(&p).unwrap();
+        assert!(module_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key1));
+
+        // Modifying the file changes length/mtime and creates a new key
+        let wasm2 = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 2)
+                (func (export "shellax_alloc") (param i32) (result i32) (i32.const 2048))
+                (func (export "shellax_run") (param i32 i32) (result i64) (i64.const 0))
+            )"#,
+        )
+        .unwrap();
+        let mut padded = wasm2;
+        // Append a tiny custom section so file length differs reliably even within same fs mtime tick
+        padded.extend_from_slice(&[0x00, 0x02, 0x01, b'x']);
+        std::fs::write(&p, &padded).unwrap();
+        let key2 = wasm_file_cache_key(&p).unwrap();
+        assert_ne!(key1, key2);
+        let _m3 = load_cached_module(&p).unwrap();
+        assert!(module_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
