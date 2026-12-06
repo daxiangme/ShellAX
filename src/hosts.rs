@@ -9,6 +9,44 @@ use serde::{Deserialize, Serialize};
 
 use crate::ssh::SshTarget;
 
+/// Target operating system hint for a host (optional; defaults to auto-detection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostOs {
+    #[default]
+    Auto,
+    Linux,
+    Windows,
+    Macos,
+}
+
+impl HostOs {
+    pub const ALL: [HostOs; 4] = [HostOs::Auto, HostOs::Linux, HostOs::Windows, HostOs::Macos];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HostOs::Auto => "auto",
+            HostOs::Linux => "linux",
+            HostOs::Windows => "windows",
+            HostOs::Macos => "macos",
+        }
+    }
+
+    /// Map explicit OS selection to an `outline::badge` key (`Auto` yields `None`).
+    pub fn badge_id(self) -> Option<&'static str> {
+        match self {
+            HostOs::Auto => None,
+            HostOs::Linux => Some("linux"),
+            HostOs::Windows => Some("windows"),
+            HostOs::Macos => Some("macos"),
+        }
+    }
+
+    pub fn is_windows(self) -> bool {
+        matches!(self, HostOs::Windows)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct HostEntry {
     pub name: String,
@@ -46,9 +84,67 @@ pub struct HostEntry {
     /// 自定义图标强调色 id（`iconset::COLORS`），缺省跟随主题强调色。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_color: Option<String>,
+    /// Target OS hint (`auto` | `linux` | `windows` | `macos`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<HostOs>,
+    /// Preferred remote shell (`auto` | `posix` | `powershell` | `cmd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// Remote terminal output encoding (`utf8` | `gbk`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    /// Optional RDP port for Windows remote desktop launches (defaults to 3389).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_port: Option<u16>,
+    /// Optional WinRM port (defaults to 5985 for HTTP / 5986 for HTTPS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winrm_port: Option<u16>,
+    /// Whether WinRM uses HTTPS/TLS (defaults to false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winrm_tls: Option<bool>,
+    /// Optional reusable credential template ID stored in `credentials.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    /// Preferred default protocol when clicking this host (`ssh` | `rdp` | `winrm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_connect: Option<String>,
     /// "config" or "ssh_config"
     #[serde(skip)]
     pub source: &'static str,
+}
+
+impl HostEntry {
+    pub fn effective_os(&self) -> HostOs {
+        self.os.unwrap_or(HostOs::Auto)
+    }
+    pub fn is_windows(&self) -> bool {
+        self.os == Some(HostOs::Windows)
+    }
+    pub fn effective_rdp_port(&self) -> u16 {
+        self.rdp_port.filter(|p| *p > 0).unwrap_or(3389)
+    }
+    pub fn effective_winrm_port(&self) -> u16 {
+        self.winrm_port
+            .filter(|p| *p > 0)
+            .unwrap_or(if self.winrm_tls.unwrap_or(false) {
+                5986
+            } else {
+                5985
+            })
+    }
+    pub fn effective_default_connect(&self) -> &'static str {
+        match self
+            .default_connect
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("rdp") => "rdp",
+            Some("winrm") => "winrm",
+            _ => "ssh",
+        }
+    }
 }
 
 fn home() -> PathBuf {
@@ -334,6 +430,9 @@ pub fn to_target(e: &HostEntry, known_hosts: &Path) -> SshTarget {
         production: e.production,
         auth: e.auth.clone().unwrap_or_else(|| "auto".into()),
         use_proxy: e.use_proxy,
+        os: e.os,
+        shell: e.shell.clone(),
+        encoding: e.encoding.clone(),
         ..Default::default()
     }
 }
@@ -457,5 +556,69 @@ Match host foo
             ..e
         };
         assert!(to_target(&auto, Path::new("known_hosts")).keys.len() > 1);
+    }
+    #[test]
+    fn host_entry_windows_fields_backward_compatible() {
+        // Legacy hosts.toml entry without new OS/shell/encoding/RDP/WinRM fields
+        let legacy: HostEntry = toml::from_str(
+            r#"
+name = "legacy-web"
+host = "10.0.0.10"
+user = "root"
+port = 22
+"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.os, None);
+        assert_eq!(legacy.effective_os(), HostOs::Auto);
+        assert_eq!(legacy.shell, None);
+        assert_eq!(legacy.encoding, None);
+        assert_eq!(legacy.rdp_port, None);
+        assert_eq!(legacy.effective_rdp_port(), 3389);
+        assert_eq!(legacy.effective_winrm_port(), 5985);
+        let serialized = toml::to_string(&legacy).unwrap();
+        assert!(!serialized.contains("rdp_port"));
+        assert!(!serialized.contains("winrm_port"));
+
+        // Windows Server entry with all optional fields populated
+        let win: HostEntry = toml::from_str(
+            r#"
+name = "win-ad01"
+host = "10.0.1.20"
+user = "Administrator"
+os = "windows"
+shell = "powershell"
+encoding = "gbk"
+rdp_port = 13389
+winrm_port = 5986
+winrm_tls = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(win.os, Some(HostOs::Windows));
+        assert!(win.is_windows());
+        assert_eq!(win.shell.as_deref(), Some("powershell"));
+        assert_eq!(win.encoding.as_deref(), Some("gbk"));
+        assert_eq!(win.effective_rdp_port(), 13389);
+        assert_eq!(win.effective_winrm_port(), 5986);
+        let t = to_target(&win, Path::new("/kh"));
+        assert_eq!(t.os, Some(HostOs::Windows));
+        assert_eq!(t.shell.as_deref(), Some("powershell"));
+        assert_eq!(t.encoding.as_deref(), Some("gbk"));
+        assert_eq!(legacy.credential_id, None);
+        assert!(!serialized.contains("credential_id"));
+
+        let with_cred: HostEntry = toml::from_str(
+            r#"
+name = "win-cred"
+host = "10.0.1.30"
+credential_id = "cred-uuid-123"
+"#,
+        )
+        .unwrap();
+        assert_eq!(with_cred.credential_id.as_deref(), Some("cred-uuid-123"));
+        assert!(toml::to_string(&with_cred)
+            .unwrap()
+            .contains("credential_id = \"cred-uuid-123\""));
     }
 }

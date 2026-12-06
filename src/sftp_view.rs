@@ -168,6 +168,15 @@ impl Pane {
     fn is_local(&self) -> bool {
         matches!(self.src, Src::Local)
     }
+    fn is_remote_windows(&self) -> bool {
+        if self.is_local() {
+            return false;
+        }
+        sftp::is_win_sftp_path(&self.rdir)
+            || self
+                .remote()
+                .is_some_and(|r| r.target.is_windows() || sftp::is_win_sftp_path(&r.home))
+    }
     /// Ready to list / receive files.
     fn ready(&self) -> bool {
         match &self.src {
@@ -586,9 +595,17 @@ impl SftpView {
                     let cwd = term.read(cx).shell_cwd();
                     if local {
                         if let Some(pi) = v.local_pane() {
-                            let home = std::env::var("HOME").unwrap_or_default();
+                            let home = std::env::var("HOME")
+                                .or_else(|_| std::env::var("USERPROFILE"))
+                                .unwrap_or_default();
                             let cur = v.panes[pi].dir();
-                            if let Some(d) = v.follow.step(cwd.as_deref(), &home, &cur) {
+                            if let Some(d) = filelist::follow_step(
+                                &mut v.follow,
+                                cwd.as_deref(),
+                                &home,
+                                &cur,
+                                false,
+                            ) {
                                 v.goto(pi, d.clone(), cx);
                                 v.set_status(tf("sftp.followed", &[("d", &d)]), false);
                             }
@@ -601,7 +618,13 @@ impl SftpView {
                             .map(|r| r.home.clone())
                             .unwrap_or_default();
                         let cur = v.panes[pi].rdir.clone();
-                        if let Some(d) = v.follow.step(cwd.as_deref(), &home, &cur) {
+                        if let Some(d) = filelist::follow_step(
+                            &mut v.follow,
+                            cwd.as_deref(),
+                            &home,
+                            &cur,
+                            true,
+                        ) {
                             v.goto(pi, d.clone(), cx);
                             v.set_status(tf("sftp.followed", &[("d", &d)]), false);
                         }
@@ -670,17 +693,22 @@ impl SftpView {
             let r = async {
                 let (conn, _) = ssh::connect_shared(&t, &p).await?;
                 let s = conn.sftp().await?;
-                let real_home = s.canonicalize(".").await.unwrap_or_default();
+                let norm_remote = |p: String| sftp::normalize_win_sftp_path(&p).unwrap_or(p);
+                let real_home = norm_remote(s.canonicalize(".").await.unwrap_or_default());
                 let dir = match want.as_deref().map(|d| {
-                    d.strip_prefix("~/")
-                        .map(str::to_string)
-                        .unwrap_or_else(|| d.trim_start_matches('~').to_string())
+                    if let Some(w) = sftp::normalize_win_sftp_path(d) {
+                        w
+                    } else {
+                        d.strip_prefix("~/")
+                            .map(str::to_string)
+                            .unwrap_or_else(|| d.trim_start_matches('~').to_string())
+                    }
                 }) {
                     Some(d) if !d.is_empty() => match s.canonicalize(d.clone()).await {
-                        Ok(p) => p,
-                        Err(_) => s.canonicalize(".").await?,
+                        Ok(p) => norm_remote(p),
+                        Err(_) => norm_remote(s.canonicalize(".").await?),
                     },
-                    _ => s.canonicalize(".").await?,
+                    _ => norm_remote(s.canonicalize(".").await?),
                 };
                 let ls = sftp::list_remote(&s, &dir, false).await?;
                 Ok::<_, anyhow::Error>((Arc::new(s), dir, ls, conn, real_home))
@@ -998,7 +1026,11 @@ impl SftpView {
                 }
             }
         } else {
-            sftp::parent(&p.rdir)
+            let up = sftp::parent(&p.rdir);
+            if up == p.rdir {
+                return;
+            }
+            up
         };
         self.goto(pi, dir, cx);
     }
@@ -1747,6 +1779,11 @@ impl SftpView {
         } else {
             None
         };
+        if kind == Edit::Chmod && self.panes[pi].is_remote_windows() {
+            self.set_status("chmod is not supported on Windows / NTFS".into(), false);
+            cx.notify();
+            return;
+        }
         let (name, init) = match (kind, sel) {
             (Edit::Mkdir, _) => (String::new(), String::new()),
             (Edit::Rename, Some(e)) => (e.name.clone(), e.name.clone()),
@@ -2239,6 +2276,17 @@ fn local_parts(path: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn remote_parts(path: &str) -> Vec<(String, String)> {
+    if let Some(win) = sftp::normalize_win_sftp_path(path) {
+        let drive = win[1..3].to_string(); // e.g. "C:"
+        let root = format!("/{drive}/");
+        let mut out = vec![(drive, root.clone())];
+        let mut acc = root.trim_end_matches('/').to_string();
+        for seg in win[4..].split('/').filter(|s| !s.is_empty()) {
+            acc = format!("{acc}/{seg}");
+            out.push((seg.to_string(), acc.clone()));
+        }
+        return out;
+    }
     let mut acc = String::from("/");
     let mut out = vec![("/".into(), "/".into())];
     if path == "/" || path.is_empty() {
@@ -2609,7 +2657,7 @@ impl SftpView {
 
     fn nav_row(&self, pi: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.panes[pi];
-        let mut bar = div()
+        let bar = div()
             .h(px(ui::H_LARGE))
             .flex_shrink_0()
             .px_2()
@@ -2643,11 +2691,19 @@ impl SftpView {
             parts = remote_parts(&p.rdir);
         }
         let n = parts.len();
+        let mut crumbs = div()
+            .id(("sftp-crumbs", pi))
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
+            .flex()
+            .items_center()
+            .gap(px(2.));
         for (i, (label, dir)) in parts.into_iter().enumerate() {
             if i > 0 {
-                bar = bar.child(ui::crumb_sep());
+                crumbs = crumbs.child(ui::crumb_sep());
             }
-            bar = bar.child(
+            crumbs = crumbs.child(
                 ui::crumb(
                     ("sftp-crumb", pid(pi, i)),
                     None,
@@ -2657,7 +2713,7 @@ impl SftpView {
                 .on_click(cx.listener(move |v, _, _, cx| v.goto(pi, dir.clone(), cx))),
             );
         }
-        bar.into_any_element()
+        bar.child(crumbs).into_any_element()
     }
 
     fn file_list(&self, pi: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -2681,7 +2737,12 @@ impl SftpView {
                             .gap_2()
                             .text_size(px(fs_small()))
                             .text_color(c(th.subtext))
-                            .child(icon(IconName::LoaderCircle, ui::IC_SM, c(th.accent)))
+                            .child(ui::spinning_icon(
+                                ("sftp-conn-spin", pi),
+                                IconName::LoaderCircle,
+                                ui::IC_SM,
+                                c(th.accent),
+                            ))
                             .child(tf("sftp.connecting", &[("t", &r.name)])),
                     )
                     .child(filelist::listing_skeleton(if pi == 0 {
@@ -2710,7 +2771,8 @@ impl SftpView {
                     .into_any_element();
             }
         }
-        let at_drives = p.is_local() && p.ldir.as_os_str().is_empty();
+        let at_drives = (p.is_local() && p.ldir.as_os_str().is_empty())
+            || (!p.is_local() && sftp::is_win_sftp_drive_root(&p.rdir));
         let dark = th.appearance == Appearance::Dark;
         if !at_drives {
             list = list.child(
@@ -3322,7 +3384,7 @@ impl SftpView {
         item!(
             IconName::Lock,
             t("sftp.chmod"),
-            ready && one_sel,
+            ready && one_sel && !p.is_remote_windows(),
             false,
             move |v: &mut Self, w: &mut Window, cx: &mut Context<Self>| v.begin_edit(
                 Edit::Chmod,
@@ -3937,16 +3999,16 @@ impl Render for SftpView {
                 .child(icon(IconName::TriangleAlert, ui::IC_SM, c(th.error)))
                 .child(div().flex_1().child(text))
                 .child(
-                    ui::button("del-ok", t("sftp.delete"), 2)
-                        .on_click(cx.listener(|v, _, _, cx| v.delete_confirmed(cx))),
-                )
-                .child(
                     ui::button("del-cancel", t("ui.cancel"), 3).on_click(cx.listener(
                         |v, _, _, cx| {
                             v.confirm_delete = None;
                             cx.notify()
                         },
                     )),
+                )
+                .child(
+                    ui::button("del-ok", t("sftp.delete"), 2)
+                        .on_click(cx.listener(|v, _, _, cx| v.delete_confirmed(cx))),
                 )
         });
         if let Some(ed) = self.editor.clone() {
@@ -4045,7 +4107,7 @@ impl Render for SftpView {
         }
         let sync = self.sync_panel(cx);
         let both = self.panes[0].ready() && self.panes[1].ready();
-        let arrow = |id: &'static str, ic: IconName, from: usize| {
+        let arrow = |id: &'static str, ic: IconName, from: usize, tip: &'static str| {
             div()
                 .id(id)
                 .size(px(H_COMPACT))
@@ -4056,6 +4118,7 @@ impl Render for SftpView {
                 .flex()
                 .items_center()
                 .justify_center()
+                .tooltip(ui::tip(tip))
                 .when(both, |d| {
                     d.cursor_pointer()
                         .hover(|d| d.bg(crate::theme::hover_bg()).border_color(crate::theme::active_border()))
@@ -4078,8 +4141,18 @@ impl Render for SftpView {
             .items_center()
             .justify_center()
             .gap_3()
-            .child(arrow("sftp-to-right", IconName::ArrowRight, 0))
-            .child(arrow("sftp-to-left", IconName::ArrowLeft, 1));
+            .child(arrow(
+                "sftp-to-right",
+                IconName::ArrowRight,
+                0,
+                t("sftp.transfer_right"),
+            ))
+            .child(arrow(
+                "sftp-to-left",
+                IconName::ArrowLeft,
+                1,
+                t("sftp.transfer_left"),
+            ));
         let (left, right) = (self.pane(0, cx), self.pane(1, cx));
         let body = div()
             .flex_1()

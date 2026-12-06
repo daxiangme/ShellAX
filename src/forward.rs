@@ -150,6 +150,17 @@ impl Running {
     pub fn is_on(&self) -> bool {
         matches!(self.state(), State::Running { .. } | State::Starting)
     }
+    /// Returns true when the forward is active and its underlying SSH connection is still open.
+    pub fn is_conn_alive(&self) -> bool {
+        if !self.is_on() {
+            return false;
+        }
+        self.conn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| !c.is_closed())
+    }
 
     /// Start on `conn`. Returns the bound port (useful when bind_port = 0).
     pub async fn start(self: &Arc<Self>, conn: Arc<Conn>) -> Result<u16> {

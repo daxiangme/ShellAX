@@ -26,17 +26,94 @@ fn sort(v: &mut [Entry]) {
     });
 }
 
+/// True when `path` is a Windows drive path in either Win32-OpenSSH SFTP form (`/C:/...`, `/C:`)
+/// or native Windows form (`C:\...`, `C:/...`, `C:`).
+pub fn is_win_sftp_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    (b.len() >= 3
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && b[2] == b':'
+        && (b.len() == 3 || b[3] == b'/' || b[3] == b'\\'))
+        || (b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/'))
+}
+
+/// Normalize a Windows path (`C:\Users\a`, `C:/Users/a`, `/C:/Users/a/`, `/c:/`, `C:`) into
+/// canonical Win32-OpenSSH SFTP form (`/C:/Users/a`, or `/C:/` for drive roots).
+/// Returns `None` for non-Windows paths.
+pub fn normalize_win_sftp_path(path: &str) -> Option<String> {
+    let p = path.trim();
+    if !is_win_sftp_path(p) {
+        return None;
+    }
+    let rest = p.strip_prefix('/').unwrap_or(p);
+    let drive = (rest.as_bytes()[0] as char).to_ascii_uppercase();
+    let tail = rest[2..].replace('\\', "/");
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in tail.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            s => segs.push(s),
+        }
+    }
+    if segs.is_empty() {
+        Some(format!("/{drive}:/"))
+    } else {
+        Some(format!("/{drive}:/{}", segs.join("/")))
+    }
+}
+
+/// True when `path` is a Windows drive root (`/C:/`, `/C:`, `C:\`, `C:/`, `C:`).
+pub fn is_win_sftp_drive_root(path: &str) -> bool {
+    let Some(n) = normalize_win_sftp_path(path) else {
+        return false;
+    };
+    n.len() == 4 && n.ends_with(":/")
+}
+
+/// Convert a Win32-OpenSSH SFTP path (`/C:/Users/a`, `/C:/`) to native Windows form
+/// (`C:\Users\a`, `C:\`). Returns `None` for non-Windows paths.
+pub fn sftp_to_win_path(path: &str) -> Option<String> {
+    let norm = normalize_win_sftp_path(path)?;
+    let no_lead = &norm[1..];
+    if no_lead.len() == 3 && no_lead.ends_with(":/") {
+        Some(format!("{}\\", &no_lead[..2]))
+    } else {
+        Some(no_lead.replace('/', "\\"))
+    }
+}
+
 pub fn join(dir: &str, name: &str) -> String {
     if name == ".." {
         return parent(dir);
     }
-    if dir.ends_with('/') {
-        format!("{dir}{name}")
+    let base = normalize_win_sftp_path(dir);
+    let d = base.as_deref().unwrap_or(dir);
+    if d.ends_with('/') {
+        format!("{d}{name}")
     } else {
-        format!("{dir}/{name}")
+        format!("{d}/{name}")
     }
 }
+
 pub fn parent(p: &str) -> String {
+    if let Some(norm) = normalize_win_sftp_path(p) {
+        if is_win_sftp_drive_root(&norm) {
+            return norm;
+        }
+        let t = norm.trim_end_matches('/');
+        return match t.rfind('/') {
+            Some(i) if i <= 3 => format!("{}/", &t[..3]),
+            Some(i) => t[..i].into(),
+            None => norm,
+        };
+    }
     let t = p.trim_end_matches('/');
     match t.rfind('/') {
         Some(0) | None => "/".into(),
@@ -141,6 +218,10 @@ pub async fn chmod(s: Option<&SftpSession>, side: Side, path: &str, mode: u32) -
             Ok(())
         }
         Side::Remote => {
+            if is_win_sftp_path(path) {
+                // POSIX chmod bits are unsupported on Windows / NTFS; skip cleanly.
+                return Ok(());
+            }
             let attrs = FileAttributes {
                 size: None,
                 uid: None,
@@ -217,8 +298,80 @@ fn too_big(len: u64) -> Result<()> {
         Ok(())
     }
 }
-fn decode_text(buf: Vec<u8>) -> Result<String> {
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
+    if bytes.len() % 2 != 0 {
+        return Err(anyhow!("invalid UTF-16 byte length"));
+    }
+    let iter = bytes.chunks_exact(2).map(|c| {
+        if little_endian {
+            u16::from_le_bytes([c[0], c[1]])
+        } else {
+            u16::from_be_bytes([c[0], c[1]])
+        }
+    });
+    let mut out = String::with_capacity(bytes.len() / 2);
+    for ch in char::decode_utf16(iter) {
+        let c = ch.map_err(|_| anyhow!("invalid UTF-16 surrogate; not opened in the editor"))?;
+        if c == '\0' {
+            return Err(anyhow!("binary file (NUL bytes); not opened in the editor"));
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
+fn try_decode_bomless_utf16le(buf: &[u8]) -> Option<String> {
+    if buf.len() < 4 || buf.len() % 2 != 0 {
+        return None;
+    }
+    let mut odd_zero = 0usize;
+    let mut units = Vec::with_capacity(buf.len() / 2);
+    for c in buf.chunks_exact(2) {
+        let u = u16::from_le_bytes([c[0], c[1]]);
+        if u == 0 {
+            return None;
+        }
+        if c[1] == 0 {
+            odd_zero += 1;
+        }
+        units.push(u);
+    }
+    if odd_zero == 0 {
+        return None;
+    }
+    let mut out = String::with_capacity(units.len());
+    for ch in char::decode_utf16(units) {
+        let c = ch.ok()?;
+        let allowed = matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && c != '\x7f');
+        if !allowed {
+            return None;
+        }
+        out.push(c);
+    }
+    Some(out)
+}
+
+/// Decode text file bytes for the built-in editor.
+/// Supports UTF-8 (with or without BOM), UTF-16LE (BOM or BOM-less heuristic), and UTF-16BE (BOM).
+pub fn decode_text(buf: Vec<u8>) -> Result<String> {
+    if let Some(rest) = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        if rest.contains(&0) {
+            return Err(anyhow!("binary file (NUL bytes); not opened in the editor"));
+        }
+        return std::str::from_utf8(rest)
+            .map(str::to_string)
+            .map_err(|_| anyhow!("not valid UTF-8; not opened in the editor"));
+    }
+    if let Some(rest) = buf.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true);
+    }
+    if let Some(rest) = buf.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false);
+    }
     if buf.contains(&0) {
+        if let Some(s) = try_decode_bomless_utf16le(&buf) {
+            return Ok(s);
+        }
         return Err(anyhow!("binary file (NUL bytes); not opened in the editor"));
     }
     String::from_utf8(buf).map_err(|_| anyhow!("not valid UTF-8; not opened in the editor"))
@@ -899,6 +1052,77 @@ mod tests {
         assert_eq!(alt_name("notes.txt", 2), "notes (2).txt");
         assert_eq!(alt_name("报告.tar.gz", 3), "报告 (3).tar.gz");
         assert_eq!(alt_name("dir", 2), "dir (2)");
+    }
+    #[test]
+    fn windows_sftp_paths_and_parent() {
+        assert!(is_win_sftp_path("/C:/Users/Admin"));
+        assert!(is_win_sftp_path("/c:"));
+        assert!(is_win_sftp_path(r"C:\Users\Admin"));
+        assert!(!is_win_sftp_path("/var/log"));
+        assert!(!is_win_sftp_path("relative/path"));
+
+        assert_eq!(
+            normalize_win_sftp_path(r"c:\Users\Admin\..\Public\"),
+            Some("/C:/Users/Public".into())
+        );
+        assert_eq!(normalize_win_sftp_path(r"C:\"), Some("/C:/".into()));
+        assert_eq!(normalize_win_sftp_path("/c:"), Some("/C:/".into()));
+        assert_eq!(normalize_win_sftp_path("/C:/.."), Some("/C:/".into()));
+        assert_eq!(
+            sftp_to_win_path("/C:/Users/Admin"),
+            Some(r"C:\Users\Admin".into())
+        );
+        assert_eq!(sftp_to_win_path("/C:/"), Some(r"C:\".into()));
+        assert_eq!(sftp_to_win_path("/etc/hosts"), None);
+
+        assert!(is_win_sftp_drive_root("/C:/"));
+        assert!(is_win_sftp_drive_root("/C:"));
+        assert!(is_win_sftp_drive_root(r"C:\"));
+        assert!(!is_win_sftp_drive_root("/C:/Users"));
+
+        // parent() must never walk /C:/ up to invalid "/"
+        assert_eq!(parent("/C:/Users/Admin"), "/C:/Users");
+        assert_eq!(parent("/C:/Users"), "/C:/");
+        assert_eq!(parent("/C:/"), "/C:/");
+        assert_eq!(parent("/C:"), "/C:/");
+        assert_eq!(join("/C:/", "Users"), "/C:/Users");
+        assert_eq!(join("/C:", "Users"), "/C:/Users");
+        assert_eq!(join("/C:/Users", ".."), "/C:/");
+        assert_eq!(join("/C:/", ".."), "/C:/");
+    }
+    #[test]
+    fn decode_text_supports_utf16le_and_boms() {
+        // UTF-8 with BOM
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice("host=win01\r\n".as_bytes());
+        assert_eq!(decode_text(utf8_bom).unwrap(), "host=win01\r\n");
+
+        // UTF-16LE with BOM (including Chinese characters)
+        let sample = "[server]\r\nname=测试主机\r\n";
+        let mut utf16le = vec![0xFF, 0xFE];
+        for u in sample.encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_text(utf16le).unwrap(), sample);
+
+        // UTF-16BE with BOM
+        let mut utf16be = vec![0xFE, 0xFF];
+        for u in "port=3389\n".encode_utf16() {
+            utf16be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_text(utf16be).unwrap(), "port=3389\n");
+
+        // BOM-less UTF-16LE config file
+        let bomless: Vec<u8> = "key=value\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_text(bomless).unwrap(), "key=value\r\n");
+
+        // Binary files still rejected
+        assert!(decode_text(vec![0, 1]).is_err());
+        assert!(decode_text(vec![0, 0, b'a', 0]).is_err());
+        assert!(decode_text(vec![0x7f, b'E', b'L', b'F', 0, 1, 1, 0]).is_err());
     }
     #[test]
     fn new_transfer_restarts_and_resume_continues() {

@@ -1,10 +1,13 @@
 //! Port forwarding manager: saved forwards (data_dir/forwards.toml), add/start/stop/delete,
 //! live state and counters, auto-start when an SSH session to that host opens.
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use gpui::{
-    deferred, div, prelude::*, px, ClipboardItem, Context, Entity, FontWeight, SharedString, Window,
+    anchored, deferred, div, point, prelude::*, px, Anchor, Bounds, ClipboardItem, Context, Entity,
+    FontWeight, Pixels, SharedString, Window,
 };
 use gpui_component::input::InputState;
 use gpui_component::switch::Switch;
@@ -30,6 +33,8 @@ pub struct PortView {
     auto: bool,
     fields: [Entity<InputState>; 4],
     host_menu_open: bool,
+    host_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
+    confirm_delete_idx: Option<usize>,
     ticking: bool,
 }
 
@@ -71,6 +76,8 @@ impl PortView {
             auto: false,
             fields,
             host_menu_open: false,
+            host_anchor: Rc::new(Cell::new(None)),
+            confirm_delete_idx: None,
             ticking: false,
         }
     }
@@ -84,15 +91,33 @@ impl PortView {
     }
 
     pub fn resolve_target(&self, host_or_label: &str) -> Option<SshTarget> {
+        let hosts = crate::config::resolved_hosts();
+        if let Some((he, tg)) = hosts
+            .iter()
+            .find(|(he, tg)| he.name == host_or_label || tg.label() == host_or_label)
+        {
+            let mut out = tg.clone();
+            if he
+                .credential_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+            {
+                let tpls = ssh_term_proto::credentials::load_templates();
+                ssh_term_proto::credentials::apply_credentials_to_target(
+                    he,
+                    &mut out,
+                    &tpls,
+                    ssh::SECRETS.get(),
+                );
+            }
+            return Some(out);
+        }
         if let Some(tg) = &self.target {
             if tg.label() == host_or_label {
                 return Some(tg.clone());
             }
         }
-        crate::config::resolved_hosts()
-            .iter()
-            .find(|(he, tg)| he.name == host_or_label || tg.label() == host_or_label)
-            .map(|(_, tg)| tg.clone())
+        None
     }
 
     pub fn active_count(&self) -> usize {
@@ -204,6 +229,7 @@ impl PortView {
         let r = Running::new(spec);
         self.items.push(r.clone());
         self.save();
+        let tg = self.resolve_target(&tg.label()).unwrap_or(tg);
         self.start(r, tg, cx);
     }
     pub fn start(&mut self, r: Arc<Running>, tg: SshTarget, cx: &mut Context<Self>) {
@@ -306,56 +332,45 @@ impl Render for PortView {
             t("pf.need_ssh").to_string()
         };
 
-        let mut host_picker = div().relative().child(
+        let host_record = self.host_anchor.clone();
+        let mut host_picker = div().relative().w(px(240.)).child(
             div()
-                .id("pf-host-btn")
-                .h(px(ui::H_DEFAULT))
-                .px(px(ui::SP_2))
-                .rounded(px(ui::R_MD))
-                .bg(crate::theme::input_bg())
-                .border_1()
-                .border_color(if self.host_menu_open {
-                    c(th.accent)
-                } else {
-                    crate::theme::divider()
+                .w_full()
+                .on_children_prepainted(move |bounds, _, _| {
+                    if let Some(b) = bounds.first().copied() {
+                        host_record.set(Some(b));
+                    }
                 })
-                .hover(|s| s.bg(crate::theme::hover_bg()))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .on_click(cx.listener(|v, _, _, cx| {
-                    v.host_menu_open = !v.host_menu_open;
-                    cx.notify();
-                }))
-                .child(icon(IconName::Server, ui::IC_XS, c(th.accent)))
                 .child(
-                    div()
-                        .text_size(px(ui::fs_small()))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c(th.text))
-                        .max_w(px(260.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(cur_host_display),
-                )
-                .child(icon(IconName::ChevronDown, ui::IC_XS, c(th.overlay1))),
+                    ui::select_trigger(
+                        "pf-host-btn",
+                        cur_host_display,
+                        self.host_menu_open,
+                        self.target.is_none(),
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.host_menu_open = !v.host_menu_open;
+                        cx.notify();
+                    })),
+                ),
         );
 
         if self.host_menu_open && !resolved.is_empty() {
+            let b = self.host_anchor.get().unwrap_or_default();
             let sel_lbl = self.target.as_ref().map(|t| t.label()).unwrap_or_default();
             let mut menu = ui::popover()
-                .absolute()
-                .top(px(ui::H_DEFAULT + 4.))
-                .left_0()
+                .occlude()
                 .w(px(280.))
                 .max_h(px(280.))
                 .p_1()
                 .id("pf-host-pop")
                 .overflow_y_scroll()
                 .flex()
-                .flex_col();
+                .flex_col()
+                .on_mouse_down_out(cx.listener(|v, _, _, cx| {
+                    v.host_menu_open = false;
+                    cx.notify();
+                }));
             for (idx, (he, tg)) in resolved.iter().enumerate() {
                 let lbl = tg.label();
                 let is_sel = lbl == sel_lbl;
@@ -368,7 +383,7 @@ impl Render for PortView {
                         .rounded(px(ui::R_SM))
                         .cursor_pointer()
                         .bg(if is_sel {
-                            crate::theme::menu_sel_bg()
+                            crate::theme::selected_bg()
                         } else {
                             gpui::transparent_black()
                         })
@@ -417,7 +432,16 @@ impl Render for PortView {
                         }),
                 );
             }
-            host_picker = host_picker.child(deferred(menu).with_priority(3));
+            host_picker = host_picker.child(
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopLeft)
+                        .position(point(b.left(), b.bottom() + px(4.)))
+                        .snap_to_window_with_margin(px(ui::EDGE_MARGIN))
+                        .child(menu),
+                )
+                .with_priority(4),
+            );
         }
 
         let labels = match self.kind {
@@ -720,17 +744,39 @@ impl Render for PortView {
                         ui::button_sm(("pf-start", i), t("pf.start"), 1)
                             .on_click(cx.listener(move |v, _, _, cx| v.start_rule(r1.clone(), cx)))
                     })
-                    .child(
-                        ui::button_sm(("pf-del", i), t("sftp.delete"), 2).on_click(cx.listener(
-                            move |v, _, _, cx| {
-                                let r = r2.clone();
-                                v.stop(r.clone(), cx);
-                                v.items.retain(|x| !Arc::ptr_eq(x, &r));
-                                v.save();
-                                cx.notify()
-                            },
-                        )),
-                    ),
+                    .child(if self.confirm_delete_idx == Some(i) {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                ui::button_sm(("pf-del-cancel", i), t("ui.cancel"), 3).on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        v.confirm_delete_idx = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                ui::button_sm(("pf-del-ok", i), t("ui.confirm_delete"), 2)
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.confirm_delete_idx = None;
+                                        let r = r2.clone();
+                                        v.stop(r.clone(), cx);
+                                        v.items.retain(|x| !Arc::ptr_eq(x, &r));
+                                        v.save();
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element()
+                    } else {
+                        ui::button_sm(("pf-del", i), t("ui.delete"), 2)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.confirm_delete_idx = Some(i);
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    }),
             );
         }
 

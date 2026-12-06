@@ -21,6 +21,52 @@ pub const LATENCY_TIMEOUT_SECS: u64 = 3;
 /// Key of the local machine's entry.
 pub const LOCAL_KEY: &str = "local";
 
+/// PowerShell-over-SSH command for Windows Server metrics (CPU / RAM / Disk / Uptime as JSON).
+pub fn win_stats_command() -> String {
+    hosttools::win_monitor_command()
+}
+
+/// Parse Windows PowerShell JSON stats output into [`hosttools::WinMonitorSample`].
+pub fn parse_win_stats(out: &str) -> Option<hosttools::WinMonitorSample> {
+    hosttools::parse_win_monitor(out)
+}
+
+/// Build [`HostStats`] from Windows PowerShell JSON monitor output.
+pub fn host_stats_from_win_json(out: &str, latency_ms: Option<u32>) -> Option<HostStats> {
+    let sample = parse_win_stats(out)?;
+    let mon = sample.monitor;
+    let disk = mon
+        .disks
+        .iter()
+        .find(|d| {
+            let m = d.mount.to_ascii_uppercase();
+            m == "C:" || m == "C:\\" || m == "C:/"
+        })
+        .or(mon.disks.first())
+        .map(|d| DiskUse {
+            mount: d.mount.clone(),
+            size_kb: d.size_kb,
+            used_kb: d.used_kb,
+            pct: d.pct,
+        });
+    Some(HostStats {
+        at: Instant::now(),
+        wall: wall_clock(),
+        local: false,
+        linux: false,
+        windows: true,
+        cpu_pct: sample.cpu_pct,
+        cpus: mon.cpus,
+        load: None,
+        mem_total_kb: mon.mem_total_kb,
+        mem_avail_kb: mon.mem_avail_kb,
+        disk,
+        latency_ms,
+        timed_out: false,
+        monitor_text: out.trim().to_string(),
+    })
+}
+
 /// `/proc/stat` first line, then exactly the Monitor tab's command (so the panel can parse the rest).
 pub fn stats_command() -> String {
     format!(
@@ -95,6 +141,8 @@ pub struct HostStats {
     pub local: bool,
     /// The host exposes `/proc` (or is the local machine): CPU / memory / disk / load are meaningful.
     pub linux: bool,
+    /// Remote Windows host sampled via PowerShell-over-SSH: CPU / memory / disk are meaningful.
+    pub windows: bool,
     pub cpu_pct: Option<f32>,
     pub cpus: u32,
     pub load: Option<[f32; 3]>,
@@ -115,6 +163,7 @@ impl HostStats {
             wall: wall_clock(),
             local,
             linux: false,
+            windows: false,
             cpu_pct: None,
             cpus: 0,
             load: None,
@@ -127,7 +176,7 @@ impl HostStats {
         }
     }
     pub fn has_metrics(&self) -> bool {
-        self.local || self.linux
+        self.local || self.linux || self.windows
     }
     /// Memory in use as a 0–1 share.
     pub fn mem_frac(&self) -> Option<f32> {
@@ -262,6 +311,24 @@ async fn sample_remote(key: &str, conn: &Conn) -> Result<HostStats, String> {
         store(key, s.clone(), None);
         return Ok(s);
     }
+    if conn.is_windows().await {
+        let out = match tokio::time::timeout(
+            Duration::from_secs(12),
+            conn.exec(&win_stats_command(), Duration::from_secs(12)),
+        )
+        .await
+        {
+            Ok(Ok((_, o))) => String::from_utf8_lossy(&o).into_owned(),
+            _ => String::new(),
+        };
+        let s = host_stats_from_win_json(&out, latency_ms).unwrap_or_else(|| {
+            let mut empty = HostStats::empty(false);
+            empty.latency_ms = latency_ms;
+            empty
+        });
+        store(key, s.clone(), None);
+        return Ok(s);
+    }
     let out = match tokio::time::timeout(
         Duration::from_secs(8),
         conn.exec(&stats_command(), Duration::from_secs(8)),
@@ -295,6 +362,7 @@ async fn sample_remote(key: &str, conn: &Conn) -> Result<HostStats, String> {
         wall: wall_clock(),
         local: false,
         linux,
+        windows: false,
         cpu_pct: pct,
         cpus: mon.cpus,
         load: linux.then_some(mon.load),
@@ -340,6 +408,7 @@ pub fn refresh_local(max_age: Duration) -> HostStats {
         wall: wall_clock(),
         local: true,
         linux: false,
+        windows: false,
         cpu_pct: (!first).then_some(snap.cpu_pct.clamp(0.0, 100.0)),
         cpus: snap.cpus as u32,
         load: (!cfg!(windows)).then(|| {
@@ -446,5 +515,21 @@ mod tests {
         assert!(matches!(claim(key, Duration::ZERO), Ok(None)));
         release(key);
         clear(key);
+    }
+
+    #[test]
+    fn windows_powershell_json_populates_host_stats() {
+        let json = r#"{"cpu":41.2,"cpus":4,"mem_total_kb":8388608,"mem_avail_kb":2097152,"uptime_secs":7200,"disks":[{"mount":"D:","size_kb":50000,"used_kb":10000,"pct":20},{"mount":"C:","size_kb":100000,"used_kb":75000,"pct":75}]}"#;
+        let s = host_stats_from_win_json(json, Some(18)).unwrap();
+        assert!(s.windows && !s.linux && s.has_metrics());
+        assert_eq!(s.cpu_pct, Some(41.2));
+        assert_eq!(s.cpus, 4);
+        assert_eq!(s.load, None);
+        assert_eq!(s.latency_ms, Some(18));
+        assert_eq!(s.mem_frac(), Some(0.75));
+        let disk = s.disk.as_ref().unwrap();
+        assert_eq!((disk.mount.as_str(), disk.pct), ("C:", 75));
+        assert!(win_stats_command().contains("-EncodedCommand "));
+        assert!(host_stats_from_win_json("not json", None).is_none());
     }
 }

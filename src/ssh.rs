@@ -41,6 +41,15 @@ pub struct SshTarget {
     pub cert: Option<PathBuf>,
     /// This hop's TCP connection goes through the configured outbound proxy.
     pub use_proxy: bool,
+    /// Target OS hint (`auto` | `linux` | `windows` | `macos`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<crate::hosts::HostOs>,
+    /// Preferred remote shell (`auto` | `posix` | `powershell` | `cmd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// Remote terminal output encoding (`utf8` | `gbk`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
     /// Unsaved password / passphrase from the host dialog ("Test connection"); never persisted.
     #[serde(skip)]
     pub password_override: Option<String>,
@@ -51,6 +60,16 @@ pub struct SshTarget {
     pub pane_id: Option<String>,
 }
 impl SshTarget {
+    pub fn is_windows(&self) -> bool {
+        self.os == Some(crate::hosts::HostOs::Windows)
+    }
+    pub fn is_gbk(&self) -> bool {
+        self.encoding.as_deref().is_some_and(|e| {
+            e.eq_ignore_ascii_case("gbk")
+                || e.eq_ignore_ascii_case("gb18030")
+                || e.eq_ignore_ascii_case("cp936")
+        })
+    }
     pub fn label(&self) -> String {
         format!("{}@{}:{}", self.user, self.host, self.port)
     }
@@ -317,32 +336,83 @@ pub struct Conn {
     pub forwards: ForwardMap,
     /// Keeps the jump connection alive.
     _jump: Option<Arc<Conn>>,
+    /// Cached remote OS id (`"windows"`, `"ubuntu"`, `"macos"`, …) from config or one-shot probe.
+    os_cache: tokio::sync::OnceCell<Option<String>>,
 }
 
 impl Conn {
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed()
     }
-    /// Run a command; returns (exit status, stdout+stderr). Bounded by `timeout`.
+    /// Cached OS id if already known (does not execute a probe).
+    pub fn cached_os(&self) -> Option<String> {
+        self.os_cache.get().and_then(|o| o.clone())
+    }
+    /// Detect (and cache per connection) the remote OS using [`crate::outline::PROBE`].
+    pub async fn detected_os(&self) -> Option<String> {
+        self.os_cache
+            .get_or_init(|| async {
+                match self
+                    .exec(crate::outline::PROBE, Duration::from_secs(3))
+                    .await
+                {
+                    Ok((_, body)) => {
+                        crate::outline::os_from_probe(&String::from_utf8_lossy(&body))
+                    }
+                    Err(_) => None,
+                }
+            })
+            .await
+            .clone()
+    }
+    /// True when the remote host is configured or probed as Windows.
+    pub async fn is_windows(&self) -> bool {
+        self.detected_os().await.as_deref() == Some("windows")
+    }
+    /// Maximum bytes captured by [`Conn::exec`] before truncating output.
+    pub const EXEC_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+
+    /// Run a command; returns (exit status, stdout+stderr). Bounded by `timeout` and capped at
+    /// [`Self::EXEC_MAX_OUTPUT_BYTES`].
     pub async fn exec(&self, cmd: &str, timeout: Duration) -> Result<(Option<u32>, Vec<u8>)> {
         let mut ch = self.handle.channel_open_session().await?;
         ch.exec(true, cmd).await?;
         let mut body = Vec::new();
+        let mut truncated = false;
         let mut code = None;
-        let fut = async {
+        let mut closed = false;
+        let timed_out = tokio::time::timeout(timeout, async {
             while let Some(m) = ch.wait().await {
                 match m {
                     ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                        body.extend_from_slice(&data)
+                        append_capped_bytes(
+                            &mut body,
+                            &data,
+                            Self::EXEC_MAX_OUTPUT_BYTES,
+                            &mut truncated,
+                        );
                     }
                     ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
                     ChannelMsg::Eof => {}
-                    ChannelMsg::Close => break,
+                    ChannelMsg::Close => {
+                        closed = true;
+                        break;
+                    }
                     _ => {}
                 }
             }
-        };
-        let _ = tokio::time::timeout(timeout, fut).await;
+        })
+        .await
+        .is_err();
+        if !closed {
+            let _ = ch.close().await;
+        }
+        if timed_out {
+            bail!("SSH command timed out after {}s", timeout.as_secs());
+        }
+        if truncated {
+            body.extend_from_slice(b"\n[output truncated: exceeded 8 MB limit]\n");
+        }
         Ok((code, body))
     }
     /// Write a file on the remote host through `cat` with a private umask.
@@ -552,11 +622,16 @@ pub fn connect<'a>(
             }
         };
         authenticate(&mut h, tg, prompts).await?;
+        let os_cache = match tg.os.and_then(|o| o.badge_id()) {
+            Some(id) => tokio::sync::OnceCell::new_with(Some(Some(id.to_string()))),
+            None => tokio::sync::OnceCell::new(),
+        };
         Ok(Arc::new(Conn {
             handle: h,
             label: tg.label(),
             forwards,
             _jump: jump,
+            os_cache,
         }))
     })
 }
@@ -1012,9 +1087,108 @@ pub async fn test_connection(
     let _ = h.disconnect(russh::Disconnect::ByApplication, "", "").await;
 }
 
+/// Append `chunk` into `buf` up to `limit` bytes, setting `truncated = true` if any bytes are dropped.
+pub(crate) fn append_capped_bytes(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    limit: usize,
+    truncated: &mut bool,
+) {
+    if buf.len() >= limit {
+        if !chunk.is_empty() {
+            *truncated = true;
+        }
+        return;
+    }
+    let rem = limit - buf.len();
+    if chunk.len() > rem {
+        buf.extend_from_slice(&chunk[..rem]);
+        *truncated = true;
+    } else {
+        buf.extend_from_slice(chunk);
+    }
+}
+
+/// Lock-free-across-I/O connection pool keyed by target pool key.
+/// Never holds the global map mutex while establishing a connection; coalesces concurrent
+/// connects for the same key and prunes dead `Weak` entries automatically.
+struct ConnPool<T> {
+    entries: tokio::sync::Mutex<HashMap<String, std::sync::Weak<T>>>,
+    inflight: tokio::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl<T> Default for ConnPool<T> {
+    fn default() -> Self {
+        Self {
+            entries: tokio::sync::Mutex::new(HashMap::new()),
+            inflight: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<T> ConnPool<T> {
+    async fn get_live(&self, key: &str, is_closed: impl Fn(&T) -> bool) -> Option<Arc<T>> {
+        let mut entries = self.entries.lock().await;
+        let found = entries
+            .get(key)
+            .and_then(|w| w.upgrade())
+            .filter(|c| !is_closed(c));
+        if found.is_none() {
+            entries.retain(|_, w| w.strong_count() > 0);
+        }
+        found
+    }
+
+    async fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut inflight = self.inflight.lock().await;
+        inflight.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = inflight.get(key).and_then(|w| w.upgrade()) {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        inflight.insert(key.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
+    async fn get_or_connect<F, Fut>(
+        &self,
+        key: String,
+        reuse: bool,
+        is_closed: impl Fn(&T) -> bool,
+        dial: F,
+    ) -> Result<(Arc<T>, bool)>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Arc<T>>>,
+    {
+        if reuse {
+            if let Some(c) = self.get_live(&key, &is_closed).await {
+                return Ok((c, true));
+            }
+            // Coalesce concurrent dials for the SAME key without blocking other keys.
+            let key_lock = self.key_lock(&key).await;
+            let _guard = key_lock.lock().await;
+            if let Some(c) = self.get_live(&key, &is_closed).await {
+                return Ok((c, true));
+            }
+            let c = dial().await?;
+            let mut entries = self.entries.lock().await;
+            entries.retain(|_, w| w.strong_count() > 0);
+            entries.insert(key, Arc::downgrade(&c));
+            return Ok((c, false));
+        }
+
+        // Reuse disabled: dial directly without holding the pool lock, then update latest weak ref.
+        let c = dial().await?;
+        let mut entries = self.entries.lock().await;
+        entries.retain(|_, w| w.strong_count() > 0);
+        entries.insert(key, Arc::downgrade(&c));
+        Ok((c, false))
+    }
+}
+
 /// Connection reuse (PRD: multiplexing): one SSH connection per user@host:port (+jump chain).
-static POOL: std::sync::LazyLock<tokio::sync::Mutex<HashMap<String, std::sync::Weak<Conn>>>> =
-    std::sync::LazyLock::new(Default::default);
+static POOL: std::sync::LazyLock<ConnPool<Conn>> = std::sync::LazyLock::new(Default::default);
 pub static REUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// Session-only ls/grep colors. Does not rewrite remote shell rc files.
 pub static STYLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -1066,26 +1240,14 @@ ENV="$f" exec "${SHELL:-/bin/sh}" -l -i
 
 /// A live pooled connection for this target, if one exists. Never connects.
 pub async fn pooled(t: &SshTarget) -> Option<Arc<Conn>> {
-    POOL.lock()
-        .await
-        .get(&t.pool_key())
-        .and_then(|w| w.upgrade())
-        .filter(|c| !c.is_closed())
+    POOL.get_live(&t.pool_key(), |c| c.is_closed()).await
 }
 
 pub async fn connect_shared(t: &SshTarget, prompts: &Prompts) -> Result<(Arc<Conn>, bool)> {
     let key = t.pool_key();
-    let mut pool = POOL.lock().await;
-    if REUSE.load(Ordering::Relaxed) {
-        if let Some(c) = pool.get(&key).and_then(|w| w.upgrade()) {
-            if !c.is_closed() {
-                return Ok((c, true));
-            }
-        }
-    }
-    let c = connect(t, prompts).await?;
-    pool.insert(key, Arc::downgrade(&c));
-    Ok((c, false))
+    let reuse = REUSE.load(Ordering::Relaxed);
+    POOL.get_or_connect(key, reuse, |c| c.is_closed(), || connect(t, prompts))
+        .await
 }
 
 /// Runtime knobs set from the settings page (ssh.keepalive_secs / connect_timeout_secs / host_key_policy).
@@ -1165,6 +1327,175 @@ enum ShellEnd {
     UiGone,
 }
 
+/// How an interactive SSH PTY channel should be started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellLaunch {
+    RequestShell,
+    Exec(String),
+}
+
+/// Decide how to start the interactive shell channel for `target`.
+///
+/// Windows OpenSSH targets skip POSIX-only `tmux_command` and `style_shell_command()`,
+/// using a clean `request_shell()` by default (or the explicitly requested Windows shell).
+pub fn shell_launch_mode(target: &SshTarget, is_windows: bool, style: bool) -> ShellLaunch {
+    if is_windows {
+        return match target
+            .shell
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("powershell") | Some("pwsh") => ShellLaunch::Exec("powershell.exe -NoLogo".into()),
+            Some("cmd") => ShellLaunch::Exec("cmd.exe".into()),
+            _ => ShellLaunch::RequestShell,
+        };
+    }
+    match &target.tmux {
+        Some(name) => ShellLaunch::Exec(tmux_command(name)),
+        None if style => ShellLaunch::Exec(style_shell_command()),
+        None => ShellLaunch::RequestShell,
+    }
+}
+
+/// Output stream encoding for SSH terminal channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputEncoding {
+    #[default]
+    Utf8,
+    Gbk,
+}
+
+impl OutputEncoding {
+    pub fn from_target(target: &SshTarget) -> Self {
+        if target.is_gbk() {
+            Self::Gbk
+        } else {
+            Self::Utf8
+        }
+    }
+}
+
+/// Streaming output decoder converting SSH channel bytes to UTF-8 for the terminal grid.
+///
+/// - `Utf8` passes bytes through untouched.
+/// - `Gbk` preserves ASCII (including ANSI/VT escape sequences), buffers trailing GBK lead bytes
+///   (`0x81..=0xFE`) across chunk boundaries, accepts valid UTF-8 runs transparently (for modern
+///   ConPTY hosts), and gracefully handles legacy CP936/GBK byte pairs without corrupting the grid.
+#[derive(Debug, Default)]
+pub struct OutputDecoder {
+    encoding: OutputEncoding,
+    pending: Option<u8>,
+}
+
+impl OutputDecoder {
+    pub fn new(encoding: OutputEncoding) -> Self {
+        Self {
+            encoding,
+            pending: None,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        if self.encoding == OutputEncoding::Utf8 || (chunk.is_empty() && self.pending.is_none()) {
+            return chunk.to_vec();
+        }
+        let mut buf;
+        let data: &[u8] = if let Some(lead) = self.pending.take() {
+            buf = Vec::with_capacity(1 + chunk.len());
+            buf.push(lead);
+            buf.extend_from_slice(chunk);
+            &buf
+        } else {
+            chunk
+        };
+        // Fast path: pure ASCII or complete valid UTF-8 passes straight through.
+        if data.is_ascii() || std::str::from_utf8(data).is_ok() {
+            return data.to_vec();
+        }
+        let mut out = Vec::with_capacity(data.len());
+        let mut i = 0;
+        while i < data.len() {
+            let b = data[i];
+            if b < 0x80 {
+                out.push(b);
+                i += 1;
+                continue;
+            }
+            // Check if a contiguous non-ASCII slice starting here is valid UTF-8.
+            let mut end = i;
+            while end < data.len() && data[end] >= 0x80 {
+                end += 1;
+            }
+            let slice = &data[i..end];
+            if let Ok(valid_utf8) = std::str::from_utf8(slice) {
+                out.extend_from_slice(valid_utf8.as_bytes());
+                i = end;
+                continue;
+            }
+            // Decode as GBK (CP936) double-byte pairs directly from `data` so trail bytes
+            // in the ASCII range `0x40..=0x7E` are consumed together with their lead byte.
+            while i < data.len() && data[i] >= 0x80 {
+                let lead = data[i];
+                if (0x81..=0xFE).contains(&lead) {
+                    if i + 1 == data.len() {
+                        // Incomplete double-byte sequence at the end of the chunk: wait for next chunk.
+                        self.pending = Some(lead);
+                        i += 1;
+                        break;
+                    }
+                    let trail = data[i + 1];
+                    if (0x40..=0xFE).contains(&trail) && trail != 0x7F {
+                        let ch = decode_gbk_pair(lead, trail);
+                        let mut utf8 = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+                        i += 2;
+                        continue;
+                    }
+                }
+                out.extend_from_slice("\u{FFFD}".as_bytes());
+                i += 1;
+            }
+        }
+        out
+    }
+
+    pub fn flush(&mut self) -> Vec<u8> {
+        if self.pending.take().is_some() {
+            "\u{FFFD}".as_bytes().to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Decode a single GBK (CP936) double-byte pair into a Unicode scalar value.
+/// Maps fullwidth ASCII (`0xA3 0xA1..=0xFE`) and common CJK punctuation (`0xA1`) natively;
+/// other legacy glyphs degrade cleanly to U+FFFD until full `encoding_rs::GBK` is wired in Wave 2.
+fn decode_gbk_pair(lead: u8, trail: u8) -> char {
+    match (lead, trail) {
+        (0xA1, 0xA1) => '\u{3000}', // Ideographic space
+        (0xA1, 0xA2) => '、',
+        (0xA1, 0xA3) => '。',
+        (0xA1, 0xA4) => '·',
+        (0xA1, 0xAA) => '—',
+        (0xA1, 0xAD) => '…',
+        (0xA1, 0xAE) => '‘',
+        (0xA1, 0xAF) => '’',
+        (0xA1, 0xB0) => '“',
+        (0xA1, 0xB1) => '”',
+        (0xA1, 0xB6) => '《',
+        (0xA1, 0xB7) => '》',
+        (0xA1, 0xBE) => '【',
+        (0xA1, 0xBF) => '】',
+        (0xA3, 0xA1..=0xFE) => {
+            char::from_u32(0xFF01 + (trail - 0xA1) as u32).unwrap_or('\u{FFFD}')
+        }
+        _ => '\u{FFFD}',
+    }
+}
+
 async fn run_shell(
     target: &SshTarget,
     prompts: &Prompts,
@@ -1181,14 +1512,19 @@ async fn run_shell(
         let _ =
             out_tx.send(format!("\x1b[32m[ssh] {}\x1b[0m\r\n", t("ssh.reconnected")).into_bytes());
     }
-    // remote history on a separate exec channel (read-only, best effort)
-    if s.history_seed.lock().unwrap().is_none() {
+    let is_windows = match target.os {
+        Some(crate::hosts::HostOs::Windows) => true,
+        Some(crate::hosts::HostOs::Linux | crate::hosts::HostOs::Macos) => false,
+        None | Some(crate::hosts::HostOs::Auto) => conn.is_windows().await,
+    };
+    // remote history on a separate exec channel (read-only, best effort; POSIX shells only)
+    if !is_windows && s.history_seed.lock().unwrap().is_none() {
         if let Ok((_, body)) = conn.exec(HISTORY_CMD, Duration::from_secs(3)).await {
             *s.history_seed.lock().unwrap() = Some(String::from_utf8_lossy(&body).into_owned());
         }
     }
-    // remote agent hooks → local policy service (reverse forward + endpoint file on the remote)
-    if target.remote_hooks && !reused {
+    // remote agent hooks → local policy service (reverse forward + endpoint file on POSIX remotes)
+    if target.remote_hooks && !is_windows && !reused {
         let ep = POLICY_ENDPOINT.lock().unwrap().clone();
         if let Some((lport, token)) = ep {
             match conn
@@ -1237,7 +1573,7 @@ async fn run_shell(
     if target.agent_forward {
         let _ = ch.agent_forward(false).await;
     }
-    if target.remote_hooks {
+    if target.remote_hooks && !is_windows {
         let _ = ch.set_env(false, "SHELLAX_HOST", target.host.clone()).await;
     }
     if let Some(pid) = target.pane_id.as_ref().filter(|s| !s.is_empty()) {
@@ -1254,11 +1590,9 @@ async fn run_shell(
         &[],
     )
     .await?;
-    match &target.tmux {
-        // reattach (or create) the persistent session; fall back to a login shell without tmux
-        Some(name) => ch.exec(false, tmux_command(name)).await?,
-        None if STYLE.load(Ordering::Relaxed) => ch.exec(false, style_shell_command()).await?,
-        None => ch.request_shell(false).await?,
+    match shell_launch_mode(target, is_windows, STYLE.load(Ordering::Relaxed)) {
+        ShellLaunch::Exec(cmd) => ch.exec(false, cmd).await?,
+        ShellLaunch::RequestShell => ch.request_shell(false).await?,
     }
     let (mut rd, wr) = ch.split();
     s.connected.store(true, Ordering::Release);
@@ -1266,6 +1600,7 @@ async fn run_shell(
     if !reconnect {
         let _ = out_tx.send(b"\x1b[2K\r".to_vec());
     }
+    let mut decoder = OutputDecoder::new(OutputEncoding::from_target(target));
     let mut exited = false;
     loop {
         tokio::select! {
@@ -1275,11 +1610,33 @@ async fn run_shell(
                 Ok(BackendMsg::Close) | Err(_) => return Ok(ShellEnd::UiGone),
             },
             m = rd.wait() => match m {
-                Some(ChannelMsg::Data { data }) => { let _ = out_tx.send(data.to_vec()); }
-                Some(ChannelMsg::ExtendedData { data, .. }) => { let _ = out_tx.send(data.to_vec()); }
+                Some(ChannelMsg::Data { data }) => {
+                    let decoded = decoder.push(&data);
+                    if !decoded.is_empty() {
+                        let _ = out_tx.send(decoded);
+                    }
+                }
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    let decoded = decoder.push(&data);
+                    if !decoded.is_empty() {
+                        let _ = out_tx.send(decoded);
+                    }
+                }
                 Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => exited = true,
-                Some(ChannelMsg::Eof) => if exited { return Ok(ShellEnd::Exited) },
-                Some(ChannelMsg::Close) => return Ok(if exited || !conn.is_closed() { ShellEnd::Exited } else { ShellEnd::Lost }),
+                Some(ChannelMsg::Eof) => {
+                    let rem = decoder.flush();
+                    if !rem.is_empty() {
+                        let _ = out_tx.send(rem);
+                    }
+                    if exited { return Ok(ShellEnd::Exited) }
+                }
+                Some(ChannelMsg::Close) => {
+                    let rem = decoder.flush();
+                    if !rem.is_empty() {
+                        let _ = out_tx.send(rem);
+                    }
+                    return Ok(if exited || !conn.is_closed() { ShellEnd::Exited } else { ShellEnd::Lost });
+                }
                 None => return Ok(if exited { ShellEnd::Exited } else { ShellEnd::Lost }),
                 _ => {}
             },
@@ -1302,5 +1659,167 @@ mod tests {
             c.contains("ENV=\"$f\" exec \"${SHELL:-/bin/sh}\" -l -i"),
             "systems without bash, such as Alpine ash, must keep the account shell"
         );
+    }
+
+    #[test]
+    fn windows_target_skips_posix_style_and_tmux() {
+        let t = SshTarget {
+            host: "10.0.0.5".into(),
+            port: 22,
+            user: "Administrator".into(),
+            tmux: Some("shellax-1".into()),
+            os: Some(crate::hosts::HostOs::Windows),
+            ..Default::default()
+        };
+        assert_eq!(shell_launch_mode(&t, true, true), ShellLaunch::RequestShell);
+
+        let ps = SshTarget {
+            shell: Some("powershell".into()),
+            ..t.clone()
+        };
+        assert_eq!(
+            shell_launch_mode(&ps, true, true),
+            ShellLaunch::Exec("powershell.exe -NoLogo".into())
+        );
+
+        let cmd = SshTarget {
+            shell: Some("cmd".into()),
+            ..t.clone()
+        };
+        assert_eq!(
+            shell_launch_mode(&cmd, true, true),
+            ShellLaunch::Exec("cmd.exe".into())
+        );
+
+        // Linux target keeps tmux and style_shell_command intact
+        let linux = SshTarget {
+            os: Some(crate::hosts::HostOs::Linux),
+            tmux: None,
+            ..t
+        };
+        assert!(matches!(
+            shell_launch_mode(&linux, false, true),
+            ShellLaunch::Exec(c) if c.contains("alias ls=")
+        ));
+        assert_eq!(
+            shell_launch_mode(&linux, false, false),
+            ShellLaunch::RequestShell
+        );
+    }
+
+    #[test]
+    fn output_decoder_handles_utf8_and_split_gbk_chunks() {
+        let mut utf8 = OutputDecoder::new(OutputEncoding::Utf8);
+        assert_eq!(utf8.push("hello 中文".as_bytes()), "hello 中文".as_bytes());
+
+        let mut gbk = OutputDecoder::new(OutputEncoding::Gbk);
+        // ANSI escapes and ASCII pass through intact
+        assert_eq!(gbk.push(b"\x1b[32mC:\\>\x1b[0m"), b"\x1b[32mC:\\>\x1b[0m");
+        // Split GBK fullwidth 'Ａ' (0xA3 0xC1) across two SSH chunks
+        assert_eq!(gbk.push(&[0xA3]), b"");
+        assert_eq!(gbk.push(&[0xC1, b'!']), "Ａ!".as_bytes());
+        // GBK pair with ASCII-range trail byte 0x40..=0x7E must consume trail byte without leaking '@'
+        assert_eq!(gbk.push(&[0x81, 0x40, b'!']), "\u{FFFD}!".as_bytes());
+        // Split GBK pair whose trail byte is 0x40 across chunks
+        assert_eq!(gbk.push(&[0x81]), b"");
+        assert_eq!(gbk.push(&[0x40, b'!']), "\u{FFFD}!".as_bytes());
+        // High-trail GBK pair followed immediately by ASCII-range-trail GBK pair
+        assert_eq!(gbk.push(&[0xA3, 0xC1, 0x81, 0x40]), "Ａ\u{FFFD}".as_bytes());
+        // Valid UTF-8 emitted by ConPTY still passes through cleanly in GBK mode
+        assert_eq!(gbk.push("正常UTF8".as_bytes()), "正常UTF8".as_bytes());
+        // Trailing lone lead byte flushes cleanly to replacement char
+        assert_eq!(gbk.push(&[0xB0]), b"");
+        assert_eq!(gbk.flush(), "\u{FFFD}".as_bytes());
+    }
+
+    #[tokio::test]
+    async fn conn_pool_does_not_block_other_hosts_and_coalesces_same_key() {
+        use std::sync::atomic::AtomicUsize;
+
+        let pool: Arc<ConnPool<usize>> = Arc::new(ConnPool::default());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let a_started = Arc::new(tokio::sync::Notify::new());
+        let a_dials = Arc::new(AtomicUsize::new(0));
+
+        // 1. Start a slow/blocked connect for host A
+        let p_a = pool.clone();
+        let gate_a = gate.clone();
+        let started_a = a_started.clone();
+        let dials_a = a_dials.clone();
+        let task_a1 = tokio::spawn(async move {
+            p_a.get_or_connect(
+                "user@host-a:22".into(),
+                true,
+                |_| false,
+                || async move {
+                    dials_a.fetch_add(1, Ordering::SeqCst);
+                    started_a.notify_one();
+                    gate_a.notified().await;
+                    Ok(Arc::new(101usize))
+                },
+            )
+            .await
+        });
+
+        a_started.notified().await;
+
+        // 2. While host A is blocked in dial(), host B MUST connect immediately without waiting!
+        let (conn_b, reused_b) = tokio::time::timeout(
+            Duration::from_millis(200),
+            pool.get_or_connect("user@host-b:22".into(), true, |_| false, || async {
+                Ok(Arc::new(202usize))
+            }),
+        )
+        .await
+        .expect("host B must not be blocked by host A dial")
+        .unwrap();
+        assert_eq!(*conn_b, 202);
+        assert!(!reused_b);
+
+        // 3. A second concurrent connect for host A coalesces onto task_a1's dial
+        let p_a2 = pool.clone();
+        let dials_a2 = a_dials.clone();
+        let task_a2 = tokio::spawn(async move {
+            p_a2.get_or_connect(
+                "user@host-a:22".into(),
+                true,
+                |_| false,
+                || async move {
+                    dials_a2.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(999usize))
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+
+        // Release host A
+        gate.notify_waiters();
+        let (conn_a1, reused_a1) = task_a1.await.unwrap().unwrap();
+        let (conn_a2, reused_a2) = task_a2.await.unwrap().unwrap();
+        assert_eq!(*conn_a1, 101);
+        assert!(!reused_a1);
+        assert_eq!(*conn_a2, 101);
+        assert!(reused_a2, "concurrent same-key dial must reuse connection");
+        assert_eq!(a_dials.load(Ordering::SeqCst), 1);
+
+        // 4. Dead Weak entries are pruned when all Arcs are dropped
+        drop(conn_b);
+        assert!(pool.get_live("user@host-b:22", |_| false).await.is_none());
+        let entries = pool.entries.lock().await;
+        assert!(!entries.contains_key("user@host-b:22"));
+    }
+
+    #[test]
+    fn append_capped_bytes_truncates_at_limit() {
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        append_capped_bytes(&mut buf, b"hello ", 10, &mut truncated);
+        assert!(!truncated);
+        append_capped_bytes(&mut buf, b"world!!!", 10, &mut truncated);
+        assert!(truncated);
+        assert_eq!(&buf, b"hello worl");
+        append_capped_bytes(&mut buf, b"more", 10, &mut truncated);
+        assert_eq!(&buf, b"hello worl");
     }
 }

@@ -104,6 +104,11 @@ pub enum PaneSave {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         sort: String,
     },
+    /// Embedded RDP desktop tab on a saved host name.
+    Rdp {
+        #[serde(default)]
+        host: String,
+    },
 }
 
 /// One pane of an SFTP view: `kind` is "local", "remote" or "empty".
@@ -368,18 +373,114 @@ fn osc_windows_path(p: &str) -> Option<String> {
     None
 }
 
-/// `cd` to send to a remote shell after it connects. POSIX quoting only; nothing but the
-/// directory change (a newline or other control character would run a second command, so those
-/// paths are refused). Not a Windows path: remote shells are quoted as POSIX.
+/// Normalize a Windows drive path (`C:\Users\me`, `C:/Users/me`, `/C:/Users/me`, `C:`)
+/// to native backslash form (`C:\Users\me`, `C:\`). Returns `None` for non-drive paths.
+pub fn normalize_windows_drive_path(p: &str) -> Option<String> {
+    let b = p.as_bytes();
+    let rest = if b.len() >= 3
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && b[2] == b':'
+        && (b.len() == 3 || b[3] == b'/' || b[3] == b'\\')
+    {
+        &p[1..]
+    } else if b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+    {
+        p
+    } else {
+        return None;
+    };
+    let drive = (rest.as_bytes()[0] as char).to_ascii_uppercase();
+    let tail = rest[2..].replace('/', "\\");
+    let trimmed = tail.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        Some(format!("{drive}:\\"))
+    } else {
+        Some(format!("{drive}:{trimmed}"))
+    }
+}
+
+/// `cd` to send to a remote shell after it connects. Refuses empty paths and control characters
+/// so a crafted path cannot inject a second command. Supports both POSIX paths and Windows drive
+/// paths (`C:\...`, `/C:/...`).
 pub fn remote_cd_command(path: &str) -> Option<String> {
+    remote_cd_command_for_shell(path, None)
+}
+
+/// Characters that expand variables/subexpressions or break out of double quotes in CMD or PowerShell.
+fn has_unsafe_double_quoted_win_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '"' | '$' | '`' | '%' | '!') || c.is_control())
+}
+
+/// Shell-aware variant of [`remote_cd_command`].
+/// `shell` may be `"powershell"`, `"pwsh"`, `"cmd"`, `"posix"`, `"auto"`, or `None`.
+pub fn remote_cd_command_for_shell(path: &str, shell: Option<&str>) -> Option<String> {
     let p = path.trim();
     if p.is_empty() || p.chars().any(|c| c.is_control()) {
         return None;
     }
-    if !(p.starts_with('/') || p == "~" || p.starts_with("~/")) {
-        return None;
+    let sh = shell.map(|s| s.trim().to_ascii_lowercase());
+    if let Some(win) = normalize_windows_drive_path(p) {
+        return match sh.as_deref() {
+            Some("powershell") | Some("pwsh") => Some(format!(
+                "Set-Location -LiteralPath '{}'",
+                win.replace('\'', "''")
+            )),
+            Some("cmd") => {
+                if has_unsafe_double_quoted_win_chars(&win) {
+                    return None;
+                }
+                Some(format!("cd /d \"{win}\""))
+            }
+            // Unknown/auto Windows shell: may be cmd.exe OR PowerShell. Never emit double quotes
+            // containing `$`, backticks, `%`, `!`, or `"` which PowerShell/CMD would expand.
+            _ => {
+                if has_unsafe_double_quoted_win_chars(&win) {
+                    return None;
+                }
+                Some(format!("cd /d \"{win}\""))
+            }
+        };
     }
-    Some(format!("cd -- {}", crate::ctxmenu::quote_path(p)))
+    match sh.as_deref() {
+        Some("powershell") | Some("pwsh") => {
+            if p == "~" {
+                Some("Set-Location ~".into())
+            } else if p.starts_with("~/") || p.starts_with("~\\") {
+                Some(format!("Set-Location -Path '{}'", p.replace('\'', "''")))
+            } else if p.starts_with('/') || p.starts_with('\\') {
+                Some(format!(
+                    "Set-Location -LiteralPath '{}'",
+                    p.replace('\'', "''")
+                ))
+            } else {
+                None
+            }
+        }
+        Some("cmd") => {
+            if p == "~" {
+                Some("cd /d \"%USERPROFILE%\"".into())
+            } else if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+                if has_unsafe_double_quoted_win_chars(rest) {
+                    return None;
+                }
+                let r = rest.replace('/', "\\");
+                Some(format!("cd /d \"%USERPROFILE%\\{r}\""))
+            } else {
+                None
+            }
+        }
+        _ => {
+            if !(p.starts_with('/') || p == "~" || p.starts_with("~/")) {
+                return None;
+            }
+            Some(format!("cd -- {}", crate::ctxmenu::quote_path(p)))
+        }
+    }
 }
 
 /// Command that resumes the most recent conversation of a detected agent (by display name or id).
@@ -738,7 +839,52 @@ mod tests {
         assert_eq!(remote_cd_command(""), None);
         assert_eq!(remote_cd_command("  "), None);
         assert_eq!(remote_cd_command("myproject"), None);
-        assert_eq!(remote_cd_command(r"C:\Users\me"), None);
+        assert_eq!(
+            remote_cd_command(r"C:\Users\me"),
+            Some("cd /d \"C:\\Users\\me\"".into())
+        );
+        assert_eq!(
+            remote_cd_command("/C:/Users/me/work dir/"),
+            Some("cd /d \"C:\\Users\\me\\work dir\"".into())
+        );
+        assert_eq!(remote_cd_command("/c:/"), Some("cd /d \"C:\\\"".into()));
+        assert_eq!(remote_cd_command("D:"), Some("cd /d \"D:\\\"".into()));
+        assert_eq!(remote_cd_command("C:\\bad\"quote"), None);
+        assert_eq!(
+            remote_cd_command_for_shell(r"C:\Users\it's me", Some("powershell")),
+            Some("Set-Location -LiteralPath 'C:\\Users\\it''s me'".into())
+        );
+        assert_eq!(
+            remote_cd_command_for_shell("/C:/Program Files/App", Some("powershell")),
+            Some("Set-Location -LiteralPath 'C:\\Program Files\\App'".into())
+        );
+        assert_eq!(
+            remote_cd_command_for_shell("~", Some("powershell")),
+            Some("Set-Location ~".into())
+        );
+        assert_eq!(
+            remote_cd_command_for_shell("~/logs", Some("cmd")),
+            Some("cd /d \"%USERPROFILE%\\logs\"".into())
+        );
+        assert_eq!(remote_cd_command("C:\\Users\\me\ncalc.exe"), None);
+        // Windows double-quoted paths MUST reject PowerShell/CMD expansion metachars (`$`, `` ` ``, `%`, `!`)
+        assert_eq!(remote_cd_command(r"C:\Users\$(calc.exe)"), None);
+        assert_eq!(remote_cd_command("C:\\Users\\`whoami`"), None);
+        assert_eq!(remote_cd_command(r"C:\Users\%APPDATA%"), None);
+        assert_eq!(remote_cd_command(r"C:\Users\!PATH!"), None);
+        assert_eq!(
+            remote_cd_command_for_shell(r"C:\Users\$(calc.exe)", Some("cmd")),
+            None
+        );
+        assert_eq!(
+            remote_cd_command_for_shell("~/$(calc.exe)", Some("cmd")),
+            None
+        );
+        // PowerShell single-quoted -LiteralPath safely preserves `$()` and backticks without expanding
+        assert_eq!(
+            remote_cd_command_for_shell(r"C:\Users\$(calc.exe)", Some("powershell")),
+            Some("Set-Location -LiteralPath 'C:\\Users\\$(calc.exe)'".into())
+        );
         let cmd = remote_cd_command("/srv/app").unwrap();
         assert!(cmd.starts_with("cd -- "));
         assert!(!cmd.contains('\n') && !cmd.contains("claude"));
@@ -781,5 +927,24 @@ mod tests {
             pick_saved_cwd(Some("/ok\nrm"), Some("/safe"), None),
             "/safe"
         );
+    }
+
+    #[test]
+    fn rdp_pane_roundtrip() {
+        let l = LayoutSave {
+            version: 1,
+            saved_at: "t".into(),
+            active: 0,
+            tabs: vec![NodeSave::Leaf {
+                pane: PaneSave::Rdp {
+                    host: "win-dc01".into(),
+                },
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&l).unwrap();
+        assert!(json.contains("\"kind\":\"rdp\""));
+        let back: LayoutSave = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, l);
     }
 }

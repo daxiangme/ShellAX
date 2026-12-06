@@ -428,6 +428,9 @@ pub fn tidy(path: &str, remote: bool) -> String {
         return String::new();
     }
     if remote {
+        if let Some(w) = sftp::normalize_win_sftp_path(path) {
+            return w;
+        }
         let n = ssh_term_proto::ctxmenu::normalize(path);
         return if n.is_empty() { "/".into() } else { n };
     }
@@ -453,7 +456,7 @@ pub fn parent_of(path: &str, remote: bool) -> Option<String> {
     }
     if remote {
         let p = tidy(path, true);
-        if p.is_empty() || p == "/" {
+        if p.is_empty() || p == "/" || sftp::is_win_sftp_drive_root(&p) {
             return None;
         }
         let up = sftp::parent(&p);
@@ -661,6 +664,14 @@ mod tests {
             parent_of(r"C:\Users\a", false).as_deref(),
             Some(r"C:\Users")
         );
+        // Remote Windows OpenSSH SFTP drive paths
+        assert_eq!(parent_of("/C:/", true), None);
+        assert_eq!(parent_of("/C:", true), None);
+        assert_eq!(parent_of("/C:/Users", true).as_deref(), Some("/C:/"));
+        assert_eq!(
+            parent_of("/C:/Users/Admin/", true).as_deref(),
+            Some("/C:/Users")
+        );
     }
 
     #[test]
@@ -685,6 +696,20 @@ mod tests {
         assert_eq!(
             resolve_cwd(r"C:\Users\a\", "", false).as_deref(),
             Some(r"C:\Users\a")
+        );
+        // Remote Windows CWD from OSC 9;9 / OSC 7
+        assert_eq!(
+            resolve_cwd(r"C:\Users\Admin\", "", true).as_deref(),
+            Some("/C:/Users/Admin")
+        );
+        assert_eq!(resolve_cwd(r"C:\", "", true).as_deref(), Some("/C:/"));
+        assert_eq!(
+            resolve_cwd("/C:/Windows/System32/", "", true).as_deref(),
+            Some("/C:/Windows/System32")
+        );
+        assert_eq!(
+            resolve_cwd(r"~\Logs", "/C:/Users/Admin", true).as_deref(),
+            Some("/C:/Users/Admin/Logs")
         );
     }
 

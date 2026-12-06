@@ -1,28 +1,46 @@
 //! Pure logic behind SFTP "follow terminal cwd": mapping a terminal cwd to an absolute
 //! directory and deciding when the SFTP pane should navigate.
 
-/// Map a terminal cwd (OSC 7 path or prompt text, maybe `~`-relative) to an absolute directory.
+/// Map a terminal cwd (OSC 7 / OSC 9;9 path or prompt text, maybe `~`-relative) to an absolute
+/// SFTP directory. Supports both POSIX paths (`/var/log`) and Windows drive paths (`C:\Users\a`,
+/// `C:/Users/a`, `/C:/Users/a` → canonical Win32-OpenSSH SFTP `/C:/Users/a` or `/C:/`).
 pub fn follow_target(cwd: &str, home: &str) -> Option<String> {
     let c = cwd.trim();
     if c.is_empty() {
         return None;
     }
-    let abs = if c == "~" {
-        home.to_string()
-    } else if let Some(r) = c.strip_prefix("~/") {
+    if c == "~" {
+        if let Some(w) = crate::sftp::normalize_win_sftp_path(home) {
+            return Some(w);
+        }
+        if home.is_empty() || !home.starts_with('/') {
+            return None;
+        }
+        let n = crate::ctxmenu::normalize(home);
+        return Some(if n.is_empty() { "/".into() } else { n });
+    }
+    if let Some(r) = c.strip_prefix("~/").or_else(|| c.strip_prefix("~\\")) {
         if home.is_empty() {
             return None;
         }
-        format!("{}/{r}", home.trim_end_matches('/'))
-    } else if c.starts_with('/') {
-        c.to_string()
-    } else {
-        return None;
-    };
-    if abs.is_empty() || !abs.starts_with('/') {
+        if let Some(wh) = crate::sftp::normalize_win_sftp_path(home) {
+            let joined = format!("{}/{}", wh.trim_end_matches('/'), r.replace('\\', "/"));
+            return crate::sftp::normalize_win_sftp_path(&joined);
+        }
+        if !home.starts_with('/') {
+            return None;
+        }
+        let joined = format!("{}/{}", home.trim_end_matches('/'), r.replace('\\', "/"));
+        let n = crate::ctxmenu::normalize(&joined);
+        return Some(if n.is_empty() { "/".into() } else { n });
+    }
+    if let Some(w) = crate::sftp::normalize_win_sftp_path(c) {
+        return Some(w);
+    }
+    if !c.starts_with('/') {
         return None;
     }
-    let n = crate::ctxmenu::normalize(&abs);
+    let n = crate::ctxmenu::normalize(c);
     Some(if n.is_empty() { "/".into() } else { n })
 }
 
@@ -81,6 +99,38 @@ mod tests {
         assert_eq!(
             follow_target("/数据/日志", "").as_deref(),
             Some("/数据/日志")
+        );
+    }
+    #[test]
+    fn follow_target_windows_osc9_and_osc7() {
+        // OSC 9;9 emits C:\Users\Admin, OSC 7 parse_osc7 converts /C:/... to C:\...
+        assert_eq!(
+            follow_target(r"C:\Users\Administrator\Documents", "").as_deref(),
+            Some("/C:/Users/Administrator/Documents")
+        );
+        assert_eq!(follow_target(r"C:\", "").as_deref(), Some("/C:/"));
+        assert_eq!(follow_target("d:", "").as_deref(), Some("/D:/"));
+        assert_eq!(
+            follow_target("/c:/Program Files/OpenSSH/../Logs", "").as_deref(),
+            Some("/C:/Program Files/Logs")
+        );
+        assert_eq!(
+            follow_target("~", "/C:/Users/Admin").as_deref(),
+            Some("/C:/Users/Admin")
+        );
+        assert_eq!(
+            follow_target(r"~\Desktop\ops", "/C:/Users/Admin").as_deref(),
+            Some("/C:/Users/Admin/Desktop/ops")
+        );
+        let mut f = Follow::new(true);
+        assert_eq!(
+            f.step(Some(r"C:\Windows\System32"), "/C:/Users/Admin", "/C:/Users/Admin")
+                .as_deref(),
+            Some("/C:/Windows/System32")
+        );
+        assert_eq!(
+            f.step(Some(r"C:\Windows\System32\"), "/C:/Users/Admin", "/C:/Windows/System32"),
+            None
         );
     }
     #[test]

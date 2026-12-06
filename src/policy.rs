@@ -300,6 +300,277 @@ fn is_root_path(a: &str) -> bool {
     )
 }
 
+fn is_win_root_path(a: &str) -> bool {
+    let s = a.trim().replace('\\', "/").to_ascii_lowercase();
+    let t = s.trim_end_matches('/');
+    let is_drive_root = t.len() == 2
+        && t.as_bytes()[0].is_ascii_alphabetic()
+        && t.as_bytes()[1] == b':';
+    if is_drive_root {
+        return true;
+    }
+    let after_drive = if t.len() >= 2
+        && t.as_bytes()[0].is_ascii_alphabetic()
+        && t.as_bytes()[1] == b':'
+    {
+        t[2..].trim_start_matches('/')
+    } else {
+        return false;
+    };
+    matches!(
+        after_drive,
+        "" | "*"
+            | "windows"
+            | "windows/*"
+            | "windows/system32"
+            | "windowssystem32"
+            | "users"
+            | "users/*"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+    )
+}
+
+fn decode_ps_encoded_command(b64: &str) -> Option<String> {
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .ok()?;
+    if raw.is_empty() || raw.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = raw
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+fn classify_windows_command(cmd_name: &str, args: &[String], depth: u8) -> Option<Risk> {
+    let lower_args: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
+    let has_arg = |needle: &str| lower_args.iter().any(|a| a == needle);
+
+    // Windows shell wrappers: powershell/pwsh -Command/-EncodedCommand and cmd /c|/k
+    match cmd_name {
+        "powershell" | "pwsh" => {
+            if let Some(i) = lower_args
+                .iter()
+                .position(|a| matches!(a.as_str(), "-command" | "-c"))
+            {
+                let script = args.get(i + 1..).map(|s| s.join(" ")).unwrap_or_default();
+                return Some(if script.trim().is_empty() {
+                    Risk::R2
+                } else {
+                    classify_depth(&script, depth + 1).max(Risk::R1)
+                });
+            }
+            if let Some(i) = lower_args
+                .iter()
+                .position(|a| matches!(a.as_str(), "-encodedcommand" | "-enc" | "-e"))
+            {
+                return Some(
+                    args.get(i + 1)
+                        .and_then(|b64| decode_ps_encoded_command(b64))
+                        .map(|s| classify_depth(&s, depth + 1).max(Risk::R1))
+                        .unwrap_or(Risk::R3),
+                );
+            }
+            return Some(Risk::R2);
+        }
+        "cmd" => {
+            if let Some(i) = lower_args
+                .iter()
+                .position(|a| matches!(a.as_str(), "/c" | "/k"))
+            {
+                let script = args.get(i + 1..).map(|s| s.join(" ")).unwrap_or_default();
+                return Some(if script.trim().is_empty() {
+                    Risk::R2
+                } else {
+                    classify_depth(&script, depth + 1).max(Risk::R1)
+                });
+            }
+            return Some(Risk::R2);
+        }
+        _ => {}
+    }
+
+    // Hard blocks: disk/volume formatting and recursive wipe of Windows root/system dirs
+    if matches!(cmd_name, "format-volume" | "clear-disk" | "initialize-disk") {
+        return Some(Risk::Hard);
+    }
+    if cmd_name == "format"
+        && lower_args
+            .iter()
+            .any(|a| a.len() == 2 && a.as_bytes()[0].is_ascii_alphabetic() && a.ends_with(':'))
+    {
+        return Some(Risk::Hard);
+    }
+    if cmd_name == "remove-item" {
+        let recursive = has_arg("-recurse") || has_arg("-r");
+        let force = has_arg("-force") || has_arg("-f");
+        let targets = args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .collect::<Vec<_>>();
+        if recursive
+            && targets
+                .iter()
+                .any(|t| is_root_path(t) || is_win_root_path(t))
+        {
+            return Some(Risk::Hard);
+        }
+        if recursive || force {
+            return Some(Risk::R4);
+        }
+        return Some(Risk::R3);
+    }
+    if matches!(cmd_name, "del" | "erase" | "rd") {
+        let recursive = has_arg("/s");
+        let targets = args
+            .iter()
+            .filter(|a| !a.starts_with('/'))
+            .collect::<Vec<_>>();
+        if recursive
+            && targets
+                .iter()
+                .any(|t| is_root_path(t) || is_win_root_path(t))
+        {
+            return Some(Risk::Hard);
+        }
+        return Some(if recursive { Risk::R4 } else { Risk::R3 });
+    }
+
+    // R4: reboot/shutdown, destructive registry/service/log/boot/shadow-copy deletion
+    if matches!(
+        cmd_name,
+        "restart-computer" | "stop-computer" | "clear-eventlog" | "remove-service" | "bcdedit"
+    ) {
+        return Some(Risk::R4);
+    }
+    if cmd_name == "wevtutil" && lower_args.first().is_some_and(|a| matches!(a.as_str(), "cl" | "clear-log")) {
+        return Some(Risk::R4);
+    }
+    if cmd_name == "vssadmin" && lower_args.first().is_some_and(|a| a == "delete") {
+        return Some(Risk::R4);
+    }
+    if cmd_name == "sc" {
+        return Some(match lower_args.first().map(String::as_str) {
+            Some("delete") => Risk::R4,
+            Some("stop" | "config" | "failure" | "create" | "sdset") => Risk::R3,
+            Some("query" | "queryex" | "qc" | "qdescription" | "enumdepend") => Risk::R0,
+            _ => Risk::R2,
+        });
+    }
+    if cmd_name == "reg" {
+        return Some(match lower_args.first().map(String::as_str) {
+            Some("delete") => Risk::R4,
+            Some("add" | "import" | "restore" | "load" | "unload") => Risk::R3,
+            Some("query" | "compare" | "export" | "save") => Risk::R0,
+            _ => Risk::R2,
+        });
+    }
+    if cmd_name == "iisreset" {
+        return Some(
+            if has_arg("/reboot") || has_arg("/rebootonerror") {
+                Risk::R4
+            } else {
+                Risk::R3
+            },
+        );
+    }
+
+    // R3: service/process termination, firewall/ACL/task changes, IIS stop/restart
+    if matches!(
+        cmd_name,
+        "stop-service"
+            | "restart-service"
+            | "suspend-service"
+            | "set-service"
+            | "stop-process"
+            | "taskkill"
+            | "icacls"
+            | "takeown"
+            | "unregister-scheduledtask"
+            | "disable-scheduledtask"
+            | "stop-website"
+            | "stop-webapppool"
+            | "restart-webapppool"
+    ) {
+        return Some(Risk::R3);
+    }
+    if cmd_name == "net" {
+        return Some(match lower_args.first().map(String::as_str) {
+            Some("stop" | "user" | "localgroup" | "accounts" | "share") => Risk::R3,
+            Some("start") => Risk::R2,
+            Some("view" | "statistics" | "config") => Risk::R0,
+            _ => Risk::R2,
+        });
+    }
+    if cmd_name == "netsh" {
+        return Some(if lower_args.iter().any(|a| a == "show") {
+            Risk::R0
+        } else {
+            Risk::R3
+        });
+    }
+    if cmd_name == "schtasks" {
+        return Some(if has_arg("/query") {
+            Risk::R0
+        } else if has_arg("/delete") || has_arg("/create") || has_arg("/change") || has_arg("/end")
+        {
+            Risk::R3
+        } else {
+            Risk::R2
+        });
+    }
+
+    // R0: Windows / PowerShell read-only inspection cmdlets & CLI tools
+    const WIN_RO: &[&str] = &[
+        "get-service",
+        "get-process",
+        "get-ciminstance",
+        "get-wmiobject",
+        "get-childitem",
+        "get-content",
+        "get-location",
+        "get-date",
+        "get-host",
+        "get-winevent",
+        "get-eventlog",
+        "get-scheduledtask",
+        "get-netadapterstatistics",
+        "get-netipaddress",
+        "get-nettcpconnection",
+        "get-volume",
+        "get-disk",
+        "get-computerinfo",
+        "get-item",
+        "get-itemproperty",
+        "select-object",
+        "where-object",
+        "measure-object",
+        "sort-object",
+        "format-table",
+        "format-list",
+        "convertto-json",
+        "write-output",
+        "test-path",
+        "test-netconnection",
+        "ipconfig",
+        "systeminfo",
+        "tasklist",
+        "dir",
+        "ver",
+        "findstr",
+        "where",
+    ];
+    if WIN_RO.contains(&cmd_name) {
+        return Some(Risk::R0);
+    }
+    None
+}
+
 fn classify_words(words: &[String], depth: u8) -> Risk {
     let Some(first_raw) = words.first() else {
         return Risk::R0;
@@ -311,6 +582,15 @@ fn classify_words(words: &[String], depth: u8) -> Risk {
         .unwrap_or(first_raw)
         .to_string();
     let args = &words[1..];
+    let first_lower = first_raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first_raw)
+        .to_ascii_lowercase();
+    let cmd_name = first_lower.strip_suffix(".exe").unwrap_or(&first_lower);
+    if let Some(r) = classify_windows_command(cmd_name, args, depth) {
+        return r;
+    }
     let joined = words.join(" ");
     let lower = joined.to_ascii_lowercase();
     let rest_after_opts = |skip_val: &[&str]| -> Vec<String> {
@@ -505,7 +785,7 @@ fn classify_words(words: &[String], depth: u8) -> Risk {
         return Risk::R4;
     }
     if matches!(
-        first.as_str(),
+        cmd_name,
         "shutdown" | "reboot" | "halt" | "poweroff" | "init" | "telinit"
     ) {
         return Risk::R4;
@@ -1185,6 +1465,66 @@ mod tests {
         assert_eq!(classify("rm -rf build"), Risk::R4);
         assert_eq!(classify("sudo rm -rf /"), Risk::Hard);
         assert_eq!(classify("rm -rf /tmp/x"), Risk::R4);
+    }
+
+    #[test]
+    fn windows_powershell_risk_rules() {
+        // Destructive Windows / PowerShell commands
+        assert_eq!(classify("Stop-Service -Name W3SVC"), Risk::R3);
+        assert_eq!(classify("Restart-Service -Name Spooler"), Risk::R3);
+        assert_eq!(classify("Restart-Computer -Force"), Risk::R4);
+        assert_eq!(classify("Stop-Computer"), Risk::R4);
+        assert_eq!(classify("shutdown.exe /r /t 0"), Risk::R4);
+        assert_eq!(
+            classify("Remove-Item -Recurse -Force C:\\temp\\cache"),
+            Risk::R4
+        );
+        assert_eq!(
+            classify("Remove-Item -Recurse -Force 'C:\\Windows'"),
+            Risk::Hard
+        );
+        assert_eq!(classify("Remove-Item -Recurse -Force C:\\"), Risk::Hard);
+        assert_eq!(classify("Remove-Item C:\\temp\\foo.txt"), Risk::R3);
+        assert_eq!(classify("taskkill /F /PID 4120"), Risk::R3);
+        assert_eq!(classify("taskkill.exe /F /IM w3wp.exe"), Risk::R3);
+        assert_eq!(classify("sc delete LegacySvc"), Risk::R4);
+        assert_eq!(classify("sc.exe stop W3SVC"), Risk::R3);
+        assert_eq!(classify("sc query W3SVC"), Risk::R0);
+        assert_eq!(
+            classify("reg delete HKLM\\Software\\MyApp /f"),
+            Risk::R4
+        );
+        assert_eq!(classify("reg query HKLM\\Software\\MyApp"), Risk::R0);
+        assert_eq!(classify("iisreset"), Risk::R3);
+        assert_eq!(classify("iisreset /reboot"), Risk::R4);
+        assert_eq!(
+            classify("Format-Volume -DriveLetter D -FileSystem NTFS"),
+            Risk::Hard
+        );
+        assert_eq!(classify("Clear-EventLog -LogName Security"), Risk::R4);
+
+        // Wrapped inside powershell -Command and cmd /c
+        assert_eq!(
+            classify("powershell.exe -NoProfile -Command \"Stop-Service -Name 'W3SVC'\""),
+            Risk::R3
+        );
+        assert_eq!(
+            classify("powershell.exe -Command \"Stop-Process -Id 4120 -Force\""),
+            Risk::R3
+        );
+        assert_eq!(
+            classify("cmd.exe /c taskkill /F /PID 1234"),
+            Risk::R3
+        );
+        // EncodedCommand unwrapping
+        let enc = crate::hosttools::powershell_encoded_command("Clear-EventLog -LogName System");
+        assert_eq!(classify(&enc), Risk::R4);
+
+        // Read-only Windows cmdlets / tools are R0
+        assert_eq!(classify("Get-Service"), Risk::R0);
+        assert_eq!(classify("Get-Process | Sort-Object CPU"), Risk::R0);
+        assert_eq!(classify("ipconfig /all"), Risk::R0);
+        assert_eq!(classify("systeminfo"), Risk::R0);
     }
 }
 
