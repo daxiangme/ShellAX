@@ -384,30 +384,7 @@ jobs:
       - name: Release notes from CHANGELOG.md
         run: |
           set -euo pipefail
-          python3 tools/release_notes.py "$TAG" changelog.md
-          {
-            echo "### 下载 / Downloads（${TAG}）"
-            echo
-            echo "**完整版（Full，默认推荐 — 内置全部官方扩展，完全离线可用）**"
-            echo "- Windows x64：\`ShellAX-${TAG}-full-Setup-x64.exe\`（安装包，支持组件选择）或 \`ShellAX-${TAG}-full-portable-x64.zip\`（便携版）"
-            echo "- macOS Apple Silicon：\`ShellAX-${TAG}-full-macos-aarch64.dmg\` 或 \`ShellAX-${TAG}-full-macos-aarch64.zip\`"
-            echo "- Linux x86_64：\`ShellAX-${TAG}-full-linux-x86_64.AppImage\` 或 \`ShellAX-${TAG}-full-linux-x86_64.tar.gz\`"
-            echo
-            echo "**基础版（Base — 仅核心程序，体积更小，按需在应用内在线或离线安装扩展）**"
-            echo "- Windows x64：\`ShellAX-${TAG}-base-Setup-x64.exe\` 或 \`ShellAX-${TAG}-base-portable-x64.zip\`"
-            echo "- macOS Apple Silicon：\`ShellAX-${TAG}-base-macos-aarch64.dmg\` 或 \`ShellAX-${TAG}-base-macos-aarch64.zip\`"
-            echo "- Linux x86_64：\`ShellAX-${TAG}-base-linux-x86_64.AppImage\` 或 \`ShellAX-${TAG}-base-linux-x86_64.tar.gz\`"
-            echo
-            echo "**离线运维扩展包（供基础版或内网环境本地导入）**"
-            echo "- \`ShellAX-${TAG}-extensions-ops-<target>.zip\`（含 Windows 运维套件 \`win-ops\`）"
-            echo
-            echo "### 注意 / Notes"
-            echo "- macOS：打开 dmg 后把 ShellAX 拖到 Applications。应用仅做 ad-hoc 签名、未公证，首次打开若提示“无法验证”，请在“应用程序”里右键 ShellAX →“打开”，或到“系统设置 → 隐私与安全性”点“仍要打开”，或执行 \`xattr -dr com.apple.quarantine /Applications/ShellAX.app\`。"
-            echo "- Windows 安装包未做代码签名，SmartScreen 可能提示“已保护你的电脑”，点“更多信息 → 仍要运行”。"
-            echo
-            echo "### 更新内容"
-            cat changelog.md
-          } > notes.md
+          python3 tools/release_notes.py --release-page "$TAG" notes.md
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
