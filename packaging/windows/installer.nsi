@@ -9,7 +9,7 @@ SetCompressorDictSize 64
 !include "LogicLib.nsh"
 
 !define APP "ShellAX"
-!define VER "1.5.0"
+!define VER "1.5.1"
 !ifndef EDITION
   !define EDITION "full"
 !endif
@@ -44,7 +44,7 @@ InstType "运维版 (Ops)"
 InstType "基础版 (Base)"
 InstType "/CUSTOMSTRING=自定义 (Custom)"
 
-VIProductVersion "1.5.0.0"
+VIProductVersion "1.5.1.0"
 VIAddVersionKey /LANG=0 "ProductName" "${APP}"
 VIAddVersionKey /LANG=0 "FileDescription" "${APP} Setup (${EDITION})"
 VIAddVersionKey /LANG=0 "FileVersion" "${VER}"
