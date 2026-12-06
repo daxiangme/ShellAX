@@ -1,10 +1,18 @@
 //! 文本类工具。
+use std::sync::OnceLock;
+
 use anyhow::{bail, Result};
 
 use super::{rows_text, Output, Row, RowFmt, Source, Tone};
 use crate::i18n::{t, tf};
 
-pub fn dedupe(s: &str, ignore_case: bool, trim: bool, drop_empty: bool, sort: bool) -> String {
+fn dedupe_core(
+    s: &str,
+    ignore_case: bool,
+    trim: bool,
+    drop_empty: bool,
+    sort: bool,
+) -> (String, usize, usize) {
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<String> = vec![];
     let total = s.lines().count();
@@ -29,12 +37,47 @@ pub fn dedupe(s: &str, ignore_case: bool, trim: bool, drop_empty: bool, sort: bo
     if sort {
         out.sort_by_key(|a| a.to_lowercase());
     }
-    let _ = total;
-    out.join("\n")
+    let kept = out.len();
+    (out.join("\n"), total, kept)
+}
+
+pub fn dedupe(s: &str, ignore_case: bool, trim: bool, drop_empty: bool, sort: bool) -> String {
+    dedupe_core(s, ignore_case, trim, drop_empty, sort).0
+}
+
+pub fn dedupe_output(
+    s: &str,
+    ignore_case: bool,
+    trim: bool,
+    drop_empty: bool,
+    sort: bool,
+) -> Output {
+    if s.is_empty() {
+        return Output::default();
+    }
+    let (text, total, kept) = dedupe_core(s, ignore_case, trim, drop_empty, sort);
+    let removed = total.saturating_sub(kept);
+    let (tone, banner) = if removed == 0 {
+        let b = if crate::i18n::current() == crate::i18n::Lang::ZhCn {
+            format!("无重复行（共 {kept} 行）")
+        } else {
+            format!("No duplicates ({kept} lines)")
+        };
+        (Tone::Muted, b)
+    } else {
+        let b = if crate::i18n::current() == crate::i18n::Lang::ZhCn {
+            format!("已移除 {removed} 行重复/空行（{total} → {kept}）")
+        } else {
+            format!("Removed {removed} line(s) ({total} → {kept})")
+        };
+        (Tone::Good, b)
+    };
+    Output::text(text).verdict(tone, banner)
 }
 
 pub fn trim(s: &str, mode: &str, drop_empty: bool) -> String {
-    let ws = regex::Regex::new(r"[ \t\u{3000}]+").unwrap();
+    static WS: OnceLock<regex::Regex> = OnceLock::new();
+    let ws = WS.get_or_init(|| regex::Regex::new(r"[ \t\u{3000}]+").unwrap());
     s.lines()
         .map(|l| match mode {
             "left" => l.trim_start().to_string(),
@@ -144,6 +187,12 @@ const IRREGULAR: &[(&str, &str)] = &[
     ("hero", "heroes"),
     ("echo", "echoes"),
     ("quiz", "quizzes"),
+    ("bus", "buses"),
+    ("gas", "gases"),
+    ("status", "statuses"),
+    ("virus", "viruses"),
+    ("bonus", "bonuses"),
+    ("campus", "campuses"),
 ];
 const UNCOUNTABLE: &[&str] = &[
     "sheep",
@@ -228,7 +277,8 @@ pub fn singularize(word: &str) -> String {
 }
 
 pub fn plural_lines(s: &str, plural: bool) -> String {
-    let re = regex::Regex::new(r"[A-Za-z]+").unwrap();
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"[A-Za-z]+").unwrap());
     re.replace_all(s, |c: &regex::Captures| {
         if plural {
             pluralize(&c[0])
@@ -353,11 +403,17 @@ pub fn regex_run(
             ));
         }
     };
+    const CAP: usize = 1000;
     let names: Vec<Option<&str>> = re.capture_names().collect();
     let mut rows = vec![];
     let mut marks = vec![];
     let mut total = 0usize;
-    for (n, c) in re.captures_iter(text).enumerate().take(1000) {
+    let mut capped = false;
+    for (n, c) in re.captures_iter(text).enumerate().take(CAP + 1) {
+        if n == CAP {
+            capped = true;
+            break;
+        }
         total = n + 1;
         let m0 = c.get(0).unwrap();
         if m0.start() < m0.end() {
@@ -386,6 +442,8 @@ pub fn regex_run(
     }
     let (tone, banner) = if total == 0 {
         (Tone::Warn, t("tools.no_match").to_string())
+    } else if capped {
+        (Tone::Good, tf("tools.n_matches", &[("n", &"1000+")]))
     } else {
         (Tone::Good, tf("tools.n_matches", &[("n", &total)]))
     };
@@ -502,9 +560,10 @@ fn is_emoji(c: char) -> bool {
 }
 
 pub fn strip_emoji(s: &str) -> String {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
     let out: String = s.chars().filter(|c| !is_emoji(*c)).collect();
     // 去掉因删除产生的多余空格
-    let re = regex::Regex::new(r"[ \t]{2,}").unwrap();
+    let re = RE.get_or_init(|| regex::Regex::new(r"[ \t]{2,}").unwrap());
     out.lines()
         .map(|l| re.replace_all(l, " ").trim_end().to_string())
         .collect::<Vec<_>>()
@@ -597,5 +656,30 @@ mod tests {
         assert_eq!(strip_emoji("👨‍👩‍👧 家"), " 家");
         assert!(md_html("# T\n\n| a |\n|---|\n| 1 |").contains("<h1>T</h1>"));
         assert!(md_html("| a |\n|---|\n| 1 |").contains("<table>"));
+    }
+
+    #[test]
+    fn regex_cap_1000_plus_buses_singular_and_dedupe_verdict() {
+        let many = "a".repeat(1200);
+        let o = regex_run("a", &many, "", false, false, false).unwrap();
+        assert!(o.verdict.as_ref().unwrap().text.contains("1000+"), "{:?}", o.verdict);
+
+        let exact = "a".repeat(1000);
+        let o_exact = regex_run("a", &exact, "", false, false, false).unwrap();
+        assert!(!o_exact.verdict.as_ref().unwrap().text.contains("1000+"), "{:?}", o_exact.verdict);
+
+        assert_eq!(pluralize("bus"), "buses");
+        assert_eq!(singularize("buses"), "bus");
+        assert_eq!(singularize("Buses"), "Bus");
+        assert_eq!(singularize("houses"), "house");
+
+        let d = dedupe_output("a\nb\na\n", false, true, true, false);
+        assert_eq!(d.text, "a\nb");
+        let v = d.verdict.unwrap();
+        assert_eq!(v.tone, Tone::Good);
+        assert!(v.text.contains('1') && v.text.contains('3') && v.text.contains('2'), "{}", v.text);
+
+        let d_none = dedupe_output("a\nb", false, true, true, false);
+        assert_eq!(d_none.verdict.unwrap().tone, Tone::Muted);
     }
 }

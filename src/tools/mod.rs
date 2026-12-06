@@ -447,6 +447,8 @@ pub fn out_fit(id: &str) -> bool {
             | "naming"
             | "color"
             | "radix"
+            | "jwt"
+            | "chmod"
             | "md5"
             | "file_md5"
             | "sha"
@@ -456,6 +458,9 @@ pub fn out_fit(id: &str) -> bool {
             | "workday"
             | "ip_lookup"
             | "ip_latency"
+            | "tls_cert"
+            | "dns_lookup"
+            | "http_probe"
             | "ifaces"
             | "cidr"
             | "ip_overlap"
@@ -555,8 +560,15 @@ pub fn icon_of(id: &str) -> &'static str {
         "html" => "code-xml",
         "naming" => "case-sensitive",
         "radix" => "binary",
+        "jwt" => "file-key",
+        "diff" => "git-compare",
+        "yaml_json" => "file-sliders",
+        "chmod" => "shield-lock",
         "ip_lookup" => "globe",
         "ip_latency" => "activity",
+        "tls_cert" => "shield-check",
+        "dns_lookup" => "server",
+        "http_probe" => "radar",
         "ifaces" => "ethernet-port",
         "cidr" => "calculator",
         "ip_overlap" => "git-compare",
@@ -632,6 +644,50 @@ fn spec(id: &str, cat: &str, kw: &str, inputs: Vec<Field>, options: Vec<Field>) 
         cat: cat.into(),
         name: t(&format!("tools.{id}")).to_string(),
         desc: t(&format!("tools.{id}_desc")).to_string(),
+        keywords: kw.into(),
+        inputs,
+        options,
+        interactive: false,
+        heavy: false,
+        live: true,
+        pack: String::new(),
+        icon: String::new(),
+    }
+}
+
+fn tr_fallback(en: &'static str, zh: &'static str) -> &'static str {
+    match crate::i18n::current() {
+        crate::i18n::Lang::ZhCn => zh,
+        crate::i18n::Lang::En => en,
+    }
+}
+
+fn t_or(key: &str, en: &'static str, zh: &'static str) -> String {
+    let got = t(key);
+    if got != key {
+        got.to_string()
+    } else {
+        tr_fallback(en, zh).to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spec_tr(
+    id: &str,
+    cat: &str,
+    en_name: &'static str,
+    zh_name: &'static str,
+    en_desc: &'static str,
+    zh_desc: &'static str,
+    kw: &str,
+    inputs: Vec<Field>,
+    options: Vec<Field>,
+) -> ToolSpec {
+    ToolSpec {
+        id: id.into(),
+        cat: cat.into(),
+        name: t_or(&format!("tools.{id}"), en_name, zh_name),
+        desc: t_or(&format!("tools.{id}_desc"), en_desc, zh_desc),
         keywords: kw.into(),
         inputs,
         options,
@@ -932,6 +988,90 @@ pub fn builtin() -> Vec<ToolSpec> {
                 ],
             )],
         ),
+        spec_tr(
+            "jwt",
+            "dev",
+            "JWT Decoder",
+            "JWT 解码与验签",
+            "Decode JWT header and payload JSON, inspect exp/iat/nbf timestamps, and optionally verify HS256/384/512 signatures",
+            "解码 JWT 的 Header 与 Payload JSON，查看 exp/iat/nbf 过期状态，支持可选 HS256/384/512 密钥验签",
+            "jwt json web token bearer decode verify hs256 hs384 hs512 auth claim",
+            vec![F::text("input", tr_fallback("JWT Token", "JWT 令牌"))
+                .ph("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...")],
+            vec![F::text(
+                "secret",
+                tr_fallback("HMAC Secret (optional)", "HMAC 密钥（可选）"),
+            )
+            .ph(tr_fallback(
+                "Secret for HS256/384/512 verify",
+                "用于 HS256/384/512 验签的密钥",
+            ))],
+        ),
+        spec_tr(
+            "diff",
+            "dev",
+            "Text / JSON Diff",
+            "文本 / JSON 对比",
+            "Compare two texts line-by-line or canonicalized JSON and show unified +/-/= diff with summary",
+            "按行或按规范化 JSON 对比两段文本，输出统一的 +/-/= 差异视图与变更统计",
+            "diff compare text json patch unified delta",
+            vec![
+                F::multiline("a", tr_fallback("Text A (Original)", "文本 A（原文）")).auto(4, 12),
+                F::multiline("b", tr_fallback("Text B (Modified)", "文本 B（修改后）")).auto(4, 12),
+            ],
+            vec![
+                F::select(
+                    "mode",
+                    t("tools.f_mode"),
+                    &[
+                        ("line", tr_fallback("Line Diff", "按行对比")),
+                        ("json", tr_fallback("JSON Canonical", "JSON 规范化对比")),
+                    ],
+                ),
+                F::toggle("ignore_ws", tr_fallback("Ignore whitespace", "忽略空白差异"), false),
+            ],
+        ),
+        spec_tr(
+            "yaml_json",
+            "dev",
+            "YAML / JSON / TOML",
+            "YAML / JSON / TOML 互转",
+            "Convert bidirectionally between YAML, JSON, and TOML with automatic source format detection",
+            "在 YAML、JSON、TOML 之间双向转换，支持自动识别输入格式",
+            "yaml yml json toml convert config k8s docker",
+            vec![input()],
+            vec![
+                F::select(
+                    "from",
+                    tr_fallback("Source format", "源格式"),
+                    &[
+                        ("auto", "tools.o_auto"),
+                        ("yaml", "YAML"),
+                        ("json", "JSON"),
+                        ("toml", "TOML"),
+                    ],
+                ),
+                F::select(
+                    "to",
+                    tr_fallback("Target format", "目标格式"),
+                    &[("json", "JSON"), ("yaml", "YAML"), ("toml", "TOML")],
+                ),
+                F::toggle("pretty", tr_fallback("Pretty format", "美化格式"), true),
+            ],
+        ),
+        spec_tr(
+            "chmod",
+            "dev",
+            "Chmod Calculator",
+            "Chmod 权限计算器",
+            "Convert Unix file permissions between octal (755/4755), symbolic (rwxr-xr-x), and chmod clauses (u=rwx,go=rx)",
+            "在八进制（755/4755）、符号串（rwxr-xr-x）与 chmod 子句（u=rwx,go=rx）间互转并拆解各项权限",
+            "chmod unix linux permission octal symbolic rwx suid sgid sticky",
+            vec![F::text("input", tr_fallback("Permission", "权限值"))
+                .with_default("755")
+                .ph("755 / 4755 / rwxr-xr-x / u=rwx,go=rx")],
+            vec![],
+        ),
         ToolSpec {
             interactive: true,
             live: false,
@@ -964,6 +1104,99 @@ pub fn builtin() -> Vec<ToolSpec> {
             )
         },
         ToolSpec {
+            heavy: true,
+            live: false,
+            ..spec_tr(
+                "tls_cert",
+                "net",
+                "TLS / SSL Certificate",
+                "TLS / SSL 证书检查",
+                "Connect over TLS and inspect peer certificate chain, SANs, issuer, SHA-256 fingerprint and remaining validity days",
+                "通过 TLS 连接获取对端证书链，检查主题、签发机构、SAN、SHA-256 指纹与剩余有效天数",
+                "tls ssl cert certificate x509 https expiry san fingerprint",
+                vec![F::text("input", t("tools.f_host"))
+                    .ph("example.com / example.com:8443 / https://example.com")],
+                vec![
+                    F::number("port", t("tools.f_port"), "443"),
+                    F::number("timeout", tr_fallback("Timeout (s)", "超时 (秒)"), "5"),
+                ],
+            )
+        },
+        ToolSpec {
+            heavy: true,
+            live: false,
+            ..spec_tr(
+                "dns_lookup",
+                "net",
+                "DNS Lookup",
+                "DNS 记录查询",
+                "Query A, AAAA, CNAME, MX, TXT, NS, PTR, SOA, SRV, CAA or ANY DNS records via custom DNS server or system resolver",
+                "查询域名的 A、AAAA、CNAME、MX、TXT、NS、PTR、SOA、SRV、CAA、ANY 记录，支持指定自定义 DNS 服务器",
+                "dns dig nslookup domain resolve record a aaaa cname mx txt ns ptr soa srv caa",
+                vec![F::text(
+                    "input",
+                    tr_fallback("Domain / IP (PTR)", "域名 / IP（PTR）"),
+                )
+                .ph("example.com")],
+                vec![
+                    F::select(
+                        "qtype",
+                        tr_fallback("Record type", "记录类型"),
+                        &[
+                            ("A", "A"),
+                            ("AAAA", "AAAA"),
+                            ("CNAME", "CNAME"),
+                            ("MX", "MX"),
+                            ("TXT", "TXT"),
+                            ("NS", "NS"),
+                            ("PTR", "PTR"),
+                            ("SOA", "SOA"),
+                            ("SRV", "SRV"),
+                            ("CAA", "CAA"),
+                            ("ANY", "ANY"),
+                        ],
+                    ),
+                    F::text(
+                        "server",
+                        tr_fallback("DNS server (optional)", "DNS 服务器（可选）"),
+                    )
+                    .ph("223.5.5.5 / 8.8.8.8"),
+                ],
+            )
+        },
+        ToolSpec {
+            heavy: true,
+            live: false,
+            ..spec_tr(
+                "http_probe",
+                "net",
+                "HTTP / TCP Probe",
+                "HTTP / TCP 拨测",
+                "Probe HTTP(S) URLs for status, redirect chain, headers and latency, or run multi-round TCPing with loss and P95 RTT",
+                "对 HTTP(S) 地址或 host:port 执行多轮拨测，查看状态码、重定向链、响应头或 TCPing 丢包率与 P95 延迟",
+                "http https curl probe tcping ping health check status redirect latency rtt p95",
+                vec![F::text(
+                    "input",
+                    tr_fallback("URL or host:port", "URL 或 host:port"),
+                )
+                .ph("https://example.com / 1.1.1.1:443")],
+                vec![
+                    F::select(
+                        "method",
+                        tr_fallback("HTTP method", "请求方法"),
+                        &[("GET", "GET"), ("HEAD", "HEAD")],
+                    ),
+                    F::number("count", t("tools.f_count"), "4"),
+                    F::toggle(
+                        "insecure_tls",
+                        tr_fallback("Ignore TLS errors", "忽略 TLS 证书校验"),
+                        false,
+                    ),
+                ],
+            )
+        },
+        ToolSpec {
+            heavy: true,
             live: false,
             ..spec(
                 "ifaces",
@@ -1373,14 +1606,13 @@ pub fn run(id: &str, a: &Args) -> Result<Output> {
             }
         }
         "loan" => Output::kv(num::loan_rows(a)?, RowFmt::Colon),
-        "dedupe" => text::dedupe(
+        "dedupe" => text::dedupe_output(
             a.get("input"),
             a.on("ignore_case"),
             a.on("trim"),
             a.on("drop_empty"),
             a.on("sort"),
-        )
-        .into(),
+        ),
         "trim" => text::trim(a.get("input"), a.get("mode"), a.on("drop_empty")).into(),
         "case" => text::case(a.get("input"), a.get("mode")).into(),
         "plural" => text::plural_lines(a.get("input"), a.get("mode") != "singular").into(),
@@ -1444,8 +1676,17 @@ pub fn run(id: &str, a: &Args) -> Result<Output> {
             dev::radix_rows(a.get("input"), a.get("from"))?,
             RowFmt::Pad(4),
         ),
+        "jwt" => dev::jwt_output(a.get("input"), a.get("secret"), chrono::Utc::now())?,
+        "diff" => dev::diff_output(a.get("a"), a.get("b"), a.get("mode"), a.on("ignore_ws"))?,
+        "yaml_json" => {
+            dev::yaml_json_output(a.get("input"), a.get("from"), a.get("to"), a.on("pretty"))?
+        }
+        "chmod" => dev::chmod_output(a.get("input"))?,
         "ip_lookup" => net::lookup_rows(a)?,
         "ip_latency" => net::latency_rows(a)?,
+        "tls_cert" => net::tls_cert_rows(a)?,
+        "dns_lookup" => net::dns_lookup_rows(a)?,
+        "http_probe" => net::http_probe_rows(a)?,
         "ifaces" => net::iface_rows(),
         "cidr" => net::cidr_rows(a)?,
         "ip_overlap" => net::overlap_rows(a)?,
@@ -1475,18 +1716,7 @@ pub fn run(id: &str, a: &Args) -> Result<Output> {
         ),
         "date_calc" => Output::kv(time::date_calc_rows(a)?, RowFmt::Colon),
         "workday" => Output::kv(time::workday_rows(a)?, RowFmt::Colon),
-        "batch_time" => {
-            match time::batch_rows(a.get("input"), a.get("mode"), a.get("unit") == "ms") {
-                // 复制全部仍是只含结果的逐行文本
-                Some(rows) => Output {
-                    text: time::batch(a.get("input"), a.get("mode"), a.get("unit") == "ms"),
-                    kind: OutKind::Kv,
-                    rows,
-                    ..Default::default()
-                },
-                None => time::batch(a.get("input"), a.get("mode"), a.get("unit") == "ms").into(),
-            }
-        }
+        "batch_time" => time::batch_output(a.get("input"), a.get("mode"), a.get("unit") == "ms"),
         "password" => gen::password_output(a)?,
         "uuid" => gen::uuid_output(a)?,
         "random_num" => gen::number_output(a)?,
@@ -1524,33 +1754,101 @@ pub fn matches(s: &ToolSpec, q: &str) -> bool {
     !ini.is_empty() && ini.contains(&q.replace(' ', ""))
 }
 
-/// 终端右键"用工具打开"支持的工具，按选中文本猜一个最合适的放第一位。
+fn looks_like_jwt(s: &str) -> bool {
+    let raw = s
+        .strip_prefix("Bearer ")
+        .or_else(|| s.strip_prefix("bearer "))
+        .unwrap_or(s)
+        .trim();
+    if !raw.starts_with("eyJ") || raw.len() < 20 {
+        return false;
+    }
+    let mut parts = raw.split('.');
+    let (Some(h), Some(p), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !h.is_empty()
+        && !p.is_empty()
+        && [h, p, sig]
+            .iter()
+            .all(|seg| seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=')))
+}
+
+fn looks_like_domain(s: &str) -> bool {
+    let s = s.trim_end_matches('.');
+    if s.len() < 4 || s.len() > 253 || !s.contains('.') || !s.is_ascii() {
+        return false;
+    }
+    let labels: Vec<&str> = s.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let tld = labels.last().unwrap();
+    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    labels.iter().all(|l| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// 终端右键"用工具打开"支持的工具，按选中文本猜最合适的放在前面。
 pub fn terminal_targets(sel: &str) -> Vec<&'static str> {
     let s = sel.trim();
     let mut v = vec!["json", "timestamp", "base64", "url", "cron"];
-    let first = if (s.starts_with('{') || s.starts_with('['))
+    let preferred: &[&'static str] = if looks_like_jwt(s) {
+        &["jwt", "base64"]
+    } else if (s.starts_with("https://") || s.starts_with("http://"))
+        && !s.contains(char::is_whitespace)
+    {
+        &["http_probe", "url", "tls_cert", "dns_lookup"]
+    } else if s
+        .split_once('/')
+        .is_some_and(|(ip, pfx)| {
+            ip.parse::<std::net::IpAddr>().is_ok()
+                && pfx.parse::<u8>().is_ok_and(|n| n <= 128)
+        })
+    {
+        &["cidr", "ip_lookup"]
+    } else if s
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+    {
+        &["ip_lookup", "dns_lookup", "cidr"]
+    } else if (s.starts_with('{') || s.starts_with('['))
         && serde_json::from_str::<serde_json::Value>(s).is_ok()
     {
-        "json"
-    } else if s.len() >= 9 && s.len() <= 13 && s.chars().all(|c| c.is_ascii_digit()) {
-        "timestamp"
+        &["json", "yaml_json"]
+    } else if s.len() >= 9 && s.len() <= 19 && s.chars().all(|c| c.is_ascii_digit()) {
+        &["timestamp"]
     } else if s.contains('%') && s.contains(|c: char| c.is_ascii_hexdigit()) {
-        "url"
+        &["url"]
     } else if (5..=7).contains(&s.split_whitespace().count())
         && s.chars()
             .all(|c| c.is_ascii_digit() || " */,-?LW#".contains(c) || c.is_ascii_uppercase())
     {
-        "cron"
+        &["cron"]
+    } else if looks_like_domain(s) {
+        &["dns_lookup", "tls_cert", "http_probe"]
     } else if s.len() >= 8
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "+/=-_".contains(c))
     {
-        "base64"
+        &["base64"]
     } else {
-        "json"
+        &["json"]
     };
-    v.retain(|x| *x != first);
-    v.insert(0, first);
+    for &id in preferred.iter().rev() {
+        v.retain(|x| *x != id);
+        v.insert(0, id);
+    }
     v
 }
 
@@ -1648,6 +1946,9 @@ mod tests {
             "hmac",
             "world_clock",
             "pdf_merge",
+            "tls_cert",
+            "dns_lookup",
+            "http_probe",
         ] {
             assert!(out_fit(id), "{id}");
         }
@@ -1726,14 +2027,15 @@ mod tests {
     #[test]
     fn registry_complete() {
         let all = builtin();
-        assert_eq!(all.len(), 50);
+        assert_eq!(all.len(), 57);
         let mut ids: Vec<_> = all.iter().map(|s| s.id.clone()).collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), 50, "ids unique");
+        assert_eq!(ids.len(), 57, "ids unique");
         for s in &all {
             assert!(CATEGORIES.iter().any(|c| c.0 == s.cat), "{}", s.id);
             assert!(!s.name.starts_with("tools."), "missing name {}", s.id);
+            assert!(!s.desc.starts_with("tools."), "missing desc {}", s.id);
             if s.interactive {
                 continue;
             }
@@ -1758,7 +2060,51 @@ mod tests {
         assert_eq!(terminal_targets("a%20b")[0], "url");
         assert_eq!(terminal_targets("*/5 * * * *")[0], "cron");
         assert_eq!(terminal_targets("aGVsbG8gd29ybGQ=")[0], "base64");
+        assert_eq!(terminal_targets("8.8.8.8")[0], "ip_lookup");
+        assert_eq!(terminal_targets("192.168.1.0/24")[0], "cidr");
+        assert_eq!(terminal_targets("example.com")[0], "dns_lookup");
+        assert_eq!(terminal_targets("https://example.com/health")[0], "http_probe");
+        assert_eq!(
+            terminal_targets("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123")[0],
+            "jwt"
+        );
         assert_eq!(terminal_targets("x").len(), 5);
+    }
+
+    #[test]
+    fn new_tools_and_net_specs_wired() {
+        let all = builtin();
+        let find = |id: &str| all.iter().find(|s| s.id == id).unwrap();
+        assert!(find("ifaces").heavy);
+        assert_eq!(find("http_probe").icon_name(), "radar");
+        assert_ne!(find("http_probe").icon_name(), find("ip_latency").icon_name());
+        assert!(find("http_probe")
+            .options
+            .iter()
+            .any(|f| f.id == "insecure_tls"));
+        let dns_qtypes = &find("dns_lookup").options[0].choices;
+        for t_name in ["SOA", "SRV", "CAA"] {
+            assert!(dns_qtypes.iter().any(|(v, _)| v == t_name), "missing {t_name}");
+        }
+        assert!(out_fit("jwt") && out_fit("chmod"));
+        assert!(!out_fit("diff") && !out_fit("yaml_json"));
+
+        // Run all 4 new tools through tools::run()
+        let mut a = Args::default();
+        a.set("input", "755");
+        assert!(run("chmod", &a).unwrap().text.contains("rwxr-xr-x"));
+
+        let mut a = Args::default();
+        a.set("a", "one\ntwo").set("b", "one\nthree").set("mode", "line");
+        assert!(run("diff", &a).unwrap().text.contains("+ three"));
+
+        let mut a = Args::default();
+        a.set("input", "a: 1\n").set("from", "auto").set("to", "json").set("pretty", "false");
+        assert_eq!(run("yaml_json", &a).unwrap().text, r#"{"a":1}"#);
+
+        let mut a = Args::default();
+        a.set("input", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig");
+        assert!(run("jwt", &a).unwrap().text.contains("u1"));
     }
 }
 
@@ -1790,7 +2136,7 @@ mod i18n_tests {
                 format!("\"tools.{}\" =", s.id),
                 format!("\"tools.{}_desc\" =", s.id),
             ] {
-                if !en.contains(&k) {
+                if !en.contains(&k) || !zh.contains(&k) {
                     missing.push(k);
                 }
             }

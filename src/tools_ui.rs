@@ -1,9 +1,10 @@
 //! 工具模块的左侧面板（搜索、收藏、最近使用、分类）与标签页打开逻辑。
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Entity, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, Context, Entity, FontWeight, SharedString, Window};
 use gpui_component::input::{InputEvent, InputState};
-use ssh_term_proto::i18n::{t, tf};
+use ssh_term_proto::i18n::{self, t, tf, Lang};
 use ssh_term_proto::tools::{self, ToolSpec};
 
 use crate::ext_ui::{ExtEvent, ExtManager};
@@ -15,12 +16,47 @@ use crate::{config, Root};
 
 const RECENT_MAX: usize = 8;
 
+fn tr(en: &'static str, zh: &'static str) -> &'static str {
+    match i18n::current() {
+        Lang::ZhCn => zh,
+        Lang::En => en,
+    }
+}
+
 #[derive(Default)]
 pub struct ToolsPanel {
     search: Option<Entity<InputState>>,
     collapsed: HashSet<String>,
     cat_filter: Option<String>,
     manage: bool,
+    pub(crate) menu: Option<(String, gpui::Point<gpui::Pixels>)>,
+    ext_rev: u64,
+    cache_rev: u64,
+    cache_lang: Option<Lang>,
+    cached_tools: Arc<Vec<ToolSpec>>,
+    cached_placeholders: Arc<Vec<ToolSpec>>,
+}
+
+impl ToolsPanel {
+    fn invalidate(&mut self) {
+        self.ext_rev = self.ext_rev.wrapping_add(1);
+    }
+
+    fn ensure_catalog(&mut self) {
+        let lang = i18n::current();
+        if self.cache_lang == Some(lang)
+            && self.cache_rev == self.ext_rev
+            && !self.cached_tools.is_empty()
+        {
+            return;
+        }
+        self.cached_tools = Arc::new(all_tools());
+        self.cached_placeholders = Arc::new(ssh_term_proto::ext::placeholders(
+            &ssh_term_proto::ext::installed(),
+        ));
+        self.cache_lang = Some(lang);
+        self.cache_rev = self.ext_rev;
+    }
 }
 
 /// 内置工具加上已安装扩展包里的工具。
@@ -44,17 +80,30 @@ impl Root {
         let search = match &self.toolsp.search {
             Some(s) => s.clone(),
             None => {
-                let s = cx.new(|cx| InputState::new(window, cx).placeholder(t("tools.ui_search")));
+                let s = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(t("tools.ui_search"))
+                        .clean_on_escape()
+                });
                 self._subs
                     .push(cx.subscribe_in(&s, window, |this, st, ev: &InputEvent, w, cx| {
                         match ev {
                             InputEvent::Change => cx.notify(),
                             InputEvent::PressEnter { .. } => {
                                 let q = st.read(cx).value().to_string();
-                                if let Some(sp) =
-                                    all_tools().into_iter().find(|sp| tools::matches(sp, &q))
-                                {
-                                    this.open_tool(&sp.id, None, w, cx);
+                                this.toolsp.ensure_catalog();
+                                let active_cat = this.toolsp.cat_filter.clone();
+                                let hit = this
+                                    .toolsp
+                                    .cached_tools
+                                    .iter()
+                                    .find(|sp| {
+                                        active_cat.as_deref().is_none_or(|cat| sp.cat == cat)
+                                            && tools::matches(sp, &q)
+                                    })
+                                    .map(|sp| sp.id.clone());
+                                if let Some(id) = hit {
+                                    this.open_tool(&id, None, w, cx);
                                 }
                             }
                             _ => {}
@@ -64,10 +113,13 @@ impl Root {
                 s
             }
         };
+        self.toolsp.ensure_catalog();
+        let all = self.toolsp.cached_tools.clone();
+        let placeholders = self.toolsp.cached_placeholders.clone();
         let q = search.read(cx).value().to_string();
-        let all = all_tools();
-        let extm = self.ext_manager(cx);
+        let _extm = self.ext_manager(cx);
         if self.toolsp.manage {
+            let th = cur();
             let back = ui::icon_button(
                 "tools-ext-back",
                 IconName::ChevronLeft,
@@ -78,6 +130,75 @@ impl Root {
                 this.toolsp.manage = false;
                 cx.notify();
             }));
+            let installed_packs: HashSet<String> = all
+                .iter()
+                .filter(|s| !s.pack.is_empty())
+                .map(|s| s.pack.clone())
+                .collect();
+            let mut pack_list = div()
+                .id("tools-ext")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(ui::LIST_INSET))
+                .pb(px(ui::SP_2))
+                .flex()
+                .flex_col()
+                .gap(px(ui::SP_1));
+            for &(pack_id, _, tool_ids) in ssh_term_proto::ext::KNOWN {
+                let installed = installed_packs.contains(pack_id);
+                let m = self.extm.as_ref().map(|e| e.read(cx));
+                let prog = m.and_then(|m| m.progress(pack_id));
+                let busy = m.is_some_and(|m| m.busy(pack_id));
+                let name = ssh_term_proto::ext::pack_name(pack_id);
+                let pack_s = pack_id.to_string();
+                let status_el: AnyElement = if installed {
+                    ui::tag(
+                        tr("Installed", "已安装"),
+                        c(th.success),
+                    )
+                    .into_any_element()
+                } else {
+                    let lbl = match prog {
+                        Some(p) => format!("{:.0}%", p * 100.),
+                        None if busy => t("ext.preparing").to_string(),
+                        None => t("ext.download").to_string(),
+                    };
+                    ui::button_sm(SharedString::from(format!("te-dl-{pack_id}")), lbl, 4)
+                        .on_click(cx.listener(move |this, _, _w, cx| {
+                            if let Some(e) = this.extm.clone() {
+                                e.update(cx, |m, cx| m.install(&pack_s, cx));
+                            }
+                        }))
+                        .into_any_element()
+                };
+                pack_list = pack_list.child(
+                    div()
+                        .id(SharedString::from(format!("te-pack-{pack_id}")))
+                        .px(px(ui::ROW_PX))
+                        .py(px(6.))
+                        .rounded(px(ui::R_MD))
+                        .border_1()
+                        .border_color(crate::theme::divider())
+                        .flex()
+                        .items_center()
+                        .gap(px(ui::SP_2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(ui::row_title(name))
+                                .child(ui::row_meta(format!(
+                                    "{} {}",
+                                    tool_ids.len(),
+                                    tr("tools", "个工具")
+                                ))),
+                        )
+                        .child(status_el),
+                );
+            }
             return div()
                 .flex_1()
                 .min_h_0()
@@ -91,53 +212,100 @@ impl Root {
                 ))
                 .child(
                     div()
-                        .id("tools-ext")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
                         .px(px(ui::LIST_INSET))
                         .pb(px(ui::SP_2))
-                        .child(extm),
+                        .flex_shrink_0()
+                        .child(
+                            ui::button(
+                                "tools-ext-open-settings",
+                                tr("Manage All Extensions", "管理全部扩展"),
+                                1,
+                            )
+                            .w_full()
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.toolsp.manage = false;
+                                this.open_settings(crate::settings_view::Cat::Extensions, w, cx);
+                            })),
+                        ),
                 )
+                .child(pack_list)
                 .into_any_element();
         }
-        let placeholders = ssh_term_proto::ext::placeholders(&ssh_term_proto::ext::installed());
         let s = config::get();
         let favs = s.sidebar.tools_fav.clone();
         let recent = s.sidebar.tools_recent.clone();
         let open_ids: HashSet<String> = self
             .tabs
             .iter()
-            .filter_map(|t| match &t.layout.leaves()[0].read(cx).embed {
+            .flat_map(|tab| tab.layout.leaves())
+            .filter_map(|leaf| match &leaf.read(cx).embed {
                 Some(Embed::Tool(v)) => Some(v.read(cx).spec.id.clone()),
                 _ => None,
             })
             .collect();
+        let active_id: Option<String> = if self.settings_active() {
+            None
+        } else {
+            self.tabs
+                .get(self.active)
+                .and_then(|tab| match &tab.focused.read(cx).embed {
+                    Some(Embed::Tool(v)) => Some(v.read(cx).spec.id.clone()),
+                    _ => None,
+                })
+        };
         let row = |this: &mut Self,
                    key: String,
                    sp: &ToolSpec,
                    fav: bool,
                    cx: &mut Context<Self>|
          -> AnyElement {
+            let th = cur();
             let id = sp.id.clone();
             let id2 = sp.id.clone();
-            let open = open_ids.contains(&sp.id);
+            let id_rm = sp.id.clone();
+            let is_active = active_id.as_deref() == Some(sp.id.as_str());
+            let is_open = open_ids.contains(&sp.id);
             let _ = this;
             let gid = SharedString::from(format!("tr-{key}"));
-            ui::list_row(SharedString::from(key), 0, open)
+            ui::list_row(SharedString::from(key), 0, is_active)
                 .group(gid.clone())
                 .tooltip(crate::ui::tip(sp.desc.clone()))
                 .on_click(cx.listener(move |this, _, w, cx| this.open_tool(&id, None, w, cx)))
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.toolsp.menu = Some((id_rm.clone(), ev.position));
+                        cx.notify();
+                    }),
+                )
                 .child(ui::icon(
                     ui::tool_icon(sp),
                     ui::IC_MD,
-                    c(if open { cur().text } else { cur().overlay1 }),
+                    c(if is_active {
+                        th.accent
+                    } else if is_open {
+                        th.text
+                    } else {
+                        th.overlay1
+                    }),
                 ))
-                .child(ui::row_title(sp.name.clone()))
+                .child(ui::row_title(sp.name.clone()).when(is_active, |d| {
+                    d.font_weight(FontWeight::MEDIUM).text_color(c(th.accent))
+                }))
                 .child(div().flex_1())
+                .when(is_open && !is_active, |d| {
+                    d.child(
+                        div()
+                            .size(px(5.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(c(th.accent).opacity(0.65)),
+                    )
+                })
                 .child(
                     ui::row_actions(gid)
-                        .when(fav || open, |d| d.visible())
+                        .when(fav || is_active, |d| d.visible())
                         .child(
                             ui::icon_button_state(
                                 SharedString::from(format!("fav-{}", sp.id)),
@@ -246,7 +414,13 @@ impl Root {
                     active_cat.as_deref().is_none_or(|c| s.cat == c) && tools::matches(s, &q)
                 })
                 .collect();
-            if hits.is_empty() {
+            let ghost_hits: Vec<&ToolSpec> = placeholders
+                .iter()
+                .filter(|s| {
+                    active_cat.as_deref().is_none_or(|c| s.cat == c) && tools::matches(s, &q)
+                })
+                .collect();
+            if hits.is_empty() && ghost_hits.is_empty() {
                 list = list.child(ui::empty_state(
                     IconName::Search,
                     t("tools.ui_no_match"),
@@ -259,9 +433,7 @@ impl Root {
                 let f = favs.contains(&sp.id);
                 list = list.child(row(self, format!("q-{}", sp.id), sp, f, cx));
             }
-            for sp in placeholders.iter().filter(|s| {
-                active_cat.as_deref().is_none_or(|c| s.cat == c) && tools::matches(s, &q)
-            }) {
+            for sp in ghost_hits {
                 list = list.child(ghost(self, format!("qg-{}", sp.id), sp, cx));
             }
         } else {
@@ -340,17 +512,18 @@ impl Root {
             .px(px(ui::LIST_INSET))
             .pb(px(ui::SP_2))
             .flex_shrink_0()
-            .overflow_x_scroll()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(ui::SP_1))
             .child(
-                ui::chip("tc-all", t("ux.cat_all").to_string(), active_cat.is_none()).on_click(
-                    cx.listener(|this, _, _w, cx| {
+                ui::chip("tc-all", t("ux.cat_all").to_string(), active_cat.is_none())
+                    .h(px(22.))
+                    .px(px(7.))
+                    .on_click(cx.listener(|this, _, _w, cx| {
                         this.toolsp.cat_filter = None;
                         cx.notify();
-                    }),
-                ),
+                    })),
             );
         for &(cat, _) in tools::CATEGORIES {
             let has_any =
@@ -366,6 +539,8 @@ impl Root {
                     tools::cat_label(cat),
                     on,
                 )
+                .h(px(22.))
+                .px(px(7.))
                 .on_click(cx.listener(move |this, _, _w, cx| {
                     this.toolsp.cat_filter = if this.toolsp.cat_filter.as_deref() == Some(c_id.as_str())
                     {
@@ -432,9 +607,14 @@ impl Root {
         if let Some(e) = &self.extm {
             return e.clone();
         }
-        let e = cx.new(|_| ExtManager::new());
-        self._subs
-            .push(cx.subscribe(&e, |_, _, _ev: &ExtEvent, cx| cx.notify()));
+        let e = cx.new(ExtManager::new);
+        self._subs.push(cx.subscribe(&e, |this, _, ev: &ExtEvent, cx| match ev {
+            ExtEvent::Changed => {
+                this.toolsp.invalidate();
+                cx.notify();
+            }
+            ExtEvent::Toast(kind, msg) => this.toast_kind(*kind, msg.clone(), cx),
+        }));
         self.extm = Some(e.clone());
         e
     }
@@ -466,24 +646,43 @@ impl Root {
             r.insert(0, id.to_string());
             r.truncate(RECENT_MAX);
         });
-        let existing = self.tabs.iter().position(|t| matches!(&t.layout.leaves()[0].read(cx).embed, Some(Embed::Tool(v)) if v.read(cx).spec.id == id));
-        if let Some(i) = existing {
+        let existing = self.tabs.iter().enumerate().find_map(|(i, tab)| {
+            tab.layout.leaves().into_iter().find_map(|leaf| {
+                matches!(&leaf.read(cx).embed, Some(Embed::Tool(v)) if v.read(cx).spec.id == id)
+                    .then_some((i, leaf))
+            })
+        });
+        if let Some((i, leaf)) = existing {
             self.active = i;
+            self.tabs[i].set_focused(leaf.clone());
             self.leave_settings();
-            if let (Some(p), Some(Embed::Tool(v))) = (
-                preset,
-                self.tabs[i].layout.leaves()[0].read(cx).embed.clone(),
-            ) {
+            if let (Some(p), Some(Embed::Tool(v))) = (preset, leaf.read(cx).embed.clone()) {
                 v.update(cx, |v, cx| v.preset(p, window, cx));
             }
             self.focus_active(window, cx);
             cx.notify();
             return;
         }
-        let Some(spec) = spec_of(id) else { return };
+        self.toolsp.ensure_catalog();
+        let spec = self
+            .toolsp
+            .cached_tools
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .or_else(|| spec_of(id));
+        let Some(spec) = spec else { return };
         let rt = self.rt.handle().clone();
         let hist = self.tool_hist.entry(id.to_string()).or_default().clone();
-        let v = cx.new(|cx| ToolView::new(spec, rt, hist, window, cx));
+        let initial_body_w = {
+            let cw = self.center_w.get();
+            if cw > 1.0 {
+                (cw - 2.0 * crate::card_layout::CARD_PAD).max(0.0)
+            } else {
+                (f32::from(window.viewport_size().width) - 320.0).max(0.0)
+            }
+        };
+        let v = cx.new(|cx| ToolView::new(spec, rt, hist, initial_body_w, window, cx));
         self._subs.push(cx.subscribe_in(
             &v,
             window,
@@ -496,6 +695,193 @@ impl Root {
         }
         let pane = self.embed_pane(Embed::Tool(v), window, cx);
         self.push_pane(pane, window, cx);
+    }
+
+    /// 关闭所有匹配该工具 ID 的已打开窗格/标签页。
+    pub(crate) fn close_tool(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let targets: Vec<Entity<crate::termview::TermView>> = self
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.layout.leaves())
+            .filter(|leaf| {
+                matches!(&leaf.read(cx).embed, Some(Embed::Tool(v)) if v.read(cx).spec.id == id)
+            })
+            .collect();
+        for leaf in targets {
+            self.close_pane_entity(&leaf, window, cx);
+        }
+    }
+
+    /// 关闭除 `keep_id` 以外的所有已打开工具窗格/标签页。
+    pub(crate) fn close_other_tools(
+        &mut self,
+        keep_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets: Vec<Entity<crate::termview::TermView>> = self
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.layout.leaves())
+            .filter(|leaf| match &leaf.read(cx).embed {
+                Some(Embed::Tool(v)) => keep_id.is_none_or(|k| v.read(cx).spec.id != k),
+                _ => false,
+            })
+            .collect();
+        for leaf in targets {
+            self.close_pane_entity(&leaf, window, cx);
+        }
+    }
+
+    /// 工具栏行右键上下文菜单（打开、收藏、关闭/关闭其他/关闭全部）。
+    pub(crate) fn render_tools_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (tool_id, pos) = self.toolsp.menu.clone()?;
+        let s = config::get();
+        let is_fav = s.sidebar.tools_fav.iter().any(|x| x == &tool_id);
+        let open_ids: HashSet<String> = self
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.layout.leaves())
+            .filter_map(|leaf| match &leaf.read(cx).embed {
+                Some(Embed::Tool(v)) => Some(v.read(cx).spec.id.clone()),
+                _ => None,
+            })
+            .collect();
+        let is_open = open_ids.contains(&tool_id);
+        let open_count = open_ids.len();
+        let has_others = open_ids.iter().any(|x| x != &tool_id);
+
+        let id_open = tool_id.clone();
+        let id_fav = tool_id.clone();
+        let id_close = tool_id.clone();
+        let id_others = tool_id.clone();
+
+        let mut menu = ui::popover()
+            .id("tools-ctx-menu")
+            .occlude()
+            .min_w(px(164.))
+            .p(px(5.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                ui::menu_item(
+                    "tm-open",
+                    Some(IconName::Play),
+                    if is_open {
+                        t("tools.ui_focus")
+                    } else {
+                        t("tools.ui_open")
+                    },
+                    true,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.toolsp.menu = None;
+                    this.open_tool(&id_open, None, w, cx);
+                })),
+            )
+            .child(
+                ui::menu_item(
+                    "tm-fav",
+                    Some(if is_fav {
+                        IconName::StarOff
+                    } else {
+                        IconName::Star
+                    }),
+                    if is_fav {
+                        t("tools.ui_fav_remove")
+                    } else {
+                        t("tools.ui_fav_add")
+                    },
+                    true,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _w, cx| {
+                    this.toolsp.menu = None;
+                    this.toggle_tool_fav(&id_fav, cx);
+                })),
+            );
+
+        if is_open || has_others {
+            menu = menu.child(ui::menu_sep());
+        }
+        if is_open {
+            menu = menu.child(
+                ui::menu_item("tm-close", Some(IconName::X), t("tab.close"), true, false)
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.toolsp.menu = None;
+                        this.close_tool(&id_close, w, cx);
+                    })),
+            );
+        }
+        if has_others {
+            menu = menu.child(
+                ui::menu_item(
+                    "tm-close-others",
+                    Some(IconName::X),
+                    t("tab.close_others"),
+                    true,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.toolsp.menu = None;
+                    this.close_other_tools(Some(&id_others), w, cx);
+                })),
+            );
+        }
+        if open_count > 1 {
+            menu = menu.child(
+                ui::menu_item(
+                    "tm-close-all",
+                    Some(IconName::Trash),
+                    t("tools.ui_close_all"),
+                    true,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.toolsp.menu = None;
+                    this.close_other_tools(None, w, cx);
+                })),
+            );
+        }
+
+        Some(
+            div()
+                .id("tools-menu-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.toolsp.menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.toolsp.menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    gpui::deferred(
+                        gpui::anchored()
+                            .anchor(gpui::Anchor::TopLeft)
+                            .position(pos)
+                            .snap_to_window_with_margin(px(ui::EDGE_MARGIN))
+                            .child(crate::chrome::pop_in("tools-menu-anim", menu)),
+                    )
+                    .with_priority(4),
+                )
+                .into_any_element(),
+        )
     }
 
     /// 把文本填入最近使用的终端输入行（不回车执行；多行合并为一行）。

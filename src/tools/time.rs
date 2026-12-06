@@ -1,8 +1,11 @@
 //! 日期时间工具。
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 
-use super::{rows_text, Args, Row, RowFmt, Tone};
+use super::{rows_text, Args, Output, OutKind, Row, RowFmt, Tone};
 use crate::i18n::{t, tf};
 
 /// 解析常见日期时间写法（本地时区）。
@@ -57,9 +60,13 @@ pub fn from_ts(n: i64) -> Option<DateTime<Utc>> {
     } else if a < 100_000_000_000_000 {
         Utc.timestamp_millis_opt(n).single()
     } else if a < 100_000_000_000_000_000 {
-        Some(Utc.timestamp_nanos(n * 1000))
+        let secs = n.div_euclid(1_000_000);
+        let micros = n.rem_euclid(1_000_000) as u32;
+        Utc.timestamp_opt(secs, micros * 1_000).single()
     } else {
-        Some(Utc.timestamp_nanos(n))
+        let secs = n.div_euclid(1_000_000_000);
+        let nanos = n.rem_euclid(1_000_000_000) as u32;
+        Utc.timestamp_opt(secs, nanos).single()
     }
 }
 
@@ -154,11 +161,11 @@ pub fn date_calc_rows(a: &Args) -> Result<Vec<Row>> {
         let n = a.num("n")?.round() as i64;
         let base = da.naive_local();
         let r = match a.get("unit") {
-            "week" => Some(base + Duration::weeks(n)),
+            "week" => Duration::try_weeks(n).and_then(|d| base.checked_add_signed(d)),
             "month" => add_months(base, n),
-            "year" => add_months(base, n * 12),
-            "hour" => Some(base + Duration::hours(n)),
-            _ => Some(base + Duration::days(n)),
+            "year" => n.checked_mul(12).and_then(|m| add_months(base, m)),
+            "hour" => Duration::try_hours(n).and_then(|d| base.checked_add_signed(d)),
+            _ => Duration::try_days(n).and_then(|d| base.checked_add_signed(d)),
         }
         .ok_or_else(|| anyhow!(t("tools.err_range")))?;
         let r = Local
@@ -179,14 +186,7 @@ pub fn date_calc_rows(a: &Args) -> Result<Vec<Row>> {
     if add_months(x.naive_local(), months).is_some_and(|m| m > y.naive_local()) {
         months -= 1;
     }
-    let workdays = (0..dur.num_days())
-        .filter(|i| {
-            (x.date_naive() + Duration::days(*i))
-                .weekday()
-                .num_days_from_monday()
-                < 5
-        })
-        .count();
+    let workdays = count_workdays(x.date_naive(), dur.num_days());
     Ok(vec![
         Row::item(tf("tools.diff_days", &[("n", &dur.num_days())])).primary(),
         Row::item(tf(
@@ -201,8 +201,22 @@ pub fn date_calc_rows(a: &Args) -> Result<Vec<Row>> {
     ])
 }
 
-fn date_list(s: &str) -> Result<Vec<NaiveDate>> {
-    let mut v = vec![];
+/// O(1) 计算从 `start` 起连续 `days` 天中的工作日（周一至周五）天数。
+fn count_workdays(start: NaiveDate, days: i64) -> i64 {
+    if days <= 0 {
+        return 0;
+    }
+    let full_weeks = days / 7;
+    let rem = (days % 7) as u32;
+    let start_wd = start.weekday().num_days_from_monday();
+    let extra = (0..rem).filter(|i| (start_wd + i) % 7 < 5).count() as i64;
+    full_weeks * 5 + extra
+}
+
+const MAX_DATE_LIST_DAYS: usize = 3660;
+
+fn date_list(s: &str) -> Result<HashSet<NaiveDate>> {
+    let mut set = HashSet::new();
     for w in s.split(|c: char| c.is_whitespace() || c == ',' || c == '，' || c == ';') {
         if w.is_empty() {
             continue;
@@ -213,19 +227,38 @@ fn date_list(s: &str) -> Result<Vec<NaiveDate>> {
                 parse_date(a).ok_or_else(|| anyhow!(tf("tools.err_date", &[("v", &a)])))?,
                 parse_date(b).ok_or_else(|| anyhow!(tf("tools.err_date", &[("v", &b)])))?,
             );
-            let mut d = a;
-            while d <= b {
-                v.push(d);
-                d += Duration::days(1);
+            if a <= b {
+                let span = (b - a).num_days() + 1;
+                if span as usize > MAX_DATE_LIST_DAYS || set.len() + span as usize > MAX_DATE_LIST_DAYS {
+                    bail!(t("tools.err_range"));
+                }
+                let mut d = a;
+                while d <= b {
+                    set.insert(d);
+                    d += Duration::days(1);
+                }
             }
         } else {
-            v.push(parse_date(w).ok_or_else(|| anyhow!(tf("tools.err_date", &[("v", &w)])))?);
+            if set.len() >= MAX_DATE_LIST_DAYS {
+                bail!(t("tools.err_range"));
+            }
+            set.insert(parse_date(w).ok_or_else(|| anyhow!(tf("tools.err_date", &[("v", &w)])))?);
         }
     }
-    Ok(v)
+    Ok(set)
 }
 
 pub fn is_workday(d: NaiveDate, holidays: &[NaiveDate], extra: &[NaiveDate]) -> bool {
+    if extra.contains(&d) {
+        return true;
+    }
+    if holidays.contains(&d) {
+        return false;
+    }
+    d.weekday().num_days_from_monday() < 5
+}
+
+fn is_workday_set(d: NaiveDate, holidays: &HashSet<NaiveDate>, extra: &HashSet<NaiveDate>) -> bool {
     if extra.contains(&d) {
         return true;
     }
@@ -257,7 +290,7 @@ pub fn workday_rows(a: &Args) -> Result<Vec<Row>> {
     let mut skipped = 0;
     while left > 0 {
         d += Duration::days(step);
-        if is_workday(d, &hol, &extra) {
+        if is_workday_set(d, &hol, &extra) {
             left -= 1;
         } else {
             skipped += 1;
@@ -285,7 +318,7 @@ pub fn workday_rows(a: &Args) -> Result<Vec<Row>> {
         Row::item(tf("tools.wk_skipped", &[("n", &skipped)])),
         Row::kv(
             t("tools.wk_start_is"),
-            if is_workday(start, &hol, &extra) {
+            if is_workday_set(start, &hol, &extra) {
                 t("tools.wk_workday")
             } else {
                 t("tools.wk_restday")
@@ -324,9 +357,18 @@ fn batch_line(
     })
 }
 
-fn batch_regexes() -> (regex::Regex, regex::Regex) {
-    (regex::Regex::new(r"^-?\d{9,19}$").unwrap(),
-     regex::Regex::new(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?(?:Z|[+-]\d{2}:?\d{2})?").unwrap())
+fn batch_regexes() -> (&'static regex::Regex, &'static regex::Regex) {
+    static RE: OnceLock<(regex::Regex, regex::Regex)> = OnceLock::new();
+    let (num, re) = RE.get_or_init(|| {
+        (
+            regex::Regex::new(r"^-?\d{9,19}$").unwrap(),
+            regex::Regex::new(
+                r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?(?:Z|[+-]\d{2}:?\d{2})?",
+            )
+            .unwrap(),
+        )
+    });
+    (num, re)
 }
 
 pub fn batch(s: &str, mode: &str, ms: bool) -> String {
@@ -337,7 +379,7 @@ pub fn batch(s: &str, mode: &str, ms: bool) -> String {
             if x.is_empty() {
                 return String::new();
             }
-            batch_line(x, mode, ms, &num, &re).unwrap_or_else(|| format!("{x}  ✗"))
+            batch_line(x, mode, ms, num, re).unwrap_or_else(|| format!("{x}  ✗"))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -358,12 +400,66 @@ pub fn batch_rows(s: &str, mode: &str, ms: bool) -> Option<Vec<Row>> {
     Some(
         lines
             .into_iter()
-            .map(|x| match batch_line(x, mode, ms, &num, &re) {
+            .map(|x| match batch_line(x, mode, ms, num, re) {
                 Some(v) => Row::kv(x, v),
                 None => Row::kv(x, "✗").tone(Tone::Danger),
             })
             .collect(),
     )
+}
+
+/// 单遍完成批量转换，同时生成逐行文本与 KV 行（超过 300 行非空时退回纯文本），避免重复解析。
+pub fn batch_output(s: &str, mode: &str, ms: bool) -> Output {
+    const MAX: usize = 300;
+    let (num, re) = batch_regexes();
+    let mut text_lines = Vec::new();
+    let mut rows = Vec::new();
+    let mut non_empty = 0usize;
+    let mut overflow = false;
+    for l in s.lines() {
+        let x = l.trim();
+        if x.is_empty() {
+            text_lines.push(String::new());
+            continue;
+        }
+        non_empty += 1;
+        let converted = batch_line(x, mode, ms, num, re);
+        match converted {
+            Some(v) => {
+                if !overflow {
+                    if non_empty <= MAX {
+                        rows.push(Row::kv(x, v.clone()));
+                    } else {
+                        rows.clear();
+                        overflow = true;
+                    }
+                }
+                text_lines.push(v);
+            }
+            None => {
+                if !overflow {
+                    if non_empty <= MAX {
+                        rows.push(Row::kv(x, "✗").tone(Tone::Danger));
+                    } else {
+                        rows.clear();
+                        overflow = true;
+                    }
+                }
+                text_lines.push(format!("{x}  ✗"));
+            }
+        }
+    }
+    let text = text_lines.join("\n");
+    if non_empty == 0 || overflow {
+        Output::text(text)
+    } else {
+        Output {
+            text,
+            kind: OutKind::Kv,
+            rows,
+            ..Default::default()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -430,5 +526,55 @@ mod tests {
         assert_eq!(l[2], "1700000000");
         assert!(l[3].ends_with('✗'));
         assert!(l[0].starts_with("2023-11-1"));
+    }
+
+    #[test]
+    fn from_ts_no_overflow_and_o1_workdays() {
+        // 17-digit timestamps in 9_223_372_036_854_776..10^17 previously overflowed n * 1000
+        assert!(from_ts(9_223_372_036_854_776).is_some());
+        assert!(from_ts(99_999_999_999_999_999).is_some());
+        assert!(from_ts(i64::MAX).is_some());
+        // i64::MIN / 1e9 is still valid in chrono; ensure no panic
+        let _ = from_ts(i64::MIN);
+
+        // Verify O(1) count_workdays against brute-force across all 7 weekdays and 0..21 days
+        let base = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(); // Monday
+        for wd_off in 0..7 {
+            let start = base + Duration::days(wd_off);
+            for days in 0..=21 {
+                let brute = (0..days)
+                    .filter(|i| {
+                        (start + Duration::days(*i))
+                            .weekday()
+                            .num_days_from_monday()
+                            < 5
+                    })
+                    .count() as i64;
+                assert_eq!(count_workdays(start, days), brute, "wd={wd_off} days={days}");
+            }
+        }
+        // Multi-millennium span finishes instantaneously
+        let mut a = Args::default();
+        a.set("a", "0001-01-01").set("b", "9999-12-31").set("mode", "diff");
+        assert!(date_calc_rows(&a).is_ok());
+    }
+
+    #[test]
+    fn date_list_range_cap_and_single_pass_batch() {
+        assert!(date_list("2000-01-01~2050-01-01").is_err());
+        let set = date_list("2026-10-01~2026-10-07").unwrap();
+        assert_eq!(set.len(), 7);
+
+        let o = batch_output("1700000000\nbad\n\n", "auto", false);
+        assert_eq!(o.kind, OutKind::Kv);
+        assert_eq!(o.rows.len(), 2);
+        assert_eq!(o.text, batch("1700000000\nbad\n\n", "auto", false));
+
+        // > 300 lines falls back to OutKind::Text in a single pass
+        let big = "1700000000\n".repeat(305);
+        let o_big = batch_output(&big, "auto", false);
+        assert_eq!(o_big.kind, OutKind::Text);
+        assert!(o_big.rows.is_empty());
+        assert_eq!(o_big.text.lines().count(), 305);
     }
 }

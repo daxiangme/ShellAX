@@ -179,30 +179,36 @@ fn random_values(a: &Args, max_count: i64) -> Result<(Vec<String>, String)> {
     let unique = a.on("unique");
     let mut rng = OsRng;
     let scale = 10f64.powi(dec);
-    let (ilo, ihi) = ((lo * scale).ceil() as i64, (hi * scale).floor() as i64);
+    let fl = (lo * scale).ceil();
+    let fh = (hi * scale).floor();
+    if !fl.is_finite() || !fh.is_finite() || fl < -1e30 || fh > 1e30 {
+        bail!(t("tools.err_range"));
+    }
+    let (ilo, ihi) = (fl as i128, fh as i128);
     if ilo > ihi {
         bail!(t("tools.err_range"));
     }
-    let span = (ihi - ilo + 1) as u64;
-    if unique && (count as u64) > span {
+    let span: u128 = (ihi - ilo) as u128 + 1;
+    if unique && (count as u128) > span {
         bail!(tf("tools.err_unique", &[("n", &span)]));
     }
-    let mut v: Vec<i64> = if unique && (count as u64) * 2 > span {
-        let mut all: Vec<i64> = (ilo..=ihi).collect();
-        all.shuffle(&mut rng);
-        all.truncate(count);
-        all
-    } else {
-        let mut seen = std::collections::HashSet::new();
-        let mut v = vec![];
-        while v.len() < count {
-            let x = rng.gen_range(ilo..=ihi);
-            if !unique || seen.insert(x) {
-                v.push(x);
+    let mut v: Vec<i128> =
+        if unique && (count as u128).saturating_mul(2) > span && span <= 1_000_000 {
+            let mut all: Vec<i128> = (ilo..=ihi).collect();
+            all.shuffle(&mut rng);
+            all.truncate(count);
+            all
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            let mut v = vec![];
+            while v.len() < count {
+                let x = rng.gen_range(ilo..=ihi);
+                if !unique || seen.insert(x) {
+                    v.push(x);
+                }
             }
-        }
-        v
-    };
+            v
+        };
     if a.on("sort") {
         v.sort();
     }
@@ -435,5 +441,23 @@ mod tests {
             .rows
             .iter()
             .all(|r| r.tag.is_some() && !r.label.is_empty()));
+    }
+
+    #[test]
+    fn random_num_large_bounds_no_overflow() {
+        let mut a = Args::default();
+        a.set("min", "-1000000000000000")
+            .set("max", "1000000000000000")
+            .set("count", "5")
+            .set("decimals", "10")
+            .set("unique", "true");
+        let r = random_numbers(&a).unwrap();
+        assert_eq!(r.lines().count(), 5);
+
+        a.set("min", "-9000000000000000000")
+            .set("max", "9000000000000000000")
+            .set("decimals", "0")
+            .set("count", "3");
+        assert_eq!(random_numbers(&a).unwrap().lines().count(), 3);
     }
 }

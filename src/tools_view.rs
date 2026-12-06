@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use gpui::{
     div, prelude::*, px, AnyElement, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
-    ExternalPaths, FontWeight, SharedString, Window,
+    ExternalPaths, FontWeight, KeyDownEvent, SharedString, Window,
 };
 use gpui_component::input::{Editor, EditorState, InputEvent, InputState, Textarea, TextareaState};
-use ssh_term_proto::i18n::{t, tf};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use ssh_term_proto::i18n::{self, t, tf, Lang};
 use ssh_term_proto::tools::history::History;
 use ssh_term_proto::tools::{self, Args, FieldKind, InSize, OutKind, Output, ToolSpec};
 
@@ -23,6 +25,20 @@ use crate::theme::{c, cur};
 use crate::tools_layout::{self as lay, ToolSplit};
 use crate::ui::{self, icon, IconName};
 use gpui_component::Sizable as _;
+
+/// 实时工具防抖阈值：超过 2 KB 的输入合并 80ms 内的连续编辑；超过 32 KB 的输入移至后台线程执行。
+const LIVE_DEBOUNCE_BYTES: usize = 2048;
+const LIVE_BG_BYTES: usize = 32 * 1024;
+const LIVE_DEBOUNCE_MS: u64 = 80;
+/// WebSocket 日志最大保留条数。
+const WS_LOG_MAX: usize = 500;
+
+fn tr(en: &'static str, zh: &'static str) -> &'static str {
+    match i18n::current() {
+        Lang::ZhCn => zh,
+        Lang::En => en,
+    }
+}
 
 pub enum ToolEvent {
     SendToTerminal(String),
@@ -68,6 +84,9 @@ pub struct ToolView {
     /// 画布测量：工具区宽度（决定是否并排）与选项卡片高度。
     body_w: Rc<Cell<f32>>,
     opts_h: Rc<Cell<f32>>,
+    /// 时间戳工具：仅在标签可见渲染后才继续 1s 刷新，避免后台标签无谓重绘。
+    ts_active: Cell<bool>,
+    ts_last_sec: i64,
     rt: tokio::runtime::Handle,
     _subs: Vec<gpui::Subscription>,
 }
@@ -78,6 +97,7 @@ struct WsState {
     tx: Option<tools::ws::WsSender>,
     log: Vec<(bool, String)>,
     open: bool,
+    ws_seq: u64,
 }
 
 impl EventEmitter<ToolEvent> for ToolView {}
@@ -87,6 +107,7 @@ impl ToolView {
         mut spec: ToolSpec,
         rt: tokio::runtime::Handle,
         hist: Rc<RefCell<History>>,
+        initial_body_w: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -111,13 +132,22 @@ impl ToolView {
                     );
                     let st =
                         cx.new(|cx| InputState::new(window, cx).placeholder(ph).default_value(d));
+                    let fid = f.id.clone();
                     subs.push(cx.subscribe_in(
                         &st,
                         window,
-                        |this: &mut Self, _, ev: &InputEvent, _w, cx| match ev {
+                        move |this: &mut Self, st, ev: &InputEvent, _w, cx| match ev {
                             InputEvent::Change => {
+                                if this.spec.id == "ip_lookup"
+                                    && fid == "input"
+                                    && !st.read(cx).value().trim().is_empty()
+                                    && this.lookup_mine()
+                                {
+                                    this.picks.insert("mine".into(), "false".into());
+                                    cx.notify();
+                                }
                                 if this.spec.live {
-                                    this.run(cx)
+                                    this.schedule_live_run(cx);
                                 }
                             }
                             InputEvent::PressEnter { .. } => this.run(cx),
@@ -151,7 +181,7 @@ impl ToolView {
                         window,
                         |this: &mut Self, _, ev: &InputEvent, _w, cx| {
                             if matches!(ev, InputEvent::Change) && this.spec.live {
-                                this.run(cx)
+                                this.schedule_live_run(cx)
                             }
                         },
                     ));
@@ -178,7 +208,7 @@ impl ToolView {
                         window,
                         |this: &mut Self, _, ev: &InputEvent, _w, cx| {
                             if matches!(ev, InputEvent::Change) && this.spec.live {
-                                this.run(cx)
+                                this.schedule_live_run(cx)
                             }
                         },
                     ));
@@ -205,6 +235,7 @@ impl ToolView {
             tx: None,
             log: vec![],
             open: false,
+            ws_seq: 0,
         });
         if let Some(w) = &ws {
             subs.push(cx.subscribe_in(
@@ -251,8 +282,10 @@ impl ToolView {
             dragging: false,
             side: false,
             has_opts: false,
-            body_w: Rc::new(Cell::new(0.)),
+            body_w: Rc::new(Cell::new(initial_body_w.max(0.))),
             opts_h: Rc::new(Cell::new(0.)),
+            ts_active: Cell::new(true),
+            ts_last_sec: 0,
             rt,
             _subs: subs,
         };
@@ -265,11 +298,19 @@ impl ToolView {
             me.run(cx);
         }
         if me.spec.id == "timestamp" {
+            me.ts_last_sec = chrono::Local::now().timestamp();
             cx.spawn(async move |this, cx| loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(1))
                     .await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this
+                    .update(cx, |v, cx| {
+                        if v.ts_active.replace(false) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             })
@@ -333,18 +374,65 @@ impl ToolView {
         a
     }
 
+    fn input_bytes(&self, cx: &gpui::App) -> usize {
+        self.texts
+            .values()
+            .map(|s| s.read(cx).value().len())
+            .sum::<usize>()
+            + self
+                .areas
+                .values()
+                .map(|s| s.read(cx).value().len())
+                .sum::<usize>()
+            + self
+                .tareas
+                .values()
+                .map(|s| s.read(cx).value().len())
+                .sum::<usize>()
+    }
+
+    fn schedule_live_run(&mut self, cx: &mut Context<Self>) {
+        if self.spec.interactive || !self.lookup_can_run(cx) {
+            return;
+        }
+        let bytes = self.input_bytes(cx);
+        if bytes <= LIVE_DEBOUNCE_BYTES && !self.spec.heavy {
+            self.run_now(false, cx);
+            return;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let run_bg = self.spec.heavy || bytes > LIVE_BG_BYTES;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(LIVE_DEBOUNCE_MS))
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.seq == seq {
+                    v.run_now(run_bg, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn run(&mut self, cx: &mut Context<Self>) {
+        let run_bg = self.spec.heavy || self.input_bytes(cx) > LIVE_BG_BYTES;
+        self.run_now(run_bg, cx);
+    }
+
+    fn run_now(&mut self, run_bg: bool, cx: &mut Context<Self>) {
         if self.spec.interactive || !self.lookup_can_run(cx) {
             return;
         }
         let args = self.args(cx);
         let id = self.spec.id.clone();
-        self.seq += 1;
+        self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
         self.notice = None;
         self.preview = None;
         self.pdf_note = None;
-        if self.spec.heavy {
+        if run_bg {
             if args.files.values().all(|v| v.is_empty())
                 && self
                     .spec
@@ -376,16 +464,32 @@ impl ToolView {
             })
             .detach();
         } else {
+            self.busy = false;
             let r = tools::run(&id, &args);
             self.apply(r, cx);
             cx.notify();
         }
     }
 
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if !self.busy {
+            return;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.busy = false;
+        self.flash_notice(t("ext.cancelled").into(), cx);
+        cx.notify();
+    }
+
     fn apply(&mut self, r: anyhow::Result<Output>, cx: &mut Context<Self>) {
         match r {
-            Ok(o) => {
+            Ok(mut o) => {
                 self.error = None;
+                if o.info.is_none() {
+                    if let Some((name, data)) = &o.file {
+                        o.info = Some(tools::fileinfo::inspect(name, data));
+                    }
+                }
                 match o.kind {
                     // 生成类：追加一批到历史，旧结果保留
                     OutKind::Rows => {
@@ -555,8 +659,16 @@ impl ToolView {
         if text.is_empty() {
             return;
         }
+        if self.spec.id == "ip_lookup" && id == "input" {
+            self.picks.insert("mine".into(), "false".into());
+        }
         self.set_field(id, text, window, cx);
-        if !self.spec.heavy || self.spec.id == "ip_lookup" || self.spec.id == "ip_latency" {
+        if !self.spec.heavy
+            || matches!(
+                self.spec.id.as_str(),
+                "ip_lookup" | "ip_latency" | "tls_cert" | "dns_lookup" | "http_probe"
+            )
+        {
             self.run(cx);
         } else {
             cx.notify();
@@ -609,24 +721,34 @@ impl ToolView {
         cx: &mut Context<Self>,
     ) {
         let hex_mode = self.picks.get("keymode").map(|s| s.as_str()) == Some("hex");
-        let alphabet: &[u8] = if hex_mode {
-            b"0123456789abcdef"
+        let s = if hex_mode {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut bytes = vec![0u8; len];
+            OsRng.fill_bytes(&mut bytes);
+            let mut out = String::with_capacity(len * 2);
+            for b in bytes {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
         } else {
-            b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+            const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+            let limit = (256 / ALPHABET.len()) * ALPHABET.len();
+            let mut out = String::with_capacity(len);
+            let mut buf = [0u8; 32];
+            while out.len() < len {
+                OsRng.fill_bytes(&mut buf);
+                for &b in &buf {
+                    if (b as usize) < limit {
+                        out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+                        if out.len() == len {
+                            break;
+                        }
+                    }
+                }
+            }
+            out
         };
-        let n = if hex_mode { len * 2 } else { len };
-        let mut seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x9e3779b97f4a7c15)
-            ^ (self.seq.wrapping_mul(0x517cc1b727220a95));
-        let mut s = String::with_capacity(n);
-        for _ in 0..n {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            s.push(alphabet[(seed as usize) % alphabet.len()] as char);
-        }
         self.set_field(id, s, window, cx);
         if self.spec.live {
             self.run(cx);
@@ -717,22 +839,32 @@ impl ToolView {
         } else {
             self.output_text()
         };
+        if text.is_empty() {
+            return;
+        }
         self.copy_text("all".into(), text, cx);
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
         let (name, bytes) = match &self.output.file {
             Some((n, b)) => (n.clone(), b.clone()),
-            None => (
-                format!("{}.txt", self.spec.id),
-                self.output_text().into_bytes(),
-            ),
+            None => {
+                let text = self.output_text();
+                if text.is_empty() {
+                    return;
+                }
+                (format!("{}.txt", self.spec.id), text.into_bytes())
+            }
         };
         let dir = dirs_home();
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else { return };
-            let r = std::fs::write(&path, bytes);
+            let path_bg = path.clone();
+            let r = cx
+                .background_executor()
+                .spawn(async move { std::fs::write(&path_bg, bytes) })
+                .await;
             let _ = this.update(cx, |v, cx| {
                 if r.is_ok() {
                     v.saved = Some(path.clone());
@@ -778,6 +910,36 @@ impl ToolView {
         self.run(cx);
     }
 
+    fn remove_file(&mut self, id: &str, idx: usize, cx: &mut Context<Self>) {
+        if let Some(list) = self.files.get_mut(id) {
+            if idx < list.len() {
+                list.remove(idx);
+            }
+            if list.is_empty() {
+                self.files.remove(id);
+            }
+        }
+        if self.spec.live {
+            self.run(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn move_file(&mut self, id: &str, idx: usize, delta: isize, cx: &mut Context<Self>) {
+        if let Some(list) = self.files.get_mut(id) {
+            let target = idx as isize + delta;
+            if target >= 0 && (target as usize) < list.len() {
+                list.swap(idx, target as usize);
+            }
+        }
+        if self.spec.live {
+            self.run(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn set_pick(&mut self, id: String, v: String, cx: &mut Context<Self>) {
         self.picks.insert(id, v);
         // 生成类改选项不自动再生成（否则每次改选项都会追加一批）
@@ -806,6 +968,7 @@ impl ToolView {
     fn ws_toggle(&mut self, cx: &mut Context<Self>) {
         let Some(w) = &mut self.ws else { return };
         if let Some(tx) = w.tx.take() {
+            w.ws_seq = w.ws_seq.wrapping_add(1);
             let _ = tx.send(None);
             w.open = false;
             cx.notify();
@@ -815,8 +978,11 @@ impl ToolView {
         if url.is_empty() {
             return;
         }
+        w.ws_seq = w.ws_seq.wrapping_add(1);
+        let seq = w.ws_seq;
         let (tx, rx) = tools::ws::connect(&self.rt, url);
         w.tx = Some(tx);
+        w.open = false;
         cx.notify();
         cx.spawn(async move |this, cx| {
             while let Ok(ev) = rx.recv_async().await {
@@ -826,8 +992,9 @@ impl ToolView {
                 );
                 let alive = this
                     .update(cx, |v, cx| {
-                        v.ws_event(ev);
-                        cx.notify();
+                        if v.ws_event(seq, ev) {
+                            cx.notify();
+                        }
                     })
                     .is_ok();
                 if done || !alive {
@@ -838,9 +1005,12 @@ impl ToolView {
         .detach();
     }
 
-    fn ws_event(&mut self, ev: tools::ws::WsEvent) {
+    fn ws_event(&mut self, seq: u64, ev: tools::ws::WsEvent) -> bool {
         use tools::ws::WsEvent as E;
-        let Some(w) = &mut self.ws else { return };
+        let Some(w) = &mut self.ws else { return false };
+        if w.ws_seq != seq {
+            return false;
+        }
         let now = chrono::Local::now().format("%H:%M:%S");
         let line = match ev {
             E::Open => {
@@ -861,9 +1031,11 @@ impl ToolView {
             }
         };
         w.log.push((false, line));
-        if w.log.len() > 2000 {
-            w.log.drain(..500);
+        if w.log.len() > WS_LOG_MAX {
+            let drop_n = w.log.len() - WS_LOG_MAX;
+            w.log.drain(..drop_n);
         }
+        true
     }
 
     fn ws_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -878,6 +1050,10 @@ impl ToolView {
             true,
             format!("{}  → {text}", chrono::Local::now().format("%H:%M:%S")),
         ));
+        if w.log.len() > WS_LOG_MAX {
+            let drop_n = w.log.len() - WS_LOG_MAX;
+            w.log.drain(..drop_n);
+        }
         w.msg.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
@@ -1034,7 +1210,7 @@ impl ToolView {
     /// 输出卡片的标题行：复制 / 保存 / 清空 / 发送到终端。
     fn out_head(&self, full: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let th = cur();
-        let small = |id: &'static str, ic: IconName, tip: &'static str| {
+        let small = |id: &'static str, ic: IconName, tip: &'static str, enabled: bool| {
             div()
                 .id(id)
                 .h(px(ui::H_COMPACT))
@@ -1043,10 +1219,12 @@ impl ToolView {
                 .flex()
                 .items_center()
                 .gap_1()
-                .cursor_pointer()
                 .text_size(px(ui::fs_small()))
                 .text_color(c(cur().subtext))
-                .hover(|s| s.bg(crate::theme::hover_bg()))
+                .when(enabled, |d| {
+                    d.cursor_pointer().hover(|s| s.bg(crate::theme::hover_bg()))
+                })
+                .when(!enabled, |d| d.opacity(0.4).cursor_default())
                 .child(icon(ic, ui::IC_XS, c(cur().overlay1)))
                 .child(tip)
         };
@@ -1063,14 +1241,40 @@ impl ToolView {
                 .inputs
                 .first()
                 .is_some_and(|f| f.kind == FieldKind::Multiline);
+        let has_text_out = if let Some(w) = &self.ws {
+            !w.log.is_empty()
+        } else {
+            !self.output_text().is_empty()
+        };
+        let can_copy = has_text_out;
+        let can_save = self.output.file.is_some() || has_text_out;
+        let can_term = self.ws.is_none() && !self.output_text().is_empty();
         ui::toolbar()
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(ui::fs_small()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(th.overlay1))
-                    .child(t("tools.ui_output")),
+                    .flex()
+                    .items_center()
+                    .gap(px(ui::SP_2))
+                    .child(
+                        div()
+                            .text_size(px(ui::fs_small()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(th.overlay1))
+                            .child(t("tools.ui_output")),
+                    )
+                    .when(plain, |d| {
+                        d.child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(ui::R_SM))
+                                .bg(crate::theme::hover_bg())
+                                .text_size(px(ui::fs_caption()))
+                                .text_color(c(th.overlay1))
+                                .child(tr("Read-only", "只读")),
+                        )
+                    }),
             )
             .when_some(stat, |d, (l, n)| {
                 d.child(
@@ -1091,50 +1295,82 @@ impl ToolView {
             .when(self.busy, |d| {
                 d.child(
                     div()
-                        .text_size(px(ui::fs_small()))
-                        .text_color(c(th.overlay1))
-                        .child(t("tools.ui_running")),
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(ui::spinning_icon(
+                            "tool-busy-spin",
+                            IconName::LoaderCircle,
+                            ui::IC_SM,
+                            c(th.accent),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(ui::fs_small()))
+                                .text_color(c(th.accent))
+                                .child(t("tools.ui_running")),
+                        ),
                 )
             })
             .child(
-                small("out-copy", IconName::Copy, t("tools.ui_copy"))
-                    .on_click(cx.listener(|this, _, _w, cx| this.copy(cx))),
+                small("out-copy", IconName::Copy, t("tools.ui_copy"), can_copy)
+                    .when(can_copy, |d| {
+                        d.on_click(cx.listener(|this, _, _w, cx| this.copy(cx)))
+                    }),
             )
             .when(full && can_swap, |d| {
                 d.child(
-                    small("out-swap", IconName::ArrowLeftRight, t("tools.ui_swap"))
-                        .on_click(cx.listener(|this, _, w, cx| this.swap(w, cx))),
+                    small(
+                        "out-swap",
+                        IconName::ArrowLeftRight,
+                        t("tools.ui_swap"),
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.swap(w, cx))),
                 )
             })
             .when(full, |d| {
                 d.child(
-                    small("out-save", IconName::Save, t("tools.ui_save"))
-                        .on_click(cx.listener(|this, _, _w, cx| this.save(cx))),
+                    small("out-save", IconName::Save, t("tools.ui_save"), can_save)
+                        .when(can_save, |d| {
+                            d.on_click(cx.listener(|this, _, _w, cx| this.save(cx)))
+                        }),
                 )
                 .child(
                     small(
                         "out-term",
                         IconName::SquareTerminal,
                         t("tools.ui_send_term"),
+                        can_term,
                     )
-                    .on_click(cx.listener(|this, _, _w, cx| {
-                        let s = this.output_text();
-                        if !s.is_empty() {
-                            cx.emit(ToolEvent::SendToTerminal(s));
-                        }
-                    })),
+                    .when(can_term, |d| {
+                        d.on_click(cx.listener(|this, _, _w, cx| {
+                            let s = this.output_text();
+                            if !s.is_empty() {
+                                cx.emit(ToolEvent::SendToTerminal(s));
+                            }
+                        }))
+                    }),
                 )
             })
             .when(self.ws.is_some(), |d| {
+                let can_clear = has_text_out;
                 d.child(
-                    small("out-clear", IconName::Eraser, t("tools.ui_clear"))
-                        .on_click(cx.listener(|this, _, _w, cx| this.clear_log(cx))),
+                    small("out-clear", IconName::Eraser, t("tools.ui_clear"), can_clear)
+                        .when(can_clear, |d| {
+                            d.on_click(cx.listener(|this, _, _w, cx| this.clear_log(cx)))
+                        }),
                 )
             })
             .when(self.ws.is_none() && !self.spec.inputs.is_empty(), |d| {
                 d.child(
-                    small("out-clear-in", IconName::Eraser, t("tools.ui_clear_input"))
-                        .on_click(cx.listener(|this, _, w, cx| this.clear_input(w, cx))),
+                    small(
+                        "out-clear-in",
+                        IconName::Eraser,
+                        t("tools.ui_clear_input"),
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.clear_input(w, cx))),
                 )
             })
             .when(
@@ -1145,6 +1381,7 @@ impl ToolView {
                             "out-clear-hist",
                             IconName::Trash,
                             t("tools.ui_clear_history"),
+                            true,
                         )
                         .on_click(cx.listener(|this, _, _w, cx| this.clear_history(cx))),
                     )
@@ -1293,8 +1530,14 @@ impl ToolView {
         let Some((name, data)) = &self.output.file else {
             return div().into_any_element();
         };
-        let fallback = tools::fileinfo::inspect(name, data);
-        let info = self.output.info.as_ref().unwrap_or(&fallback);
+        let fallback;
+        let info = match self.output.info.as_ref() {
+            Some(i) => i,
+            None => {
+                fallback = tools::fileinfo::inspect(name, data);
+                &fallback
+            }
+        };
         let mut parts = vec![human(info.size)];
         if let Some((w, h)) = info.dims {
             parts.push(tf("tools.file_dims", &[("w", &w), ("h", &h)]));
@@ -1484,7 +1727,7 @@ impl ToolView {
             sub_card_body()
                 .flex_1()
                 .min_h_0()
-                .child(Editor::new(&self.out_ed).h_full())
+                .child(Editor::new(&self.out_ed).h_full().readonly(true))
                 .into_any_element()
         } else {
             let src = self
@@ -1548,7 +1791,7 @@ impl ToolView {
                 sub_card_body()
                     .flex_1()
                     .min_h_0()
-                    .child(Editor::new(&self.out_ed).h_full())
+                    .child(Editor::new(&self.out_ed).h_full().readonly(true))
                     .into_any_element()
             }
         } else {
@@ -1648,12 +1891,43 @@ impl ToolView {
         spec.options.len() >= 5 || spec.options.iter().any(|f| f.kind == FieldKind::Color)
     }
 
-    /// 平铺间距只在位置选了平铺时出现。两个水印工具的字段都叫 `gap` / `pos`。
+    /// 根据当前模式决定某输入字段是否可见（例如日期计算在“加减”模式下隐藏日期 B）。
+    fn input_shown(&self, f: &tools::Field) -> bool {
+        if self.spec.id == "date_calc" && f.id == "b" {
+            return self.picks.get("mode").map(|s| s.as_str()) != Some("add");
+        }
+        true
+    }
+
+    /// 平铺间距只在位置选了平铺时出现；日期计算的“数量/单位”只在加减模式下出现。
     fn option_shown(&self, f: &tools::Field) -> bool {
         if f.id == "gap" {
             return self.picks.get("pos").map(|s| s.as_str()) == Some("tile");
         }
+        if self.spec.id == "date_calc" && matches!(f.id.as_str(), "n" | "unit") {
+            return self.picks.get("mode").map(|s| s.as_str()) == Some("add");
+        }
         true
+    }
+
+    /// 运行 / 取消主按钮：后台任务执行期间自动切换为可点击的“取消”按钮（递增 seq 丢弃旧结果）。
+    fn run_or_cancel_btn(
+        &self,
+        label: &'static str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.busy {
+            ui::button("tool-cancel", t("ui.cancel"), 2)
+                .on_click(cx.listener(|this, _, _w, cx| this.cancel(cx)))
+                .into_any_element()
+        } else if enabled {
+            ui::button("tool-run", label, 1)
+                .on_click(cx.listener(|this, _, _w, cx| this.run(cx)))
+                .into_any_element()
+        } else {
+            ui::button_disabled("tool-run", label, 1).into_any_element()
+        }
     }
 
     /// 紧凑内联选项控件（用于顶部工具栏、生成器工作台、查询栏）：标签与控件同行，不强撑 100% 宽。
@@ -1673,8 +1947,8 @@ impl ToolView {
                     .gap(px(ui::SP_2))
                     .flex_shrink_0()
                     .when(!f.label.is_empty(), |d| d.child(Self::field_label(&f.label)))
-                    .child(ui::segmented(
-                        intern(&format!("opt-{}", f.id)),
+                    .child(segmented_ss(
+                        SharedString::from(format!("opt-{}", f.id)),
                         &f.choices,
                         &cur_v,
                         move |v, w, cx| {
@@ -1729,8 +2003,8 @@ impl ToolView {
                     .flex_col()
                     .gap_1()
                     .child(Self::field_label(&f.label))
-                    .child(ui::segmented(
-                        intern(&format!("opt-{}", f.id)),
+                    .child(segmented_ss(
+                        SharedString::from(format!("opt-{}", f.id)),
                         &f.choices,
                         &cur_v,
                         move |v, w, cx| {
@@ -1819,6 +2093,30 @@ impl ToolView {
         }
         if tools::has_history(&self.spec.id) {
             out = out.child(self.render_history(cx));
+        } else if self.busy && !self.has_result() && self.error.is_none() {
+            let th = cur();
+            out = out.child(
+                div()
+                    .flex_1()
+                    .min_h(px(lay::fit_min_h()))
+                    .p(px(SUB_PAD))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(ui::SP_2))
+                    .child(ui::spinning_icon(
+                        "tool-out-spin",
+                        IconName::LoaderCircle,
+                        ui::IC_MD,
+                        c(th.accent),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(ui::fs_body()))
+                            .text_color(c(th.subtext))
+                            .child(t("tools.ui_running")),
+                    ),
+            );
         } else if self.output.file.is_some() {
             out = out.child(self.render_file(out_fill, cx));
         } else if self.spec.id == "md_html" && !self.output.text.is_empty() {
@@ -1854,7 +2152,7 @@ impl ToolView {
             out = out.child(
                 sub_card_body()
                     .min_h(px(lay::OUT_EDITOR_MIN_H))
-                    .child(Editor::new(&self.out_ed).h_full()),
+                    .child(Editor::new(&self.out_ed).h_full().readonly(true)),
             );
         }
         if out_fill {
@@ -1941,7 +2239,7 @@ impl ToolView {
             ),
             (
                 t("ux.rx_tag"),
-                r"<([a-zA-Z][a-zA-Z0-9]*)\b[^>]*>(.*?)</\1>",
+                r"<([a-zA-Z][a-zA-Z0-9]*)\b[^>]*>[^<]*</[a-zA-Z][a-zA-Z0-9]*>",
                 "<div class=\"card\">Hello</div> <span>World</span>",
             ),
             (
@@ -2138,8 +2436,20 @@ impl ToolView {
     /// 时间戳专属工作台：实时跳动的「当前时间」英雄横幅（秒/毫秒一键复制或填入）+ 偏移快捷按钮 + 多时区结果。
     fn render_timestamp_workbench(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let th = cur();
+        self.ts_active.set(true);
         let now = chrono::Local::now();
         let now_s = now.timestamp();
+        let empty_in = self
+            .texts
+            .get("input")
+            .is_some_and(|e| e.read(cx).value().trim().is_empty());
+        if empty_in && self.ts_last_sec != now_s {
+            self.ts_last_sec = now_s;
+            if let Ok(o) = tools::run("timestamp", &Args::default()) {
+                self.output = o;
+                self.error = None;
+            }
+        }
         let now_ms = now.timestamp_millis();
         let now_iso = now.format("%Y-%m-%d %H:%M:%S").to_string();
         let s_str = now_s.to_string();
@@ -2276,7 +2586,7 @@ impl ToolView {
                             .on_click(cx.listener(|this, _, w, cx| this.clear_input(w, cx))),
                     ),
             );
-        let show_out = self.has_result() || self.error.is_some();
+        let show_out = self.has_result() || self.error.is_some() || self.busy;
         div()
             .flex_1()
             .min_h_0()
@@ -2413,7 +2723,7 @@ impl ToolView {
                     ),
             )
             .child(fields_bar);
-        let show_out = self.has_result() || self.error.is_some();
+        let show_out = self.has_result() || self.error.is_some() || self.busy;
         div()
             .flex_1()
             .min_h_0()
@@ -2553,7 +2863,7 @@ impl ToolView {
                     ),
             );
         }
-        let show_out = self.has_result() || self.error.is_some();
+        let show_out = self.has_result() || self.error.is_some() || self.busy;
         div()
             .flex_1()
             .min_h_0()
@@ -2625,7 +2935,7 @@ impl ToolView {
                     )),
             )
             .child(unit_pills);
-        let show_out = self.has_result() || self.error.is_some();
+        let show_out = self.has_result() || self.error.is_some() || self.busy;
         div()
             .flex_1()
             .min_h_0()
@@ -2672,7 +2982,7 @@ impl ToolView {
                 .gap(px(ui::SP_2))
                 .child(presets)
                 .child(grid);
-            let show_out = self.has_result() || self.error.is_some();
+            let show_out = self.has_result() || self.error.is_some() || self.busy;
             return div()
                 .flex_1()
                 .min_h_0()
@@ -2750,18 +3060,15 @@ impl ToolView {
                                 .on_click(cx.listener(|this, _, _w, cx| this.copy(cx))),
                         )
                     })
-                    .child(
-                        ui::button(
-                            "tool-run",
-                            if id == "ifaces" {
-                                t("tools.ui_refresh")
-                            } else {
-                                t("ux.generate")
-                            },
-                            1,
-                        )
-                        .on_click(cx.listener(|this, _, _w, cx| this.run(cx))),
-                    ),
+                    .child(self.run_or_cancel_btn(
+                        if id == "ifaces" {
+                            t("tools.ui_refresh")
+                        } else {
+                            t("ux.generate")
+                        },
+                        true,
+                        cx,
+                    )),
             );
         let out_fill = self.out_fill();
         div()
@@ -2775,15 +3082,21 @@ impl ToolView {
             .into_any_element()
     }
 
-    /// 单行查询栏工具（IP 查询、TCP 延迟、CIDR、IP 转换、进制转换、身份证校验、金额大写）：合一搜索栏 + 预设胶囊。
+    /// 单行查询栏工具（IP 查询、TCP 延迟、TLS 证书、DNS 查询、HTTP 拨测、CIDR、IP 转换、进制转换、JWT、Chmod、身份证校验、金额大写）：合一搜索栏 + 预设胶囊。
     fn render_omnibox_workbench(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let me = cx.entity().downgrade();
         let id = self.spec.id.clone();
         let mine = self.lookup_mine();
         let can_run = self.lookup_can_run(cx);
         let mut opts_inline = div().flex().items_center().flex_wrap().gap(px(ui::SP_2));
+        let mut has_inline_opts = false;
         for f in self.spec.options.clone() {
+            // ip_lookup 已在预设栏提供「查本机 IP」胶囊，避免再重复渲染一个「查本机」开关
+            if id == "ip_lookup" && f.id == "mine" {
+                continue;
+            }
             if self.option_shown(&f) {
+                has_inline_opts = true;
                 opts_inline = opts_inline.child(self.inline_option_el(&f, &me, cx));
             }
         }
@@ -2794,8 +3107,8 @@ impl ToolView {
                 has_presets = true;
                 presets = presets.child(
                     ui::chip("ip-mine-chip", t("tools.net_run_mine"), mine).on_click(cx.listener(
-                        |this, _, w, cx| {
-                            this.set_pick_in("mine".into(), "true".into(), w, cx);
+                        |this, _, _w, cx| {
+                            this.picks.insert("mine".into(), "true".into());
                             this.run(cx);
                         },
                     )),
@@ -2830,6 +3143,94 @@ impl ToolView {
                         }),
                     ));
                 }
+            }
+            "tls_cert" => {
+                has_presets = true;
+                for (i, (lbl, host, port)) in [
+                    ("github.com", "github.com", "443"),
+                    ("cloudflare.com", "cloudflare.com", "443"),
+                    ("example.com", "example.com", "443"),
+                    ("expired.badssl.com", "expired.badssl.com", "443"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    presets = presets.child(ui::chip(("tls-pre", i), lbl, false).on_click(
+                        cx.listener(move |this, _, w, cx| {
+                            this.set_field("input", host.into(), w, cx);
+                            this.set_field("port", port.into(), w, cx);
+                            this.run(cx);
+                        }),
+                    ));
+                }
+            }
+            "dns_lookup" => {
+                has_presets = true;
+                for (i, (lbl, domain, qtype)) in [
+                    ("github.com · A", "github.com", "A"),
+                    ("cloudflare.com · AAAA", "cloudflare.com", "AAAA"),
+                    ("google.com · MX", "google.com", "MX"),
+                    ("example.com · TXT", "example.com", "TXT"),
+                    ("1.1.1.1 · PTR", "1.1.1.1", "PTR"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    presets = presets.child(ui::chip(("dns-pre", i), lbl, false).on_click(
+                        cx.listener(move |this, _, w, cx| {
+                            this.set_field("input", domain.into(), w, cx);
+                            this.picks.insert("qtype".into(), qtype.into());
+                            this.run(cx);
+                        }),
+                    ));
+                }
+            }
+            "http_probe" => {
+                has_presets = true;
+                for (i, target) in [
+                    "https://example.com",
+                    "https://github.com",
+                    "https://cloudflare.com",
+                    "1.1.1.1:443",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let s = target.to_string();
+                    presets = presets.child(ui::chip(("http-pre", i), target, false).on_click(
+                        cx.listener(move |this, _, w, cx| {
+                            this.set_field("input", s.clone(), w, cx);
+                            this.run(cx);
+                        }),
+                    ));
+                }
+            }
+            "chmod" => {
+                has_presets = true;
+                for (i, perm) in ["755", "644", "600", "700", "777", "rwxr-xr-x"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let s = perm.to_string();
+                    presets = presets.child(ui::chip(("chmod-pre", i), perm, false).on_click(
+                        cx.listener(move |this, _, w, cx| {
+                            this.set_field("input", s.clone(), w, cx);
+                            this.run(cx);
+                        }),
+                    ));
+                }
+            }
+            "jwt" => {
+                has_presets = true;
+                const SAMPLE_JWT: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzaGVsbGF4Iiwicm9sZSI6ImFkbWluIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjIwMDAwMDAwMDB9.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+                presets = presets.child(
+                    ui::chip("jwt-pre-0", tr("Sample JWT", "示例 JWT"), false).on_click(
+                        cx.listener(|this, _, w, cx| {
+                            this.set_field("input", SAMPLE_JWT.into(), w, cx);
+                            this.run(cx);
+                        }),
+                    ),
+                );
             }
             "cidr" => {
                 has_presets = true;
@@ -2920,14 +3321,9 @@ impl ToolView {
                         Self::action_pill("omni-clear", IconName::Eraser, t("tools.ui_clear"))
                             .on_click(cx.listener(|this, _, w, cx| this.clear_input(w, cx))),
                     )
-                    .when(!self.spec.options.is_empty(), |d| d.child(opts_inline))
+                    .when(has_inline_opts, |d| d.child(opts_inline))
                     .when(!self.spec.live, |d| {
-                        d.child(if can_run {
-                            ui::button("tool-run", run_label, 1)
-                                .on_click(cx.listener(|this, _, _w, cx| this.run(cx)))
-                        } else {
-                            ui::button_disabled("tool-run", run_label, 1)
-                        })
+                        d.child(self.run_or_cancel_btn(run_label, can_run, cx))
                     }),
             )
             .when(has_presets, |d| d.child(presets));
@@ -2958,13 +3354,22 @@ impl ToolView {
             t("tools.o_encrypt")
         };
         let mode_val = self.picks.get("mode").cloned().unwrap_or_default();
-        let show_iv = self.texts.contains_key("iv") && mode_val != "ecb";
+        let keymode_val = self
+            .picks
+            .get("keymode")
+            .map(|s| s.as_str())
+            .unwrap_or("pass");
+        let show_iv = self.texts.contains_key("iv") && mode_val != "ecb" && keymode_val != "pass";
         let key_len = match self.spec.id.as_str() {
             "des" if self.picks.get("algo").map(|s| s.as_str()) == Some("des") => 8,
             "des" => 24,
             _ => 16,
         };
-        let iv_len = if self.spec.id == "des" { 8 } else { 16 };
+        let iv_len = if matches!(self.spec.id.as_str(), "des" | "rabbit") {
+            8
+        } else {
+            16
+        };
         let key_row = div()
             .flex()
             .items_end()
@@ -3010,7 +3415,7 @@ impl ToolView {
                                     Self::action_pill(
                                         "cip-rnd-iv",
                                         IconName::Dices,
-                                        t("ux.gen_key"),
+                                        tr("Random IV", "随机 IV"),
                                     )
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         this.gen_random_field("iv", iv_len, w, cx);
@@ -3042,10 +3447,7 @@ impl ToolView {
                                 .on_click(cx.listener(|this, _, w, cx| this.swap(w, cx))),
                         )
                     })
-                    .child(
-                        ui::button("tool-run", cta_label, 1)
-                            .on_click(cx.listener(|this, _, _w, cx| this.run(cx))),
-                    ),
+                    .child(self.run_or_cancel_btn(cta_label, true, cx)),
             )
             .child(key_row);
         let stat = self
@@ -3172,7 +3574,6 @@ fn tool_sample(id: &str, mode: &str, dir: &str) -> Option<&'static str> {
     })
 }
 
-/// 选项控件需要 `&'static str` 作为元素 id 前缀：按字段 id 驻留一次（数量有限）。
 /// 水印等选项用的预设色。id 与提示都是 `#rrggbb`，扩展包按这个字符串解析。
 fn mark_colors() -> Vec<(String, gpui::Hsla, String)> {
     const HEX: &[&str] = &[
@@ -3193,16 +3594,58 @@ fn mark_colors() -> Vec<(String, gpui::Hsla, String)> {
         .collect()
 }
 
-fn intern(s: &str) -> &'static str {
-    use std::sync::{Mutex, OnceLock};
-    static SET: OnceLock<Mutex<std::collections::HashSet<&'static str>>> = OnceLock::new();
-    let mut set = SET.get_or_init(Default::default).lock().unwrap();
-    if let Some(v) = set.get(s) {
-        return v;
+/// 与 `ui::segmented` 样式完全一致，但接受 `SharedString` 元素 id，避免 `Box::leak` 驻留。
+fn segmented_ss(
+    base: SharedString,
+    options: &[(String, String)],
+    selected: &str,
+    on: impl Fn(String, &mut Window, &mut gpui::App) + 'static + Clone,
+) -> impl IntoElement {
+    let th = cur();
+    let mut row = div()
+        .max_w_full()
+        .flex_wrap()
+        .flex()
+        .items_center()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(ui::R_MD))
+        .bg(crate::theme::sub_bg())
+        .border_1()
+        .border_color(crate::theme::divider());
+    for (i, (val, label)) in options.iter().enumerate() {
+        let active = val == selected;
+        let v = val.clone();
+        let on = on.clone();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("{base}-{i}")))
+                .h(px(ui::H_COMPACT))
+                .px(px(10.))
+                .rounded(px(ui::R_SM))
+                .border_1()
+                .border_color(if active {
+                    crate::theme::control_border()
+                } else {
+                    gpui::transparent_black()
+                })
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .text_size(px(ui::fs_small()))
+                .when(active, |d| {
+                    d.bg(crate::theme::elevated_surface())
+                        .shadow(crate::theme::control_shadow())
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .text_color(if active { c(th.text) } else { c(th.subtext) })
+                .hover(|s| s.text_color(c(cur().text)))
+                .on_click(move |_, w, cx| on(v.clone(), w, cx))
+                .child(label.clone()),
+        );
     }
-    let v: &'static str = Box::leak(s.to_string().into_boxed_str());
-    set.insert(v);
-    v
+    row
 }
 
 fn dirs_home() -> PathBuf {
@@ -3290,8 +3733,12 @@ impl Render for ToolView {
             "color" => Some(self.render_color_workbench(cx)),
             "units" => Some(self.render_units_workbench(cx)),
             "aes" | "des" | "rc4" | "rabbit" => Some(self.render_cipher_workbench(cx)),
-            "ip_lookup" | "ip_latency" | "cidr" | "ip_convert" | "radix" | "id_card"
-            | "en_amount" | "rmb" => Some(self.render_omnibox_workbench(cx)),
+            "ip_lookup" | "ip_latency" | "tls_cert" | "dns_lookup" | "http_probe" | "cidr"
+            | "ip_convert" | "radix" | "id_card" | "en_amount" | "rmb" | "jwt" | "chmod"
+                if self.texts.contains_key("input") =>
+            {
+                Some(self.render_omnibox_workbench(cx))
+            }
             _ if self.spec.inputs.is_empty() && self.spec.pack.is_empty() => {
                 Some(self.render_generator_workbench(cx))
             }
@@ -3300,6 +3747,13 @@ impl Render for ToolView {
         if let Some(custom) = bespoke {
             return content_card("tool-card")
                 .p(px(CARD_PAD))
+                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                    let k = &ev.keystroke;
+                    if k.key == "enter" && (k.modifiers.control || k.modifiers.platform) {
+                        this.run(cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(head)
                 .child(
                     div()
@@ -3317,7 +3771,14 @@ impl Render for ToolView {
         }
 
         let me = cx.entity().downgrade();
-        let sizes: Vec<InSize> = self.spec.inputs.iter().map(|f| f.size()).collect();
+        let shown_inputs: Vec<_> = self
+            .spec
+            .inputs
+            .clone()
+            .into_iter()
+            .filter(|f| self.input_shown(f))
+            .collect();
+        let sizes: Vec<InSize> = shown_inputs.iter().map(|f| f.size()).collect();
         let in_fill = sizes.contains(&InSize::Fill);
         let has_inputs = !sizes.is_empty();
         let shown: Vec<_> = self
@@ -3330,7 +3791,7 @@ impl Render for ToolView {
         // 实时工具没有选项时不画冗余的中间「刷新」卡片；非实时工具或有选项的工具显示紧凑工具条
         let has_opts = !shown.is_empty() || !self.spec.live;
         let out_fill = in_fill || self.out_fill();
-        let show_out = out_fill || self.has_result() || self.error.is_some();
+        let show_out = out_fill || self.has_result() || self.error.is_some() || self.busy;
         let both = in_fill && out_fill;
         let side = both && lay::side_by_side(self.body_w.get());
         self.side = side;
@@ -3341,17 +3802,15 @@ impl Render for ToolView {
         let has_sample =
             tool_sample(&self.spec.id, mode_s, dir_s).is_some() || self.spec.id == "hmac";
         let multi_line_horizontal = !in_fill
-            && self.spec.inputs.len() == 2
-            && self
-                .spec
-                .inputs
+            && shown_inputs.len() == 2
+            && shown_inputs
                 .iter()
                 .all(|f| matches!(f.size(), InSize::Line));
 
         // 输入卡片
         let mut input = sub_card().p(px(SUB_PAD)).flex().flex_col().gap_2();
         let mut line_pair = div().flex().items_end().flex_wrap().gap(px(ui::SP_3));
-        for (idx, f) in self.spec.inputs.clone().into_iter().enumerate() {
+        for (idx, f) in shown_inputs.into_iter().enumerate() {
             let fid = f.id.clone();
             let fid_paste = fid.clone();
             let fid_today = fid.clone();
@@ -3456,53 +3915,138 @@ impl Render for ToolView {
                 InSize::Zone => {
                     let id = f.id.clone();
                     let multiple = f.kind == FieldKind::Files;
-                    let names: Vec<String> = self
-                        .files
-                        .get(&f.id)
-                        .map(|v| v.iter().map(|p| p.display().to_string()).collect())
-                        .unwrap_or_default();
+                    let paths: Vec<PathBuf> = self.files.get(&f.id).cloned().unwrap_or_default();
                     let id2 = id.clone();
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("drop-{id}")))
-                            .min_h(px(lay::FILE_ZONE_MIN_H))
+                    let id3 = id.clone();
+                    let zone = div()
+                        .id(SharedString::from(format!("drop-{id}")))
+                        .min_h(px(lay::FILE_ZONE_MIN_H))
+                        .p_3()
+                        .rounded(px(ui::R_MD))
+                        .border_1()
+                        .border_dashed()
+                        .border_color(crate::theme::divider())
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(crate::theme::hover_bg()))
+                        .drag_over::<ExternalPaths>(|st, _, _, _| {
+                            st.border_color(c(cur().accent))
+                        })
+                        .on_drop(cx.listener(move |v, ps: &ExternalPaths, _, cx| {
+                            v.set_files(id2.clone(), ps.paths().to_vec(), cx)
+                        }))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.pick_files(id.clone(), multiple, cx)
+                        }))
+                        .child(icon(IconName::FileUp, ui::IC_LG, c(th.overlay1)))
+                        .child(
+                            div()
+                                .text_size(px(ui::fs_small()))
+                                .text_color(c(th.subtext))
+                                .child(t("tools.ui_drop_hint")),
+                        );
+                    row = row.child(zone);
+                    if !paths.is_empty() {
+                        let total = paths.len();
+                        let mut flist = div()
+                            .id(SharedString::from(format!("flist-{id3}")))
                             .max_h(px(lay::FILE_ZONE_MAX_H))
                             .overflow_y_scroll()
-                            .p_3()
-                            .rounded(px(ui::R_MD))
-                            .border_1()
-                            .border_dashed()
-                            .border_color(crate::theme::divider())
                             .flex()
                             .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap_1()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(crate::theme::hover_bg()))
-                            .drag_over::<ExternalPaths>(|st, _, _, _| {
-                                st.border_color(c(cur().accent))
-                            })
-                            .on_drop(cx.listener(move |v, ps: &ExternalPaths, _, cx| {
-                                v.set_files(id2.clone(), ps.paths().to_vec(), cx)
-                            }))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.pick_files(id.clone(), multiple, cx)
-                            }))
-                            .child(icon(IconName::FileUp, ui::IC_LG, c(th.overlay1)))
-                            .child(
+                            .gap(px(ui::SP_1));
+                        for (fi, p) in paths.into_iter().enumerate() {
+                            let full = p.display().to_string();
+                            let short = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| full.clone());
+                            let fid_up = id3.clone();
+                            let fid_dn = id3.clone();
+                            let fid_rm = id3.clone();
+                            flist = flist.child(
                                 div()
-                                    .text_size(px(ui::fs_small()))
-                                    .text_color(c(th.subtext))
-                                    .child(t("tools.ui_drop_hint")),
-                            )
-                            .children(names.into_iter().map(|n| {
-                                div()
-                                    .text_size(px(ui::fs_small()))
-                                    .text_color(c(th.text))
-                                    .child(n)
-                            })),
-                    );
+                                    .id(SharedString::from(format!("fitem-{id3}-{fi}")))
+                                    .h(px(ui::H_COMPACT + 4.))
+                                    .px(px(ui::ROW_PX))
+                                    .rounded(px(ui::R_SM))
+                                    .bg(crate::theme::sub_bg())
+                                    .border_1()
+                                    .border_color(crate::theme::divider())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(ui::SP_1))
+                                    .tooltip(ui::tip(full))
+                                    .when(multiple, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(ui::fs_caption()))
+                                                .text_color(c(th.overlay1))
+                                                .child(format!("{}.", fi + 1)),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .text_size(px(ui::fs_small()))
+                                            .text_color(c(th.text))
+                                            .child(short),
+                                    )
+                                    .when(multiple && total > 1 && fi > 0, |d| {
+                                        d.child(
+                                            ui::icon_button(
+                                                SharedString::from(format!("fup-{id3}-{fi}")),
+                                                IconName::ChevronUp,
+                                                ui::IconBtn::Sm,
+                                                tr("Move up", "上移"),
+                                            )
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                cx.stop_propagation();
+                                                v.move_file(&fid_up, fi, -1, cx);
+                                            })),
+                                        )
+                                    })
+                                    .when(multiple && total > 1 && fi + 1 < total, |d| {
+                                        d.child(
+                                            ui::icon_button(
+                                                SharedString::from(format!("fdn-{id3}-{fi}")),
+                                                IconName::ChevronDown,
+                                                ui::IconBtn::Sm,
+                                                tr("Move down", "下移"),
+                                            )
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                cx.stop_propagation();
+                                                v.move_file(&fid_dn, fi, 1, cx);
+                                            })),
+                                        )
+                                    })
+                                    .child(
+                                        ui::icon_button_state(
+                                            SharedString::from(format!("frm-{id3}-{fi}")),
+                                            IconName::X,
+                                            ui::IconBtn::Sm,
+                                            tr("Remove file", "移除文件"),
+                                            false,
+                                            true,
+                                        )
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            cx.stop_propagation();
+                                            v.remove_file(&fid_rm, fi, cx);
+                                        })),
+                                    ),
+                            );
+                        }
+                        row = row.child(flist);
+                    }
                 }
             }
             if multi_line_horizontal {
@@ -3545,8 +4089,7 @@ impl Render for ToolView {
             });
         }
         let show_run_btn = !self.spec.live;
-        let run_btn = ui::button("tool-run", t("tools.ui_run"), 1)
-            .on_click(cx.listener(|this, _, _w, cx| this.run(cx)));
+        let run_btn = self.run_or_cancel_btn(t("tools.ui_run"), true, cx);
         let opts_h = self.opts_h.clone();
         let opts_card = if stack {
             sub_card()
@@ -3665,8 +4208,35 @@ impl Render for ToolView {
         };
         content_card("tool-card")
             .p(px(CARD_PAD))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                let k = &ev.keystroke;
+                if k.key == "enter" && (k.modifiers.control || k.modifiers.platform) {
+                    this.run(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(head)
             .child(body.child(probe))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ssh_term_proto::tools::{self, Args};
+
+    #[test]
+    fn regex_html_tag_preset_compiles_and_matches() {
+        let mut a = Args::default();
+        a.set(
+            "pattern",
+            r"<([a-zA-Z][a-zA-Z0-9]*)\b[^>]*>[^<]*</[a-zA-Z][a-zA-Z0-9]*>",
+        );
+        a.set(
+            "input",
+            "<div class=\"card\">Hello</div> <span>World</span>",
+        );
+        let out = tools::run("regex", &a).expect("HTML tag preset must be valid Rust regex");
+        assert!(out.rows.len() >= 2, "expected matches for both HTML tags");
     }
 }

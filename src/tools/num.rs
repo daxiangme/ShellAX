@@ -111,8 +111,12 @@ fn norm_unit(u: &str) -> String {
         "c" | "℃" | "°c" => "°C".into(),
         "f" | "℉" | "°f" => "°F".into(),
         "k" if u == "K" || u == "k" => "K".into(),
+        "mm2" => "mm²".into(),
+        "cm2" => "cm²".into(),
         "m2" => "m²".into(),
         "km2" => "km²".into(),
+        "in2" => "in²".into(),
+        "ft2" => "ft²".into(),
         "m3" => "m³".into(),
         "cm3" => "cm³".into(),
         _ => u.into(),
@@ -310,9 +314,22 @@ pub fn en_amount(s: &str, currency: &str) -> Result<String> {
 pub fn en_amount_rows(s: &str, currency: &str) -> Result<Vec<Row>> {
     let (neg, int, cents) = parse_money(s)?;
     let (major, minor) = match currency {
-        "USD" => ("Dollars", "Cents"),
-        "EUR" => ("Euros", "Cents"),
-        "HKD" => ("Hong Kong Dollars", "Cents"),
+        "USD" => (
+            if int == 1 { "Dollar" } else { "Dollars" },
+            if cents == 1 { "Cent" } else { "Cents" },
+        ),
+        "EUR" => (
+            if int == 1 { "Euro" } else { "Euros" },
+            if cents == 1 { "Cent" } else { "Cents" },
+        ),
+        "HKD" => (
+            if int == 1 {
+                "Hong Kong Dollar"
+            } else {
+                "Hong Kong Dollars"
+            },
+            if cents == 1 { "Cent" } else { "Cents" },
+        ),
         "RMB" => ("Yuan", "Fen"),
         _ => ("", ""),
     };
@@ -330,9 +347,11 @@ pub fn en_amount_rows(s: &str, currency: &str) -> Result<Vec<Row>> {
         w
     };
     let words = if neg { format!("Minus {words}") } else { words };
+    let neg_pfx = if neg { "MINUS " } else { "" };
     let check = format!(
-        "{} {} AND {:02}/100",
+        "{} {}{} AND {:02}/100",
         if currency.is_empty() { "" } else { currency },
+        neg_pfx,
         en_words(int).to_uppercase(),
         cents
     )
@@ -349,7 +368,7 @@ pub fn en_amount_rows(s: &str, currency: &str) -> Result<Vec<Row>> {
 pub fn rmb(s: &str) -> Result<String> {
     const D: [&str; 10] = ["零", "壹", "贰", "叁", "肆", "伍", "陆", "柒", "捌", "玖"];
     const U: [&str; 4] = ["", "拾", "佰", "仟"];
-    const G: [&str; 4] = ["", "万", "亿", "万"];
+    const G: [&str; 5] = ["", "万", "亿", "万", "亿"];
     let (neg, int, cents) = parse_money(s)?;
     let mut out = String::new();
     if int > 0 {
@@ -372,7 +391,7 @@ pub fn rmb(s: &str) -> Result<String> {
             }
             if pos % 4 == 0 {
                 if group_has || pos == 8 && n > 9 {
-                    out.push_str(G[(pos / 4) % 4]);
+                    out.push_str(G[(pos / 4).min(G.len() - 1)]);
                 }
                 group_has = false;
             }
@@ -467,23 +486,35 @@ pub fn loan_rows(a: &Args) -> Result<Vec<Row>> {
         let first = base + p * rate;
         let last = base + base * rate;
         let interest = p * rate * (n + 1.) / 2.;
+        let total = p + interest;
+        if !first.is_finite() || !last.is_finite() || !interest.is_finite() || !total.is_finite() {
+            bail!(t("tools.err_range"));
+        }
         return Ok(vec![
             Row::kv(t("tools.l_first"), money(first)).primary(),
             Row::kv(t("tools.l_last"), money(last)),
             Row::kv(t("tools.l_decrease"), money(base * rate)),
             Row::kv(t("tools.l_interest"), money(interest)),
-            Row::kv(t("tools.l_total"), money(p + interest)),
+            Row::kv(t("tools.l_total"), money(total)),
         ]);
     }
     let m = if rate == 0. {
         p / n
     } else {
-        p * rate * (1. + rate).powf(n) / ((1. + rate).powf(n) - 1.)
+        let denom = 1. - (1. + rate).powf(-n);
+        if denom == 0. || !denom.is_finite() {
+            bail!(t("tools.err_range"));
+        }
+        p * rate / denom
     };
     let total = m * n;
+    let interest = total - p;
+    if !m.is_finite() || !total.is_finite() || !interest.is_finite() {
+        bail!(t("tools.err_range"));
+    }
     Ok(vec![
         Row::kv(t("tools.l_monthly"), money(m)).primary(),
-        Row::kv(t("tools.l_interest"), money(total - p)),
+        Row::kv(t("tools.l_interest"), money(interest)),
         Row::kv(t("tools.l_total"), money(total)),
         Row::kv(t("tools.l_months"), n.to_string()),
     ])
@@ -540,5 +571,41 @@ mod tests {
         assert!(loan(&a).unwrap().contains("8606.64"));
         a.set("method", "linear");
         assert!(loan(&a).unwrap().contains("8833.33"));
+    }
+
+    #[test]
+    fn en_amount_singular_neg_rmb_17_loan_overflow_and_area_units() {
+        let s1 = en_amount("1.01", "USD").unwrap();
+        assert!(s1.starts_with("One Dollar and One Cent\n"), "{s1}");
+
+        let neg = en_amount("-1.01", "USD").unwrap();
+        assert!(neg.contains("Minus One Dollar and One Cent"), "{neg}");
+        assert!(neg.contains("USD MINUS ONE AND 01/100"), "{neg}");
+
+        // 16 nines + .999 rounds to 10^16 (17 digits) without dropping unit
+        assert_eq!(rmb("9999999999999999.999").unwrap(), "壹亿亿元整");
+
+        // Huge rate/years must not produce NaN
+        let mut a = Args::default();
+        a.set("principal", "100000")
+            .set("rate", "500")
+            .set("years", "500")
+            .set("method", "annuity");
+        let l = loan(&a).unwrap();
+        assert!(!l.contains("NaN") && !l.contains("inf"), "{l}");
+
+        // Area unit shortcuts cm2, mm2, ft2
+        assert!(convert("area", 10000., "cm2")
+            .unwrap()
+            .iter()
+            .any(|(u, v)| u == "m²" && (*v - 1.0).abs() < 1e-9));
+        assert!(convert("area", 1_000_000., "mm2")
+            .unwrap()
+            .iter()
+            .any(|(u, v)| u == "m²" && (*v - 1.0).abs() < 1e-9));
+        assert!(convert("area", 1., "ft2")
+            .unwrap()
+            .iter()
+            .any(|(u, v)| u == "m²" && (*v - 0.09290304).abs() < 1e-9));
     }
 }

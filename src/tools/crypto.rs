@@ -2,6 +2,7 @@
 //! （"Salted__" + 8 字节盐，EVP_BytesToKey 派生密钥与 IV）。
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Result};
 use base64::Engine;
@@ -195,11 +196,11 @@ fn pad(mut d: Vec<u8>, bs: usize, how: &str) -> Vec<u8> {
     }
     d
 }
-fn unpad(mut d: Vec<u8>, how: &str) -> Result<Vec<u8>> {
+fn unpad(mut d: Vec<u8>, bs: usize, how: &str) -> Result<Vec<u8>> {
     match how {
         "pkcs7" => {
             let n = *d.last().ok_or_else(|| anyhow!(t("tools.err_decrypt")))? as usize;
-            if n == 0 || n > 16 || n > d.len() || !d[d.len() - n..].iter().all(|&b| b as usize == n)
+            if n == 0 || n > bs || n > d.len() || !d[d.len() - n..].iter().all(|&b| b as usize == n)
             {
                 bail!(t("tools.err_decrypt"));
             }
@@ -322,11 +323,9 @@ pub fn cipher(algo: &str, a: &Args) -> Result<String> {
     } else {
         "stream"
     };
-    let padding = if matches!(algo, "rc4" | "rabbit") {
-        "none"
-    } else {
-        a.get("pad")
-    };
+    let is_stream =
+        matches!(algo, "rc4" | "rabbit") || (algo == "aes" && !matches!(mode, "ecb" | "cbc"));
+    let padding = if is_stream { "none" } else { a.get("pad") };
     let out_hex = a.get("enc") == "hex";
     let input = a.get("input");
     if a.get("key").is_empty() {
@@ -357,7 +356,7 @@ pub fn cipher(algo: &str, a: &Args) -> Result<String> {
             pad(
                 input.as_bytes().to_vec(),
                 bs.max(1),
-                if bs > 1 { padding } else { "none" },
+                if bs > 1 && !is_stream { padding } else { "none" },
             ),
             key,
             iv,
@@ -396,7 +395,7 @@ pub fn cipher(algo: &str, a: &Args) -> Result<String> {
             _ => return Err(bad_key()),
         },
         ("aes", m) => {
-            // 流式模式也沿用所选填充（与常见前端加密库默认行为一致）
+            // 流式模式（CTR/CFB/OFB）不使用分组填充，与 OpenSSL / 标准实现一致
             aes_stream(m, &key, &iv, &mut data, enc)?
         }
         ("des", _) => {
@@ -447,7 +446,11 @@ pub fn cipher(algo: &str, a: &Args) -> Result<String> {
             b64().encode(out)
         })
     } else {
-        let d = if bs > 1 { unpad(data, padding)? } else { data };
+        let d = if bs > 1 && !is_stream {
+            unpad(data, bs, padding)?
+        } else {
+            data
+        };
         String::from_utf8(d).map_err(|e| {
             anyhow!(tf(
                 "tools.err_utf8_hex",
@@ -507,18 +510,48 @@ pub fn url(s: &str, dir: &str) -> Result<String> {
         .remove(b'$')
         .remove(b'#');
     Ok(match dir {
-        "dec" => percent_encoding::percent_decode_str(&s.replace('+', " "))
-            .decode_utf8()
-            .map_err(|_| anyhow!(t("tools.err_url")))?
-            .into_owned(),
+        "dec" => decode_url_smart(s)?,
         "enc_uri" => utf8_percent_encode(s, URI).to_string(),
         _ => utf8_percent_encode(s, COMPONENT).to_string(),
     })
 }
 
+/// 解码 URL：路径与锚点部分保留字面 `+`，仅在查询参数（`?…`）或纯表单片段中将 `+` 视为空格。
+fn decode_url_smart(s: &str) -> Result<String> {
+    let pct = |part: &str| -> Result<String> {
+        percent_encoding::percent_decode_str(part)
+            .decode_utf8()
+            .map(|c| c.into_owned())
+            .map_err(|_| anyhow!(t("tools.err_url")))
+    };
+    let before_q = s.split(['?', '#']).next().unwrap_or(s);
+    if s.contains("://") || before_q.contains('/') {
+        let (main, frag) = match s.split_once('#') {
+            Some((m, f)) => (m, Some(f)),
+            None => (s, None),
+        };
+        let mut out = match main.split_once('?') {
+            Some((path, query)) => format!("{}?{}", pct(path)?, pct(&query.replace('+', " "))?),
+            None => pct(main)?,
+        };
+        if let Some(f) = frag {
+            out.push('#');
+            out.push_str(&pct(f)?);
+        }
+        return Ok(out);
+    }
+    pct(&s.replace('+', " "))
+}
+
 pub fn unicode(s: &str, decode: bool, ascii: bool) -> String {
     if decode {
-        let re = regex::Regex::new(r"\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})|&#x([0-9a-fA-F]+);|&#(\d+);|\\x([0-9a-fA-F]{2})").unwrap();
+        static RE: OnceLock<regex::Regex> = OnceLock::new();
+        let re = RE.get_or_init(|| {
+            regex::Regex::new(
+                r"\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})|&#x([0-9a-fA-F]+);|&#(\d+);|\\x([0-9a-fA-F]{2})",
+            )
+            .unwrap()
+        });
         // 先把代理对合并
         let mut units: Vec<u16> = vec![];
         let mut out = String::new();
@@ -773,6 +806,46 @@ mod tests {
                 false
             ),
             "中a😀 中 中 😀"
+        );
+    }
+
+    #[test]
+    fn pkcs7_des_block_limit_stream_no_pad_and_url_path_plus() {
+        // DES/3DES (8-byte block) must reject PKCS7 padding > 8
+        let mut bogus_des = vec![0u8; 16];
+        for b in &mut bogus_des[6..16] {
+            *b = 10;
+        }
+        assert!(unpad(bogus_des.clone(), 8, "pkcs7").is_err());
+        assert_eq!(unpad(bogus_des, 16, "pkcs7").unwrap().len(), 6);
+
+        // AES CTR/CFB/OFB stream modes must NOT apply PKCS7 padding
+        for mode in ["ctr", "cfb", "ofb"] {
+            let ct_hex = cipher(
+                "aes",
+                &args(&[
+                    ("input", "hello"),
+                    ("key", "1234567890123456"),
+                    ("iv", "abcdefghijklmnop"),
+                    ("dir", "enc"),
+                    ("keymode", "utf8"),
+                    ("mode", mode),
+                    ("pad", "pkcs7"),
+                    ("enc", "hex"),
+                ]),
+            )
+            .unwrap();
+            assert_eq!(ct_hex.len(), 10, "{mode}: 5 bytes plaintext = 10 hex chars");
+        }
+
+        // URL path decode preserves literal '+', query decodes '+' as space
+        assert_eq!(
+            url("https://example.com/c++/a%20b?q=1+2#sec+1", "dec").unwrap(),
+            "https://example.com/c++/a b?q=1 2#sec+1"
+        );
+        assert_eq!(
+            url("/api/c++/v1%20test", "dec").unwrap(),
+            "/api/c++/v1 test"
         );
     }
 }

@@ -43,6 +43,12 @@ fn wraps(v: &str) -> bool {
     v.contains(char::is_whitespace) || v.contains('、') || v.chars().count() > WRAP_LEN
 }
 
+/// 包含超过 `WRAP_LEN` 的连续无空格片段（如 SHA-256、Base64、JWT、指纹）时，即使允许折行也仍提供悬停全文提示。
+fn has_long_unbroken_token(v: &str) -> bool {
+    v.split_whitespace()
+        .any(|tok| tok.chars().count() > WRAP_LEN)
+}
+
 /// 一行结果：[标签] 内容 [标签徽标] [复制] [删除（悬停显示）]。
 /// `masked` 时内容画成圆点（复制仍复制原文）；`copied` 时复制图标短暂变成对勾。
 pub fn result_row(
@@ -66,6 +72,7 @@ pub fn result_row(
         r.value.clone()
     };
     let wrap = wraps(&r.value);
+    let needs_value_tip = (!wrap || has_long_unbroken_token(&r.value)) && !masked;
     let vsize = if r.primary && r.value.chars().count() <= WRAP_LEN {
         ui::fs_title()
     } else {
@@ -85,7 +92,7 @@ pub fn result_row(
         .when(!wrap, |d| {
             d.whitespace_nowrap().overflow_hidden().text_ellipsis()
         })
-        .when(!wrap && !masked, |d| {
+        .when(needs_value_tip, |d| {
             let tip = r.value.clone();
             d.tooltip(crate::ui::tip(tip.clone()))
         })
@@ -114,8 +121,10 @@ pub fn result_row(
         .hover(|s| s.bg(hover_bg()))
         .on_click(move |ev, w, cx| cp_row(ev, w, cx))
         .when(!r.label.is_empty(), |d| {
+            let label_tip = r.label.clone();
             d.child(
                 div()
+                    .id(SharedString::from(format!("{id}-l")))
                     .w(px(label_w))
                     .flex_shrink_0()
                     .whitespace_nowrap()
@@ -123,6 +132,7 @@ pub fn result_row(
                     .text_ellipsis()
                     .text_size(px(ui::fs_small()))
                     .text_color(c(th.subtext))
+                    .tooltip(crate::ui::tip(label_tip))
                     .child(r.label.clone()),
             )
         })
@@ -431,4 +441,18 @@ pub fn file_card(f: FileCard) -> Div {
             d.child(ui::button_sm("file-reveal", t("tools.file_show"), 0).on_click(cb))
         })
         .child(ui::button_sm("file-save", t("tools.ui_save"), 1).on_click(f.on_save))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_unbroken_token_detected_for_hashes_and_base64() {
+        let sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert!(wraps(sha256));
+        assert!(has_long_unbroken_token(sha256));
+        assert!(!has_long_unbroken_token("short normal sentence with spaces"));
+        assert!(has_long_unbroken_token(&format!("digest: {sha256}")));
+    }
 }
