@@ -6,6 +6,16 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.5.6
+
+### 新增与优化
+
+- **数据库表结构字段搜索与高亮**：表结构视图与表结构设计器支持 `Cmd+F`（macOS）/ `Ctrl+F`（Windows/Linux）及顶栏按钮唤起搜索条，支持大小写不敏感匹配列名、类型、默认值与注释，提供字符级高亮、当前命中行自动滚动定位、`Enter` / `Shift+Enter` 循环跳转与「仅显示匹配」筛选。
+
+### English
+
+- **Database table structure field search & highlighting**: Added `Cmd+F` (macOS) / `Ctrl+F` (Windows/Linux) and a toolbar search button to the Table Structure view and Structure Designer. Supports case-insensitive matching across column names, types, defaults, and comments with inline character highlights, auto-scrolling to the active match, `Enter` / `Shift+Enter` navigation, and a **Matches only** filter.
+
 ## 1.5.5
 
 ### 问题修复与优化
