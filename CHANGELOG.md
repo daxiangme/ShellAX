@@ -6,6 +6,16 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.5.5
+
+### 问题修复与优化
+
+- **终端双击选中与右键路径复制增强**：修复终端双击左键误选中整行的问题，拆分为双击语义选中文件名/单词（支持按词拖选、宽字符对齐、跨软折行连选与 `terminal.word_separators` 自定义）与三击选中完整逻辑行；右键选中文件名或路径时自动补充「复制完整路径」与「复制相对路径」，并修复 Windows 驱动器路径（`C:\...`、`.\...`）的识别与拼接 `#6`。
+
+### English
+
+- **Terminal double-click filename selection & context-menu path copy**: Fixed double-clicking in the terminal selecting the entire line instead of the filename/word; added word-by-word drag expansion, logical wrapped-line selection on triple-click, wide-char alignment, and configurable `terminal.word_separators`. Right-clicking a selected filename or path now also offers **Copy full path** and **Copy relative path**, with full Windows drive/backslash path support `#6`.
+
 ## 1.5.4
 
 ### 新增与优化
