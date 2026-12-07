@@ -4006,31 +4006,120 @@ impl SettingsView {
         let ep = crate::data_dir().join("policy-endpoint.json");
         let cfg = config::get();
         let manifests = ssh_term_proto::agent::bundled();
+        let manifest_ids: std::collections::HashSet<String> =
+            manifests.iter().map(|m| m.id.clone()).collect();
+        let installed_list = ssh_term_proto::agent::installed_agent_clis();
+        let installed_ids: std::collections::HashSet<&str> =
+            installed_list.iter().map(|(id, _, _)| *id).collect();
+        let pinned_set: std::collections::HashSet<String> = cfg
+            .agents
+            .pinned_clis
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+
+        struct CliRow {
+            id: String,
+            label: String,
+            cmd: String,
+            installed: bool,
+            custom: bool,
+            has_detect: bool,
+        }
+        let mut rows: Vec<CliRow> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for &(id, label, cmd) in ssh_term_proto::agent::KNOWN_AGENT_CLIS {
+            if seen_ids.insert(id.to_string()) {
+                rows.push(CliRow {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    cmd: cmd.to_string(),
+                    installed: installed_ids.contains(id),
+                    custom: false,
+                    has_detect: manifest_ids.contains(id),
+                });
+            }
+        }
+        for ql in &cfg.agents.quick_launch {
+            let cmd = ql.command.trim();
+            if cmd.is_empty() {
+                continue;
+            }
+            let first = cmd.split_whitespace().next().unwrap_or(cmd);
+            let id = ssh_term_proto::agent::normalize_id(first);
+            if seen_ids.insert(id.clone()) {
+                rows.push(CliRow {
+                    id,
+                    label: if ql.name.trim().is_empty() {
+                        first.to_string()
+                    } else {
+                        ql.name.trim().to_string()
+                    },
+                    cmd: cmd.to_string(),
+                    installed: false,
+                    custom: true,
+                    has_detect: false,
+                });
+            }
+        }
+        for mf in &manifests {
+            if seen_ids.insert(mf.id.clone()) {
+                rows.push(CliRow {
+                    id: mf.id.clone(),
+                    label: ssh_term_proto::agent::display_name(&mf.id).to_string(),
+                    cmd: mf.id.clone(),
+                    installed: false,
+                    custom: false,
+                    has_detect: true,
+                });
+            }
+        }
+        // Installed CLIs first, then custom quick-launch entries, then not-installed CLIs.
+        rows.sort_by_key(|r| {
+            if r.installed {
+                0
+            } else if r.custom {
+                1
+            } else {
+                2
+            }
+        });
+
         let mut detect_box = div()
-            .mt_3()
+            .mt_2()
             .flex()
             .flex_col()
             .rounded(px(ui::R_SUB))
             .border_1()
             .border_color(crate::theme::divider());
-        for (mi, mf) in manifests.iter().enumerate() {
-            let id = mf.id.clone();
+        for (mi, row) in rows.into_iter().enumerate() {
+            let id = row.id;
             let enabled = cfg.agents.is_detect_enabled(&id);
-            let label = ssh_term_proto::agent::display_name(&id).to_string();
+            let is_pinned = pinned_set.contains(&id.to_ascii_lowercase());
+            let id_pin = id.clone();
             let id_toggle = id.clone();
+            let status_tag = if row.installed {
+                ui::tag(t("ag.cli_installed"), c(th.success))
+            } else if row.custom {
+                ui::tag(t("ag.cli_custom"), c(th.accent))
+            } else {
+                ui::tag(t("ag.cli_not_found"), c(th.overlay1))
+            };
             detect_box = detect_box.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
                     .px_3()
-                    .py(px(6.))
+                    .py(px(7.))
                     .when(mi > 0, |d| {
                         d.border_t_1().border_color(crate::theme::divider())
                     })
+                    .child(crate::file_icon::agent_color_icon(&id, 16.))
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -4038,34 +4127,130 @@ impl SettingsView {
                                 div()
                                     .text_size(px(ui::fs_body()))
                                     .text_color(c(th.text))
-                                    .child(label),
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(row.label),
                             )
                             .child(
                                 div()
                                     .text_size(px(ui::fs_caption()))
                                     .font_family(ui::mono_family())
                                     .text_color(c(th.overlay1))
-                                    .child(id),
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(row.cmd),
                             ),
                     )
+                    .child(status_tag)
                     .child(
-                        gpui_component::switch::Switch::new(("ag-det", mi))
-                            .checked(enabled)
-                            .on_click(cx.listener(move |_, checked: &bool, _, cx| {
-                                let on = *checked;
-                                let id_c = id_toggle.clone();
+                        div()
+                            .id(("ag-pin", mi))
+                            .h(px(24.))
+                            .px(px(8.))
+                            .rounded(px(ui::R_MD))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .bg(if is_pinned {
+                                crate::theme::selected_bg()
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .border_1()
+                            .border_color(if is_pinned {
+                                crate::theme::active_border()
+                            } else {
+                                crate::theme::divider()
+                            })
+                            .text_size(px(ui::fs_caption()))
+                            .text_color(if is_pinned {
+                                c(th.accent)
+                            } else {
+                                c(th.subtext)
+                            })
+                            .when(is_pinned, |d| d.font_weight(gpui::FontWeight::MEDIUM))
+                            .hover(move |s| {
+                                s.bg(if is_pinned {
+                                    crate::theme::selected_bg()
+                                } else {
+                                    crate::theme::hover_bg()
+                                })
+                                .text_color(if is_pinned {
+                                    c(cur().accent)
+                                } else {
+                                    c(cur().text)
+                                })
+                            })
+                            .tooltip(ui::tip(if is_pinned {
+                                t("ag.cli_unpin_tip")
+                            } else {
+                                t("ag.cli_pin_tip")
+                            }))
+                            .child(icon(
+                                if is_pinned {
+                                    IconName::StarFill
+                                } else {
+                                    IconName::Star
+                                },
+                                12.,
+                                if is_pinned {
+                                    c(th.accent)
+                                } else {
+                                    c(th.overlay1)
+                                },
+                            ))
+                            .child(if is_pinned {
+                                t("ag.cli_pinned")
+                            } else {
+                                t("ag.cli_pin")
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let id_c = id_pin.clone();
                                 let _ = config::update(|s| {
-                                    s.agents.detect.insert(id_c.clone(), on);
-                                    match id_c.as_str() {
-                                        "claude" => s.agents.detect_claude = on,
-                                        "codex" => s.agents.detect_codex = on,
-                                        "grok" => s.agents.detect_grok = on,
-                                        _ => {}
+                                    if let Some(pos) = s
+                                        .agents
+                                        .pinned_clis
+                                        .iter()
+                                        .position(|x| x.eq_ignore_ascii_case(&id_c))
+                                    {
+                                        s.agents.pinned_clis.remove(pos);
+                                    } else {
+                                        s.agents.pinned_clis.push(id_c.clone());
                                     }
                                 });
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .when(row.has_detect, |d| {
+                        d.child(
+                            div()
+                                .id(("ag-det-wrap", mi))
+                                .tooltip(ui::tip(t("ag.detect_toggle_tip")))
+                                .child(
+                                    gpui_component::switch::Switch::new(("ag-det", mi))
+                                        .checked(enabled)
+                                        .on_click(cx.listener(move |_, checked: &bool, _, cx| {
+                                            let on = *checked;
+                                            let id_c = id_toggle.clone();
+                                            let _ = config::update(|s| {
+                                                s.agents.detect.insert(id_c.clone(), on);
+                                                match id_c.as_str() {
+                                                    "claude" => s.agents.detect_claude = on,
+                                                    "codex" => s.agents.detect_codex = on,
+                                                    "grok" => s.agents.detect_grok = on,
+                                                    _ => {}
+                                                }
+                                            });
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    }),
             );
         }
         div()
@@ -4098,7 +4283,26 @@ impl SettingsView {
                     .text_color(c(th.overlay1))
                     .child(tf("settings.hooks_note", &[("ep", &ep.display())])),
             )
-            .child(Self::section_title(t("ag.detect_list")))
+            .child(Self::section_header_row(
+                t("ag.cli_manage_title"),
+                ui::button("ag-rescan-clis", t("ag.rescan_clis"), 0)
+                    .gap_1()
+                    .child(icon(IconName::RefreshCw, ui::IC_XS, c(th.overlay1)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let found = ssh_term_proto::agent::refresh_installed_agent_clis();
+                        this.notice = Some(tf(
+                            "ag.rescan_done",
+                            &[("n", &found.len().to_string())],
+                        ));
+                        cx.notify();
+                    })),
+            ))
+            .child(
+                div()
+                    .text_size(px(ui::fs_small()))
+                    .text_color(c(th.overlay1))
+                    .child(t("ag.cli_manage_hint")),
+            )
             .child(detect_box)
             .into_any_element()
     }

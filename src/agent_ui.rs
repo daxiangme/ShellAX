@@ -63,6 +63,7 @@ pub(crate) struct NewTaskDialog {
     pub use_worktree: bool,
     pub companion_shell: bool,
     pub multi_select: bool,
+    pub more_agents_open: bool,
     pub selected_agents: Vec<String>,
     pub available_agents: Vec<(String, String, String)>, // (id, label, command)
     pub error: Option<String>,
@@ -1180,23 +1181,55 @@ fn new_task_footer_summary(
     parts.join(" · ")
 }
 
-fn available_agent_choices() -> Vec<(String, String, String)> {
+const DEFAULT_PRIMARY_AGENT_LIMIT: usize = 4;
+
+fn available_agent_choices(force_refresh: bool) -> Vec<(String, String, String)> {
+    let installed = if force_refresh {
+        agent::refresh_installed_agent_clis()
+    } else {
+        agent::installed_agent_clis()
+    };
+    let cfg = config::get();
+    let known_cmds: HashSet<&str> = agent::KNOWN_AGENT_CLIS
+        .iter()
+        .map(|(_, _, cmd)| *cmd)
+        .collect();
+    let pinned_lower: HashSet<String> = cfg
+        .agents
+        .pinned_clis
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
     let mut out: Vec<(String, String, String)> = Vec::new();
-    let mut seen = HashSet::new();
-    for (id, label, cmd) in agent::installed_agent_clis() {
-        if seen.insert(cmd.to_string()) {
-            out.push((id.into(), label.into(), cmd.into()));
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_cmds: HashSet<String> = HashSet::new();
+    for (id, label, cmd) in &installed {
+        if seen_ids.insert(id.to_string()) && seen_cmds.insert(cmd.to_string()) {
+            out.push(((*id).into(), (*label).into(), (*cmd).into()));
         }
     }
-    for ql in &config::get().agents.quick_launch {
+    let has_any_installed = !out.is_empty();
+    for ql in &cfg.agents.quick_launch {
         let cmd = ql.command.trim();
         if cmd.is_empty() {
             continue;
         }
         let first = cmd.split_whitespace().next().unwrap_or(cmd);
-        if seen.insert(first.to_string()) {
-            let id = first.to_ascii_lowercase();
-            out.push((id, ql.name.clone(), cmd.to_string()));
+        let id = agent::normalize_id(first);
+        // When real CLIs are detected, skip uninstalled built-in defaults from `quick_launch`
+        // (such as default `grok`) unless explicitly pinned; always keep custom user commands.
+        let is_builtin_default = known_cmds.contains(first);
+        if has_any_installed && is_builtin_default && !pinned_lower.contains(&id) {
+            continue;
+        }
+        if seen_ids.insert(id.clone()) && seen_cmds.insert(first.to_string()) {
+            let label = if ql.name.trim().is_empty() {
+                first.to_string()
+            } else {
+                ql.name.trim().to_string()
+            };
+            out.push((id, label, cmd.to_string()));
         }
     }
     if out.is_empty() {
@@ -1204,6 +1237,51 @@ fn available_agent_choices() -> Vec<(String, String, String)> {
         out.push(("codex".into(), "Codex".into(), "codex".into()));
     }
     out
+}
+
+/// Partition available agent CLIs into:
+/// - `primary`: pinned favorites (or first `DEFAULT_PRIMARY_AGENT_LIMIT` by default), plus any
+///   currently selected overflow CLI so the user always sees their active choice inline.
+/// - `more`: remaining non-pinned / overflow CLIs tucked into the "More" selector.
+fn partition_agent_choices(
+    choices: &[(String, String, String)],
+    pinned_clis: &[String],
+    selected: &[String],
+) -> (Vec<(String, String, String)>, Vec<(String, String, String)>) {
+    let mut primary: Vec<(String, String, String)> = Vec::new();
+    let mut primary_ids: HashSet<String> = HashSet::new();
+
+    if !pinned_clis.is_empty() {
+        for pin in pinned_clis {
+            if let Some(c) = choices.iter().find(|(id, _, _)| id.eq_ignore_ascii_case(pin)) {
+                if primary_ids.insert(c.0.clone()) {
+                    primary.push(c.clone());
+                }
+            }
+        }
+    }
+    if primary.is_empty() {
+        for c in choices.iter().take(DEFAULT_PRIMARY_AGENT_LIMIT) {
+            if primary_ids.insert(c.0.clone()) {
+                primary.push(c.clone());
+            }
+        }
+    }
+
+    let more: Vec<(String, String, String)> = choices
+        .iter()
+        .filter(|(id, _, _)| !primary_ids.contains(id))
+        .cloned()
+        .collect();
+
+    // Temporarily surface any selected CLI from `more` in the primary chip row so it's visible at a glance.
+    for c in &more {
+        if selected.iter().any(|s| s == &c.0) && primary_ids.insert(c.0.clone()) {
+            primary.push(c.clone());
+        }
+    }
+
+    (primary, more)
 }
 
 fn configured_worktrees_root() -> PathBuf {
@@ -3575,9 +3653,12 @@ impl Root {
             .filter(|d| !d.trim().is_empty() && Path::new(d).is_dir())
             .or_else(|| self.default_agent_project_dir(cx))
             .unwrap_or_default();
-        let choices = available_agent_choices();
-        let first_agent = choices
+        let choices = available_agent_choices(true);
+        let pinned_clis = config::get().agents.pinned_clis.clone();
+        let (primary_init, _) = partition_agent_choices(&choices, &pinned_clis, &[]);
+        let first_agent = primary_init
             .first()
+            .or_else(|| choices.first())
             .map(|(id, _, _)| vec![id.clone()])
             .unwrap_or_default();
 
@@ -3651,6 +3732,7 @@ impl Root {
             use_worktree: false,
             companion_shell: false,
             multi_select: false,
+            more_agents_open: false,
             selected_agents: first_agent,
             available_agents: choices,
             error: None,
@@ -6724,7 +6806,9 @@ fn render_running_row_el(
             .map(abbreviate_home)
             .unwrap_or_else(|| "~".into());
 
-        let choices = available_agent_choices();
+        let choices = available_agent_choices(false);
+        let pinned_clis = config::get().agents.pinned_clis.clone();
+        let (primary_choices, _) = partition_agent_choices(&choices, &pinned_clis, &[]);
         let mut launch_btns = div().flex().flex_wrap().items_center().gap(px(ui::SP_2));
         launch_btns = launch_btns.child(
             ui::button("ag-empty-task", t("ag.new_task"), 1)
@@ -6734,7 +6818,7 @@ fn render_running_row_el(
                     move |this, _, w, cx| this.open_new_task_dialog_in(td.clone(), w, cx)
                 })),
         );
-        for (i, (id, label, cmd)) in choices.into_iter().take(4).enumerate() {
+        for (i, (id, label, cmd)) in primary_choices.into_iter().take(4).enumerate() {
             let td = target_dir.clone();
             launch_btns = launch_btns.child(
                 ui::button(
@@ -9334,9 +9418,18 @@ fn render_running_row_el(
             );
         }
 
-        // Primary Agent selector cards with brand icons and optional multi-select check badge.
-        let mut agent_chips = div().flex().flex_wrap().gap(px(ui::SP_2));
-        for (i, (id, label, _)) in choices.iter().enumerate() {
+        // Primary Agent selector cards (pinned/favorite CLIs) + "More" picker for the rest.
+        let pinned_clis = config::get().agents.pinned_clis.clone();
+        let more_open = dlg.more_agents_open;
+        let (primary_choices, more_choices) =
+            partition_agent_choices(&choices, &pinned_clis, &selected);
+        let more_selected_count = more_choices
+            .iter()
+            .filter(|(id, _, _)| selected.iter().any(|s| s == id))
+            .count();
+
+        let mut agent_chips = div().flex().flex_wrap().items_center().gap(px(ui::SP_2));
+        for (i, (id, label, _)) in primary_choices.iter().enumerate() {
             let on = selected.iter().any(|x| x == id);
             let id_c = id.clone();
             agent_chips = agent_chips.child(
@@ -9413,6 +9506,184 @@ fn render_running_row_el(
                     })),
             );
         }
+        if !more_choices.is_empty() {
+            let more_label = tf(
+                "ag.task_more_clis",
+                &[("n", &more_choices.len().to_string())],
+            );
+            let more_active = more_open || more_selected_count > 0;
+            agent_chips = agent_chips.child(
+                div()
+                    .id("ag-nt-more-btn")
+                    .h(px(34.))
+                    .px(px(10.))
+                    .rounded(px(ui::R_SUB))
+                    .border_1()
+                    .border_color(if more_active {
+                        crate::theme::active_border()
+                    } else {
+                        crate::theme::divider()
+                    })
+                    .bg(if more_open {
+                        crate::theme::selected_bg()
+                    } else {
+                        crate::theme::sub_bg()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .text_size(px(ui::fs_small()))
+                    .text_color(if more_active {
+                        c(th.accent)
+                    } else {
+                        c(th.subtext)
+                    })
+                    .hover(|s| {
+                        s.bg(crate::theme::hover_bg())
+                            .border_color(crate::theme::control_border())
+                            .text_color(c(cur().text))
+                    })
+                    .child(more_label)
+                    .child(icon(
+                        if more_open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        },
+                        12.,
+                        if more_active {
+                            c(th.accent)
+                        } else {
+                            c(th.overlay1)
+                        },
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(d) = this.agent_hub.new_task.as_mut() {
+                            d.more_agents_open = !d.more_agents_open;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let more_panel: Option<AnyElement> = (more_open && !more_choices.is_empty()).then(|| {
+            let mut list = div()
+                .id("ag-nt-more-list")
+                .max_h(px(184.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col();
+            for (mi, (id, label, cmd)) in more_choices.iter().enumerate() {
+                let on = selected.iter().any(|x| x == id);
+                let id_c = id.clone();
+                list = list.child(
+                    div()
+                        .id(("ag-nt-more-item", mi))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .when(mi > 0, |d| {
+                            d.border_t_1().border_color(crate::theme::divider())
+                        })
+                        .bg(if on {
+                            crate::theme::selected_bg()
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(move |s| {
+                            s.bg(if on {
+                                crate::theme::selected_bg()
+                            } else {
+                                crate::theme::hover_bg()
+                            })
+                        })
+                        .child(crate::file_icon::agent_color_icon(id, 15.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(ui::fs_body()))
+                                        .text_color(if on { c(th.accent) } else { c(th.text) })
+                                        .when(on, |d| d.font_weight(FontWeight::MEDIUM))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(ui::fs_caption()))
+                                        .font_family(ui::mono_family())
+                                        .text_color(c(th.overlay1))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(cmd.clone()),
+                                ),
+                        )
+                        .when(on, |d| d.child(icon(IconName::Check, 13., c(th.accent))))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(d) = this.agent_hub.new_task.as_mut() {
+                                apply_agent_chip_click(
+                                    &mut d.selected_agents,
+                                    &id_c,
+                                    d.multi_select,
+                                );
+                                if !d.multi_select {
+                                    d.more_agents_open = false;
+                                }
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            div()
+                .mt(px(4.))
+                .rounded(px(ui::R_SUB))
+                .bg(crate::theme::sub_bg())
+                .border_1()
+                .border_color(crate::theme::divider())
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(list)
+                .child(
+                    div()
+                        .id("ag-nt-manage-pinned")
+                        .px(px(10.))
+                        .py(px(6.))
+                        .border_t_1()
+                        .border_color(crate::theme::divider())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(crate::theme::hover_bg()))
+                        .child(
+                            div()
+                                .text_size(px(ui::fs_caption()))
+                                .text_color(c(th.accent))
+                                .child(t("ag.manage_pinned_clis")),
+                        )
+                        .child(icon(IconName::Settings, 12., c(th.accent)))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.agent_hub.new_task = None;
+                            this.open_settings(Cat::Agents, w, cx);
+                        })),
+                )
+                .into_any_element()
+        });
 
         let wt_subtitle: String = if !is_git_repo {
             t("ag.task_worktree_not_git").to_string()
@@ -9779,7 +10050,58 @@ fn render_running_row_el(
                                                             .items_center()
                                                             .child(selected.len().to_string()),
                                                     )
-                                                }),
+                                                })
+                                                .child(
+                                                    ui::icon_button(
+                                                        "ag-nt-rescan",
+                                                        IconName::RefreshCw,
+                                                        ui::IconBtn::Sm,
+                                                        t("ag.rescan_clis_tip"),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let fresh = available_agent_choices(true);
+                                                        let n = fresh.len();
+                                                        if let Some(d) =
+                                                            this.agent_hub.new_task.as_mut()
+                                                        {
+                                                            d.available_agents = fresh;
+                                                            d.selected_agents.retain(|s| {
+                                                                d.available_agents
+                                                                    .iter()
+                                                                    .any(|(id, _, _)| id == s)
+                                                            });
+                                                            if d.selected_agents.is_empty() {
+                                                                if let Some((id, _, _)) =
+                                                                    d.available_agents.first()
+                                                                {
+                                                                    d.selected_agents
+                                                                        .push(id.clone());
+                                                                }
+                                                            }
+                                                        }
+                                                        this.toast(
+                                                            tf(
+                                                                "ag.rescan_done",
+                                                                &[("n", &n.to_string())],
+                                                            )
+                                                            .into(),
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    ui::icon_button(
+                                                        "ag-nt-cfg-clis",
+                                                        IconName::Settings,
+                                                        ui::IconBtn::Sm,
+                                                        t("ag.manage_pinned_clis"),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, w, cx| {
+                                                        this.agent_hub.new_task = None;
+                                                        this.open_settings(Cat::Agents, w, cx);
+                                                    })),
+                                                ),
                                         )
                                         .child(
                                             div()
@@ -9815,7 +10137,8 @@ fn render_running_row_el(
                                                 ),
                                         ),
                                 )
-                                .child(agent_chips),
+                                .child(agent_chips)
+                                .children(more_panel),
                         )
                         // 3. Multiline opening prompt (auto-grow 2..5 lines)
                         .child(
@@ -11959,5 +12282,45 @@ mod tests {
         );
         assert!(fanout.contains('2'));
         assert_eq!(fanout.matches(" · ").count(), 1);
+    }
+
+    #[test]
+    fn partition_agent_choices_splits_pinned_and_overflow() {
+        let mk = |id: &str| (id.to_string(), id.to_uppercase(), id.to_string());
+        let all = vec![
+            mk("claude"),
+            mk("codex"),
+            mk("opencode"),
+            mk("gemini"),
+            mk("qwen"),
+            mk("antigravity"),
+        ];
+
+        // No explicit pins: first 4 are primary, remaining 2 go to "More".
+        let (pri, more) = partition_agent_choices(&all, &[], &["claude".into()]);
+        assert_eq!(pri.len(), 4);
+        assert_eq!(more.len(), 2);
+        assert_eq!(more[0].0, "qwen");
+        assert_eq!(more[1].0, "antigravity");
+
+        // Selecting an overflow CLI temporarily surfaces it in primary while keeping it in `more`.
+        let (pri2, more2) = partition_agent_choices(&all, &[], &["antigravity".into()]);
+        assert_eq!(pri2.len(), 5);
+        assert_eq!(pri2.last().unwrap().0, "antigravity");
+        assert_eq!(more2.len(), 2);
+
+        // Explicit pins determine primary order strictly; everything else goes to `more`.
+        let pins = vec!["antigravity".into(), "claude".into()];
+        let (pri3, more3) = partition_agent_choices(&all, &pins, &["antigravity".into()]);
+        assert_eq!(
+            pri3.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            vec!["antigravity", "claude"]
+        );
+        assert_eq!(more3.len(), 4);
+
+        // If none of the pinned CLIs are installed/available, fall back to default first 4.
+        let (pri4, more4) = partition_agent_choices(&all, &["missing".into()], &[]);
+        assert_eq!(pri4.len(), 4);
+        assert_eq!(more4.len(), 2);
     }
 }

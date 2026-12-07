@@ -525,6 +525,10 @@ pub struct Agents {
     pub recent_projects: Vec<String>,
     /// Agent quick launch entries (palette, AI / Agent panel): name + command typed into a new pane
     pub quick_launch: Vec<QuickLaunch>,
+    /// Favorite/pinned agent CLI IDs shown directly as chips in the "New Agent Task" dialog.
+    /// Empty means automatic defaults (up to 4 installed CLIs).
+    #[serde(default)]
+    pub pinned_clis: Vec<String>,
     /// Host sidebar Agents card. Off until the user turns it on.
     pub show_panel: bool,
     /// Bottom status-bar model pill display mode (`model` / `speed` / `both`).
@@ -613,6 +617,7 @@ impl Default for Agents {
             ui_collapsed: Vec::new(),
             recent_projects: Vec::new(),
             quick_launch: default_quick_launch(),
+            pinned_clis: Vec::new(),
             show_panel: false,
             model_bar_mode: AgentModelBarMode::default(),
         }

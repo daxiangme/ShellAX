@@ -6325,6 +6325,28 @@ impl Render for Root {
                         );
                 }
             }
+            if active_tab.is_some() {
+                let close_idx = self.active;
+                let close_tip = if is_agent_ws {
+                    t("ag.close_session")
+                } else {
+                    t("tab.close")
+                };
+                crumb = crumb.child(
+                    ui::icon_button(
+                        "title-crumb-close",
+                        IconName::X,
+                        ui::IconBtn::Sm,
+                        close_tip,
+                    )
+                    .ml(px(2.))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.close_tab(close_idx, w, cx);
+                    })),
+                );
+            }
 
             row = row.child(crumb).child(
                 chrome::drag_spacer("title-spacer")

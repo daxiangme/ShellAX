@@ -539,53 +539,212 @@ pub fn prepare_fresh_launch(agent_id: &str, cmd: &str) -> (String, Option<String
     (format!("{trimmed} --session-id {sid}"), Some(sid))
 }
 
-/// Detect which known coding-agent CLIs exist on `PATH` (plus standard user bin dirs).
-pub fn installed_agent_clis() -> Vec<(&'static str, &'static str, &'static str)> {
+/// Known external coding-agent CLIs: `(agent_id, display_label, executable_name)`.
+pub const KNOWN_AGENT_CLIS: &[(&str, &str, &str)] = &[
+    ("claude", "Claude Code", "claude"),
+    ("codex", "Codex", "codex"),
+    ("opencode", "OpenCode", "opencode"),
+    ("gemini", "Gemini CLI", "gemini"),
+    ("cursor", "Cursor Agent", "cursor-agent"),
+    ("grok", "Grok", "grok"),
+    ("github-copilot", "Copilot CLI", "copilot"),
+    ("amp", "Amp", "amp"),
+    ("qwen", "Qwen Code", "qwen"),
+    ("kimi", "Kimi", "kimi"),
+    ("droid", "Droid", "droid"),
+    ("cline", "Cline", "cline"),
+    ("kilo", "Kilo", "kilo"),
+    ("pi", "Pi", "pi"),
+    ("antigravity", "Antigravity", "agy"),
+    ("aider", "Aider", "aider"),
+    ("goose", "Goose", "goose"),
+];
+
+/// Expand `%VAR%` placeholders using process environment variables (used for Windows registry PATH entries).
+#[cfg(any(windows, test))]
+pub(crate) fn expand_win_env_vars(raw: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel_end) = raw[i + 1..].find('%') {
+                let name = &raw[i + 1..i + 1 + rel_end];
+                if !name.is_empty() {
+                    if let Some(val) = lookup(name) {
+                        out.push_str(&val);
+                        i += rel_end + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(windows)]
+fn read_win_reg_path(hkey: windows_sys::Win32::System::Registry::HKEY, sub: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+    let sub_w: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_w: Vec<u16> = "Path".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 8192];
+    let mut len = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            hkey,
+            sub_w.as_ptr(),
+            name_w.as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut _,
+            &mut len,
+        )
+    };
+    if status != 0 || len < 2 {
+        return None;
+    }
+    let n = (len as usize / 2).saturating_sub(1);
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+fn agent_cli_search_dirs() -> Vec<std::path::PathBuf> {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |p: PathBuf| {
+        if p.as_os_str().is_empty() {
+            return;
+        }
+        let key = if cfg!(windows) {
+            p.to_string_lossy().to_ascii_lowercase()
+        } else {
+            p.to_string_lossy().into_owned()
+        };
+        if seen.insert(key) {
+            dirs.push(p);
+        }
+    };
+
+    if let Some(p) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&p) {
+            push(d);
+        }
+    }
+
+    // Windows: live-read User & System Registry Path so CLIs installed after ShellAX launched are picked up immediately.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        for (hkey, sub) in [
+            (HKEY_CURRENT_USER, "Environment"),
+            (
+                HKEY_LOCAL_MACHINE,
+                "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+            ),
+        ] {
+            if let Some(raw) = read_win_reg_path(hkey, sub) {
+                let expanded = expand_win_env_vars(&raw, |k| std::env::var(k).ok());
+                for part in expanded.split(';') {
+                    let trimmed = part.trim().trim_matches('"');
+                    if !trimmed.is_empty() {
+                        push(PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let ad = PathBuf::from(appdata);
+            push(ad.join("npm"));
+            if let Ok(rd) = std::fs::read_dir(ad.join("Python")) {
+                for ent in rd.flatten() {
+                    push(ent.path().join("Scripts"));
+                }
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let ld = PathBuf::from(local);
+            push(ld.join("pnpm"));
+            if let Ok(rd) = std::fs::read_dir(ld.join("Programs").join("Python")) {
+                for ent in rd.flatten() {
+                    push(ent.path().join("Scripts"));
+                }
+            }
+        }
+    }
+
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let h = PathBuf::from(home);
+        for rel in [
+            ".local/bin",
+            ".cargo/bin",
+            ".npm-global/bin",
+            ".bun/bin",
+            ".volta/bin",
+            ".deno/bin",
+            ".asdf/shims",
+            ".mise/shims",
+            ".local/share/pnpm",
+            ".fnm/aliases/default/bin",
+            ".antigravity/antigravity/bin",
+        ] {
+            push(h.join(rel));
+        }
+        #[cfg(windows)]
+        {
+            push(h.join("scoop").join("shims"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            push(h.join("Library/pnpm"));
+        }
+        // nvm installed Node versions (newest first)
+        if let Ok(rd) = std::fs::read_dir(h.join(".nvm/versions/node")) {
+            let mut vers: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            vers.sort();
+            for v in vers.into_iter().rev().take(4) {
+                push(v.join("bin"));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        push(PathBuf::from("/opt/homebrew/bin"));
+        push(PathBuf::from("/usr/local/bin"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        push(PathBuf::from("/usr/local/bin"));
+        push(PathBuf::from("/snap/bin"));
+    }
+    dirs
+}
+
+fn scan_installed_agent_clis(force: bool) -> Vec<(&'static str, &'static str, &'static str)> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     type CliTuple = (&'static str, &'static str, &'static str);
     static CACHE: OnceLock<Mutex<Option<(Instant, Vec<CliTuple>)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(g) = cache.lock() {
-        if let Some((at, ref list)) = *g {
-            if at.elapsed() < Duration::from_secs(30) {
-                return list.clone();
+    if !force {
+        if let Ok(g) = cache.lock() {
+            if let Some((at, ref list)) = *g {
+                if at.elapsed() < Duration::from_secs(30) {
+                    return list.clone();
+                }
             }
         }
     }
 
-    const CANDIDATES: &[CliTuple] = &[
-        ("claude", "Claude Code", "claude"),
-        ("codex", "Codex", "codex"),
-        ("opencode", "OpenCode", "opencode"),
-        ("gemini", "Gemini CLI", "gemini"),
-        ("cursor", "Cursor Agent", "cursor-agent"),
-        ("grok", "Grok", "grok"),
-        ("github-copilot", "Copilot CLI", "copilot"),
-        ("amp", "Amp", "amp"),
-        ("qwen", "Qwen Code", "qwen"),
-        ("kimi", "Kimi", "kimi"),
-        ("droid", "Droid", "droid"),
-        ("cline", "Cline", "cline"),
-        ("kilo", "Kilo", "kilo"),
-        ("pi", "Pi", "pi"),
-        ("antigravity", "Antigravity", "agy"),
-    ];
-    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let h = std::path::PathBuf::from(home);
-        dirs.push(h.join(".local/bin"));
-        dirs.push(h.join(".cargo/bin"));
-        dirs.push(h.join(".npm-global/bin"));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        dirs.push(std::path::PathBuf::from("/opt/homebrew/bin"));
-        dirs.push(std::path::PathBuf::from("/usr/local/bin"));
-    }
+    let dirs = agent_cli_search_dirs();
     let has_bin = |bin: &str| -> bool {
         dirs.iter().any(|d| {
             let p = d.join(bin);
@@ -593,7 +752,7 @@ pub fn installed_agent_clis() -> Vec<(&'static str, &'static str, &'static str)>
                 return true;
             }
             #[cfg(windows)]
-            for ext in ["exe", "cmd", "bat"] {
+            for ext in ["exe", "cmd", "bat", "ps1"] {
                 if d.join(format!("{bin}.{ext}")).is_file() {
                     return true;
                 }
@@ -601,7 +760,7 @@ pub fn installed_agent_clis() -> Vec<(&'static str, &'static str, &'static str)>
             false
         })
     };
-    let found: Vec<CliTuple> = CANDIDATES
+    let found: Vec<CliTuple> = KNOWN_AGENT_CLIS
         .iter()
         .copied()
         .filter(|(_, _, bin)| has_bin(bin))
@@ -610,6 +769,16 @@ pub fn installed_agent_clis() -> Vec<(&'static str, &'static str, &'static str)>
         *g = Some((Instant::now(), found.clone()));
     }
     found
+}
+
+/// Detect which known coding-agent CLIs exist on `PATH` (cached for 30s).
+pub fn installed_agent_clis() -> Vec<(&'static str, &'static str, &'static str)> {
+    scan_installed_agent_clis(false)
+}
+
+/// Force-rescan installed coding-agent CLIs (bypasses cache; picks up newly installed CLIs immediately).
+pub fn refresh_installed_agent_clis() -> Vec<(&'static str, &'static str, &'static str)> {
+    scan_installed_agent_clis(true)
 }
 
 pub(crate) fn parse_scaled_number(raw: &str) -> Option<f64> {
@@ -2350,5 +2519,19 @@ Completed
 
         // Context lines must not be misread as quota.
         assert_eq!(screen_quota_usage("context: 42% · 5h ago"), None);
+    }
+
+    #[test]
+    fn expand_win_env_vars_expands_known_and_keeps_unknown() {
+        let lookup = |k: &str| match k {
+            "USERPROFILE" => Some("C:\\Users\\Alice".to_string()),
+            "APPDATA" => Some("C:\\Users\\Alice\\AppData\\Roaming".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_win_env_vars("%APPDATA%\\npm;%USERPROFILE%\\.bun\\bin;%UNKNOWN%\\bin", lookup),
+            "C:\\Users\\Alice\\AppData\\Roaming\\npm;C:\\Users\\Alice\\.bun\\bin;%UNKNOWN%\\bin"
+        );
+        assert_eq!(expand_win_env_vars("plain\\path", lookup), "plain\\path");
     }
 }
