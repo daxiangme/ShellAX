@@ -6,6 +6,20 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.5.4
+
+### 新增与优化
+
+- **顶部面包屑快速关闭入口**：Agent 对话及工具箱、端口转发、Homebrew 等面包屑顶栏新增当前会话/页面关闭按钮，收起或展开侧栏均可一键关闭。
+- **Agent CLI 实时探测扩容**：打开「新建 Agent 任务」弹窗自动强制重扫并新增手动刷新按钮；Windows 实时读取注册表用户/系统 `Path` 并补齐 `npm` / `pnpm` / `bun` / `volta` / `scoop` / `Python Scripts` 与 `.ps1` 探测，macOS/Linux 补齐 `bun` / `volta` / `pnpm` / `fnm` / `nvm` / `asdf` / `mise` 等常见工具目录，刚安装的新 CLI 无需重启即可出现。
+- **常用 Agent CLI 置顶与「更多」选择器**：「设置 → 外部 Agent」升级为统一的 CLI 与检测管理列表，支持查看安装状态、一键重新扫描与星标置顶常用 CLI；「新建 Agent 任务」弹窗与空白页优先平铺常用已安装 CLI，其余自动收纳进可展开的「更多」选择器（支持单选/多选）。
+
+### English
+
+- **Quick close button in breadcrumb titlebar**: Added a close button directly to the breadcrumb header for Agent sessions and navigator views (Tools, Ports, Homebrew) so active sessions can be closed in one click.
+- **Live Agent CLI discovery across package managers**: Opening the New Agent Task dialog now automatically rescans installed CLIs (with a manual refresh button). Added live Windows Registry `Path` reading plus common bin directories (`npm`, `pnpm`, `bun`, `volta`, `scoop`, `nvm`, `fnm`, `asdf`, `mise`, `Python Scripts`, `.ps1`) so newly installed CLIs appear immediately without restarting.
+- **Favorite CLIs & “More” selector**: Upgraded **Settings → External Agents** with installation status badges, rescan, and star-to-pin favorite CLIs. The New Agent Task dialog and landing view display pinned installed CLIs as primary chips while tucking remaining installed CLIs into an expandable **More** picker (supporting both single- and multi-select).
+
 ## 1.5.3
 
 ### 问题修复与优化
