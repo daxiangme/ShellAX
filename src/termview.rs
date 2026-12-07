@@ -1066,6 +1066,8 @@ pub struct TermView {
     grid: Entity<GridLayer>,
     cursor: Entity<CursorLayer>,
     selecting: bool,
+    sel_mode: SelMode,
+    sel_anchor: Option<(BPoint, BPoint)>,
     scroll_drag: bool,
     pub history: Arc<Mutex<History>>,
     tracker: InputTracker,
@@ -1160,6 +1162,8 @@ pub struct TermView {
     ai_capture: Option<(usize, String, flume::Sender<StepOutput>)>,
     /// Right-click context menu (PRD 5.20).
     pub ctx_menu: Option<crate::ctxmenu_view::MenuState>,
+    /// Derived full / relative paths for the active right-click selection or file target.
+    ctx_sel_paths: Option<ssh_term_proto::ctxmenu::SelectionPaths>,
     /// Command inserted from the context menu and not yet submitted / cleared.
     pub ctx_pending: Option<String>,
     /// Context-menu command waiting for confirmation on Enter: (command, risk · reason).
@@ -1585,6 +1589,8 @@ impl TermView {
             grid,
             cursor,
             selecting: false,
+            sel_mode: SelMode::Char,
+            sel_anchor: None,
             scroll_drag: false,
             history,
             tracker: InputTracker::new(),
@@ -1652,6 +1658,7 @@ impl TermView {
             cmd_started: None,
             ai_capture: None,
             ctx_menu: None,
+            ctx_sel_paths: None,
             ctx_pending: None,
             ctx_confirm: None,
             ctx_denied: None,
@@ -5198,20 +5205,26 @@ fn clip_caption(s: &str) -> String {
                     }
                 }
                 let p = self.to_buf(cell);
-                let mut st = self.st.borrow_mut();
                 let block_mod = if config::get().terminal.block_select == "ctrl" {
                     ev.modifiers.control
                 } else {
                     ev.modifiers.alt
                 };
-                st.sel_block = block_mod && ev.click_count < 2;
-                st.sel = if ev.click_count >= 2 {
-                    Some(((p.0, 0), (p.0, usize::MAX >> 1)))
+                let (mode, span) = if ev.click_count >= 3 {
+                    (SelMode::Line, self.line_bounds_at(p))
+                } else if ev.click_count == 2 {
+                    (SelMode::Word, self.word_bounds_at(p))
                 } else {
-                    Some((p, p))
+                    (SelMode::Char, (p, p))
                 };
-                drop(st);
-                self.selecting = ev.click_count < 2;
+                {
+                    let mut st = self.st.borrow_mut();
+                    st.sel_block = block_mod && mode == SelMode::Char;
+                    st.sel = Some(span);
+                }
+                self.sel_mode = mode;
+                self.sel_anchor = Some(span);
+                self.selecting = true;
                 self.grid.update(cx, |_, cx| cx.notify());
             }
             MouseButton::Middle => self.paste(cx),
@@ -5338,16 +5351,106 @@ fn clip_caption(s: &str) -> String {
         }
         Some((text, idx))
     }
+    /// Logical line bounds (following `Flags::WRAPLINE` backward and forward) for triple-click.
+    fn line_bounds_at(&self, p: BPoint) -> (BPoint, BPoint) {
+        let Some(s) = &self.session else {
+            return ((p.0, 0), (p.0, usize::MAX >> 1));
+        };
+        let t = s.term.lock().unwrap();
+        let g = t.grid();
+        let (start_l, end_l) = logical_line_range(g, p.0);
+        ((start_l, 0), (end_l, usize::MAX >> 1))
+    }
+    /// Semantic word / filename bounds across soft-wrapped lines for double-click selection.
+    fn word_bounds_at(&self, p: BPoint) -> (BPoint, BPoint) {
+        let Some(s) = &self.session else {
+            return (p, p);
+        };
+        let custom_seps = config::get().terminal.word_separators.clone();
+        let t = s.term.lock().unwrap();
+        let g = t.grid();
+        let ncols = g.columns();
+        if ncols == 0 {
+            return (p, p);
+        }
+        let (start_l, end_l) = logical_line_range(g, p.0);
+        let mut flat: Vec<(BPoint, BPoint, char)> = Vec::new();
+        let mut target_idx: Option<usize> = None;
+        for l in start_l..=end_l {
+            let row = &g[Line(l)];
+            for c in 0..ncols {
+                let cell = &row[Column(c)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    if l == p.0 && c == p.1 && !flat.is_empty() {
+                        target_idx = Some(flat.len() - 1);
+                    }
+                    continue;
+                }
+                let end_col = if cell.flags.contains(Flags::WIDE_CHAR) && c + 1 < ncols {
+                    c + 1
+                } else {
+                    c
+                };
+                if l == p.0 && c == p.1 {
+                    target_idx = Some(flat.len());
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                flat.push(((l, c), (l, end_col), ch));
+            }
+        }
+        let Some(idx) = target_idx else {
+            return (p, p);
+        };
+        let chars: Vec<char> = flat.iter().map(|(_, _, ch)| *ch).collect();
+        let (s_idx, e_idx) = semantic_word_span(&chars, idx, &custom_seps);
+        (flat[s_idx].0, flat[e_idx].1)
+    }
+
     pub fn open_ctx_menu(
         &mut self,
         pos: gpui::Point<Pixels>,
         cell: (usize, usize),
         cx: &mut Context<Self>,
     ) {
-        use ssh_term_proto::ctxmenu::{detect_at, resolve, FileObj, Found, Target};
+        use ssh_term_proto::ctxmenu::{
+            detect_at, is_windows_path, looks_like_ls_line, relative_to_cwd, resolve,
+            resolve_selection_paths, FileObj, Found, SelectionPaths, Target,
+        };
+        self.ctx_sel_paths = None;
         let sel = self.selection_text().filter(|s| !s.trim().is_empty());
+        let is_local = matches!(self.spec, Spec::Local);
+        let cwd = self.shell_cwd();
+        let home = is_local
+            .then(|| {
+                std::env::var("USERPROFILE")
+                    .ok()
+                    .or_else(|| std::env::var("HOME").ok())
+            })
+            .flatten();
+        let line_info = self.line_at(cell);
         let mut note = None;
         let target = if let Some(sel) = sel {
+            let detected_path = line_info
+                .as_ref()
+                .and_then(|(line, ci)| detect_at(line, *ci))
+                .and_then(|d| match d.found {
+                    Found::Path { path, .. } => Some(path),
+                    _ => None,
+                });
+            let on_ls_line = line_info
+                .as_ref()
+                .is_some_and(|(line, _)| looks_like_ls_line(line));
+            self.ctx_sel_paths = resolve_selection_paths(
+                &sel,
+                detected_path.as_deref(),
+                cwd.as_deref(),
+                home.as_deref(),
+                on_ls_line,
+                |p| is_local && std::path::Path::new(p).exists(),
+            );
             Target::Selection(sel)
         } else {
             let mut blank = || {
@@ -5359,30 +5462,32 @@ fn clip_caption(s: &str) -> String {
                 }
                 Target::Blank { paste }
             };
-            match self.line_at(cell) {
+            match line_info {
                 None => blank(),
                 Some((line, ci)) => match detect_at(&line, ci).map(|d| d.found) {
                     Some(Found::Url(u)) => Target::Url(u),
                     Some(Found::HostPort { host, port }) => Target::HostPort { host, port },
                     Some(Found::Path { path, .. }) => {
-                        let cwd = self.shell_cwd();
-                        let home = matches!(self.spec, Spec::Local)
-                            .then(|| {
-                                std::env::var("USERPROFILE")
-                                    .ok()
-                                    .or_else(|| std::env::var("HOME").ok())
-                            })
-                            .flatten();
                         let (p, ok) = resolve(&path, cwd.as_deref(), home.as_deref());
                         if !ok {
                             note = Some(t("cm.cwd_unknown").to_string());
                         }
-                        let is_dir = path.ends_with('/');
-                        let p = if p.len() > 1 {
-                            p.trim_end_matches('/').to_string()
+                        let is_dir = path.ends_with('/') || path.ends_with('\\');
+                        let p = if p.len() > 3 || (!is_windows_path(&p) && p.len() > 1) {
+                            p.trim_end_matches(['/', '\\']).to_string()
                         } else {
                             p
                         };
+                        if ok {
+                            if let Some(rel) = relative_to_cwd(&p, cwd.as_deref()) {
+                                if rel != p {
+                                    self.ctx_sel_paths = Some(SelectionPaths {
+                                        full: None,
+                                        relative: Some(rel),
+                                    });
+                                }
+                            }
+                        }
                         Target::Files(vec![FileObj {
                             path: p,
                             is_dir,
@@ -5422,6 +5527,48 @@ fn clip_caption(s: &str) -> String {
         cx.notify();
     }
     fn append_term_ctx_items(&self, m: &mut crate::ctxmenu_view::MenuState) {
+        if let Some(sp) = &self.ctx_sel_paths {
+            let anchor = m
+                .menu
+                .items
+                .iter()
+                .position(|i| i.id == "copy" || i.id == "copy_path");
+            if let Some(pos) = anchor {
+                let group = m.menu.items[pos].group;
+                let mut insert_at = pos + 1;
+                if let Some(full) = &sp.full {
+                    m.menu.items.insert(
+                        insert_at,
+                        ssh_term_proto::ctxmenu::MenuItem {
+                            id: "copy_full_path".into(),
+                            label: t("cm.copy_full_path").into(),
+                            act: ssh_term_proto::ctxmenu::Act::Copy(full.clone()),
+                            missing: vec![],
+                            hint: None,
+                            unknown: false,
+                            custom: false,
+                            group,
+                        },
+                    );
+                    insert_at += 1;
+                }
+                if let Some(rel) = &sp.relative {
+                    m.menu.items.insert(
+                        insert_at,
+                        ssh_term_proto::ctxmenu::MenuItem {
+                            id: "copy_rel_path".into(),
+                            label: t("cm.copy_rel_path").into(),
+                            act: ssh_term_proto::ctxmenu::Act::Copy(rel.clone()),
+                            missing: vec![],
+                            hint: None,
+                            unknown: false,
+                            custom: false,
+                            group,
+                        },
+                    );
+                }
+            }
+        }
         let has_cmd_marks = self
             .session
             .as_ref()
@@ -5895,10 +6042,29 @@ fn clip_caption(s: &str) -> String {
         }
         if self.selecting && ev.pressed_button == Some(MouseButton::Left) {
             let p = self.to_buf(cell);
+            let next = match self.sel_mode {
+                SelMode::Char => None,
+                SelMode::Word => {
+                    let cur = self.word_bounds_at(p);
+                    self.sel_anchor
+                        .map(|(a0, a1)| (a0.min(cur.0), a1.max(cur.1)))
+                        .or(Some(cur))
+                }
+                SelMode::Line => {
+                    let cur = self.line_bounds_at(p);
+                    self.sel_anchor
+                        .map(|(a0, a1)| (a0.min(cur.0), a1.max(cur.1)))
+                        .or(Some(cur))
+                }
+            };
             let changed = {
                 let mut st = self.st.borrow_mut();
-                match st.sel {
-                    Some((a, b)) if b != p => {
+                match (next, st.sel) {
+                    (Some(span), prev) if prev != Some(span) => {
+                        st.sel = Some(span);
+                        true
+                    }
+                    (None, Some((a, b))) if b != p => {
                         st.sel = Some((a, p));
                         true
                     }
@@ -5944,7 +6110,8 @@ fn clip_caption(s: &str) -> String {
         }
         if btn == MouseButton::Left {
             self.selecting = false;
-            let empty = matches!(self.st.borrow().sel, Some((a, b)) if a == b);
+            let empty = self.sel_mode == SelMode::Char
+                && matches!(self.st.borrow().sel, Some((a, b)) if a == b);
             if empty {
                 self.st.borrow_mut().sel = None;
                 self.grid.update(cx, |_, cx| cx.notify());
@@ -8054,9 +8221,140 @@ fn open_path_in_os(path: &std::path::Path) -> bool {
     res.is_ok()
 }
 
+/// Mouse selection granularity for single-, double-, and triple-click drags.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SelMode {
+    Char,
+    Word,
+    Line,
+}
+
+/// Built-in double-click separators (keeps `.`, `-`, `_`, `~`, `+`, `@`, `#`, `$`, `%` and CJK
+/// inside filenames; splits on spaces, quotes, brackets, path slashes, and box-drawing borders).
+const DEFAULT_WORD_SEPARATORS: &str =
+    "/\\()[]{}\"'`<>:;,!?=|*&^，。：；（）【】「」『』《》、！？“”‘’";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Space,
+    Sep,
+    Word,
+}
+
+fn char_class(c: char, custom_seps: &str) -> CharClass {
+    if c.is_whitespace() || c == '\0' {
+        return CharClass::Space;
+    }
+    let is_sep = if custom_seps.is_empty() {
+        DEFAULT_WORD_SEPARATORS.contains(c) || ('\u{2500}'..='\u{257F}').contains(&c)
+    } else {
+        custom_seps.contains(c)
+    };
+    if is_sep {
+        CharClass::Sep
+    } else {
+        CharClass::Word
+    }
+}
+
+/// Inclusive `(start, end)` char indices for semantic double-click selection at `idx`.
+fn semantic_word_span(chars: &[char], idx: usize, custom_seps: &str) -> (usize, usize) {
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = idx.min(chars.len() - 1);
+    let cls = char_class(chars[idx], custom_seps);
+    let mut s = idx;
+    while s > 0 && char_class(chars[s - 1], custom_seps) == cls {
+        s -= 1;
+    }
+    let mut e = idx;
+    while e + 1 < chars.len() && char_class(chars[e + 1], custom_seps) == cls {
+        e += 1;
+    }
+    // Trim a single sentence-ending trailing dot (e.g. `saved foo.log.` -> `foo.log`),
+    // while keeping `.gitignore`, `..`, and `archive.tar.gz` intact.
+    if cls == CharClass::Word && e > s && chars[e] == '.' && chars[e - 1] != '.' && idx < e {
+        e -= 1;
+    }
+    (s, e)
+}
+
+/// Find the inclusive `(start_line, end_line)` buffer line indices of the soft-wrapped logical line
+/// containing `line`.
+fn logical_line_range(
+    g: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    line: i32,
+) -> (i32, i32) {
+    let top = g.topmost_line().0;
+    let bot = g.bottommost_line().0;
+    let ncols = g.columns();
+    if ncols == 0 || line < top || line > bot {
+        return (line, line);
+    }
+    let mut start = line;
+    while start > top && g[Line(start - 1)][Column(ncols - 1)].flags.contains(Flags::WRAPLINE) {
+        start -= 1;
+    }
+    let mut end = line;
+    while end < bot && g[Line(end)][Column(ncols - 1)].flags.contains(Flags::WRAPLINE) {
+        end += 1;
+    }
+    (start, end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pick_word(line: &str, needle: &str, custom_seps: &str) -> String {
+        let byte_pos = line.find(needle).expect("needle in line");
+        let idx = line[..byte_pos].chars().count();
+        let chars: Vec<char> = line.chars().collect();
+        let (s, e) = semantic_word_span(&chars, idx, custom_seps);
+        chars[s..=e].iter().collect()
+    }
+
+    #[test]
+    fn double_click_selects_filename_not_whole_line() {
+        // POSIX `ls -la` output
+        let ls = "-rw-r--r--  1 afeng  staff  1234 Dec  7 14:30 ShellAX-v1.5.4-Setup-x64.exe";
+        assert_eq!(pick_word(ls, "Setup", ""), "ShellAX-v1.5.4-Setup-x64.exe");
+
+        // Multi-dot archive & hidden dotfile
+        assert_eq!(
+            pick_word("drwxr-xr-x 2 root root 4096 .gitignore archive.tar.gz", "gitignore", ""),
+            ".gitignore"
+        );
+        assert_eq!(
+            pick_word("drwxr-xr-x 2 root root 4096 .gitignore archive.tar.gz", "tar", ""),
+            "archive.tar.gz"
+        );
+
+        // Windows PowerShell `dir` output
+        let ps = "-a----        2026/12/7     14:30          5120 Cargo.toml";
+        assert_eq!(pick_word(ps, "Cargo", ""), "Cargo.toml");
+
+        // Path with slashes/backslashes & line numbers -> selects basename only
+        assert_eq!(pick_word("modified:   src/termview.rs:5208", "termview", ""), "termview.rs");
+        assert_eq!(
+            pick_word(r"Opening D:\Workspace\air2\部署说明_v2.md", "部署", ""),
+            "部署说明_v2.md"
+        );
+
+        // Box-drawing table border does not bleed into filename
+        assert_eq!(pick_word("│ package.json │ 1.2 KB │", "package", ""), "package.json");
+
+        // Single-character word stays valid
+        assert_eq!(pick_word("echo a b", "a", ""), "a");
+
+        // Sentence trailing dot trimmed without breaking inner dots
+        assert_eq!(pick_word("Saved report.log.", "report", ""), "report.log");
+
+        // Custom separators allow keeping `/` in selection when desired
+        assert_eq!(pick_word("modified: src/main.rs", "main", " :"), "src/main.rs");
+    }
+
     #[test]
     fn parses_ls_fa_entries() {
         let out = "dir/\ninstall_docker.sh*\nnotes.txt\n.\n..\nlink@\n";

@@ -734,3 +734,86 @@ fn insert_bytes_never_submit() {
     assert_eq!(b[0], 0x15);
     assert!(!b.contains(&b'\n') && !b.contains(&b'\r'));
 }
+
+#[test]
+fn selection_path_resolution_posix_windows_and_ssh() {
+    // 1. Windows `dir` bare filename -> full Windows path + relative `.\Cargo.toml`
+    let win = resolve_selection_paths(
+        "Cargo.toml",
+        None,
+        Some(r"D:\Workspace\air2"),
+        Some(r"C:\Users\Admin"),
+        true,
+        |_| false,
+    )
+    .expect("windows selection paths");
+    assert_eq!(win.full.as_deref(), Some(r"D:\Workspace\air2\Cargo.toml"));
+    assert_eq!(win.relative.as_deref(), Some(r".\Cargo.toml"));
+
+    // 2. Double-clicked basename `termview.rs` inside `src/termview.rs:5208` -> preserves subdir!
+    let sub = resolve_selection_paths(
+        "termview.rs",
+        Some("src/termview.rs"),
+        Some("/Users/afeng/ShellAX"),
+        Some("/Users/afeng"),
+        false,
+        |_| false,
+    )
+    .expect("subdir selection paths");
+    assert_eq!(
+        sub.full.as_deref(),
+        Some("/Users/afeng/ShellAX/src/termview.rs")
+    );
+    assert_eq!(sub.relative.as_deref(), Some("src/termview.rs"));
+
+    // 3. Remote SSH `ls -la` directory without extension -> allowed because on_ls_line is true
+    let ssh_dir = resolve_selection_paths(
+        "dist",
+        None,
+        Some("/var/www/app"),
+        None,
+        true,
+        |_| false,
+    )
+    .expect("ssh ls dir paths");
+    assert_eq!(ssh_dir.full.as_deref(), Some("/var/www/app/dist"));
+    assert_eq!(ssh_dir.relative.as_deref(), Some("./dist"));
+
+    // 4. Local extensionless directory confirmed on disk -> allowed
+    let local_dir = resolve_selection_paths(
+        "scripts",
+        None,
+        Some("/Users/afeng/ShellAX"),
+        Some("/Users/afeng"),
+        false,
+        |p| p == "/Users/afeng/ShellAX/scripts",
+    )
+    .expect("confirmed local dir");
+    assert_eq!(local_dir.full.as_deref(), Some("/Users/afeng/ShellAX/scripts"));
+    assert_eq!(local_dir.relative.as_deref(), Some("./scripts"));
+
+    // 5. Ordinary prose word (not on ls line, not on disk, no extension) -> suppressed
+    assert_eq!(
+        resolve_selection_paths(
+            "hello",
+            None,
+            Some("/Users/afeng/ShellAX"),
+            Some("/Users/afeng"),
+            false,
+            |_| false,
+        ),
+        None
+    );
+
+    // 6. Windows path detector recognizes `D:\Workspace\air2\Cargo.toml`
+    let line = r"Opening D:\Workspace\air2\Cargo.toml:12 now";
+    let col = line.find("Cargo").unwrap();
+    let hit = detect_at(line, col).expect("detect windows path");
+    assert_eq!(
+        hit.found,
+        Found::Path {
+            path: r"D:\Workspace\air2\Cargo.toml".into(),
+            line: Some(12),
+        }
+    );
+}

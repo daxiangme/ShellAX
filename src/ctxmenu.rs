@@ -50,8 +50,8 @@ pub fn quote_path(p: &str) -> String {
 
 // ---------------------------------------------------------------- paths
 pub fn file_name(p: &str) -> &str {
-    let t = p.trim_end_matches('/');
-    t.rsplit('/').next().unwrap_or(t)
+    let t = p.trim_end_matches(['/', '\\']);
+    t.rsplit(['/', '\\']).next().unwrap_or(t)
 }
 pub fn parent_dir(p: &str) -> String {
     let t = p.trim_end_matches('/');
@@ -66,6 +66,60 @@ fn join(dir: &str, name: &str) -> String {
         format!("{dir}{name}")
     } else {
         format!("{dir}/{name}")
+    }
+}
+
+/// True for Windows drive paths (`C:\...`, `C:/...`, `C:`) or UNC paths (`\\server\share`).
+pub fn is_windows_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/'))
+        || p.starts_with(r"\\")
+}
+
+/// Normalize a Windows path lexically (`C:\a\.\b\..\c` -> `C:\a\c`).
+pub fn normalize_windows(p: &str) -> String {
+    let unc = p.starts_with(r"\\");
+    let (prefix, rest) = if unc {
+        (r"\\".to_string(), &p[2..])
+    } else if p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':' {
+        (
+            format!("{}:", p.as_bytes()[0].to_ascii_uppercase() as char),
+            p[2..].trim_start_matches(['\\', '/']),
+        )
+    } else {
+        (String::new(), p)
+    };
+    let abs = unc || !prefix.is_empty();
+    let mut out: Vec<&str> = vec![];
+    for seg in rest.split(['\\', '/']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if out.last().is_some_and(|s| *s != "..") {
+                    out.pop();
+                } else if !abs {
+                    out.push("..");
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    let j = out.join("\\");
+    if unc {
+        format!(r"\\{j}")
+    } else if !prefix.is_empty() {
+        if j.is_empty() {
+            format!("{prefix}\\")
+        } else {
+            format!("{prefix}\\{j}")
+        }
+    } else if j.is_empty() {
+        ".".into()
+    } else {
+        j
     }
 }
 
@@ -97,22 +151,258 @@ pub fn normalize(p: &str) -> String {
 }
 
 /// Resolve a path seen in terminal output: absolute stays, `~/` uses `home`, relative uses the
-/// shell's cwd. Returns (path, resolved?) — unresolved relative paths are kept as typed, which
-/// still works because the command is inserted into the same shell (same cwd).
+/// shell's cwd (supporting both POSIX `/...` and Windows `C:\...` paths).
+/// Returns (path, resolved?) — unresolved relative paths are kept as typed.
 pub fn resolve(path: &str, cwd: Option<&str>, home: Option<&str>) -> (String, bool) {
+    if is_windows_path(path) {
+        return (normalize_windows(path), true);
+    }
     if path.starts_with('/') {
         return (normalize(path), true);
     }
-    if path == "~" || path.starts_with("~/") {
+    if path == "~" || path.starts_with("~/") || path.starts_with(r"~\") {
         return match home {
+            Some(h) if is_windows_path(h) => (
+                normalize_windows(&format!("{h}\\{}", path[1..].trim_start_matches(['/', '\\']))),
+                true,
+            ),
             Some(h) => (normalize(&format!("{h}{}", &path[1..])), true),
             None => (path.to_string(), true),
         };
     }
-    match cwd.filter(|c| c.starts_with('/') || c == &"~" || c.starts_with("~/")) {
-        Some(c) => (normalize(&join(c, path)), true),
-        None => (path.to_string(), false),
+    if let Some(c) = cwd {
+        if is_windows_path(c) {
+            return (normalize_windows(&format!("{c}\\{path}")), true);
+        }
+        if c.starts_with('/') || c == "~" || c.starts_with("~/") {
+            return (normalize(&join(c, path)), true);
+        }
     }
+    (path.to_string(), false)
+}
+
+/// Compute a relative path from `cwd` to `full` when `full` lives under `cwd`.
+/// Direct children in `cwd` are prefixed with `./` (POSIX) or `.\` (Windows);
+/// nested paths omit the leading `./` (e.g. `src/main.rs`).
+pub fn relative_to_cwd(full: &str, cwd: Option<&str>) -> Option<String> {
+    let cwd = cwd?.trim();
+    if cwd.is_empty() {
+        return None;
+    }
+    if is_windows_path(full) && is_windows_path(cwd) {
+        let f = normalize_windows(full);
+        let c = normalize_windows(cwd);
+        let c_trim = c.trim_end_matches('\\');
+        if f.eq_ignore_ascii_case(c_trim) || f.eq_ignore_ascii_case(&c) {
+            return None;
+        }
+        let prefix = format!("{c_trim}\\");
+        if f.len() > prefix.len() && f[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+            let rest = &f[prefix.len()..];
+            if rest.is_empty() {
+                return None;
+            }
+            return Some(if rest.contains('\\') {
+                rest.to_string()
+            } else {
+                format!(".\\{rest}")
+            });
+        }
+        return None;
+    }
+    if (full.starts_with('/') || full.starts_with("~/"))
+        && (cwd.starts_with('/') || cwd == "~" || cwd.starts_with("~/"))
+    {
+        let f = normalize(full);
+        let c = normalize(cwd);
+        let c_trim = c.trim_end_matches('/');
+        if f == c || f == c_trim {
+            return None;
+        }
+        let prefix = if c_trim.is_empty() {
+            "/".to_string()
+        } else {
+            format!("{c_trim}/")
+        };
+        if let Some(rest) = f.strip_prefix(&prefix) {
+            if rest.is_empty() {
+                return None;
+            }
+            return Some(if rest.contains('/') {
+                rest.to_string()
+            } else {
+                format!("./{rest}")
+            });
+        }
+    }
+    None
+}
+
+/// Resolved full & relative file paths derived from a terminal selection (for right-click copy).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionPaths {
+    pub full: Option<String>,
+    pub relative: Option<String>,
+}
+
+/// Heuristic: does `token` look like a filename (extension, dotfile, or common extensionless name)?
+pub fn looks_like_filename(token: &str) -> bool {
+    let t = token.trim();
+    if t.is_empty()
+        || t.contains(['\n', '\r', '\t'])
+        || t.starts_with('-')
+        || t.contains("://")
+        || t.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return false;
+    }
+    let name = file_name(t);
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    // Hidden dotfiles like `.gitignore`, `.env`, `.bashrc`
+    if let Some(rest) = name.strip_prefix('.') {
+        if !rest.is_empty() && rest.chars().any(|c| c.is_alphanumeric()) {
+            return true;
+        }
+    }
+    // Filename with extension like `Cargo.toml`, `a.tar.gz`, `部署.md`
+    if let Some(dot) = name.rfind('.') {
+        if dot > 0 && dot + 1 < name.len() {
+            let ext = &name[dot + 1..];
+            if ext.len() <= 10
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && ext.chars().any(|c| c.is_ascii_alphabetic())
+            {
+                return true;
+            }
+        }
+    }
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "makefile"
+            | "dockerfile"
+            | "readme"
+            | "license"
+            | "changelog"
+            | "cmakelists"
+            | "gemfile"
+            | "rakefile"
+            | "procfile"
+            | "vagrantfile"
+            | "jenkinsfile"
+            | "justfile"
+            | "brewfile"
+            | "authors"
+            | "notice"
+    )
+}
+
+/// True if `line` looks like `ls -l` / `ll` / PowerShell `dir` listing output.
+pub fn looks_like_ls_line(line: &str) -> bool {
+    let t = line.trim_start();
+    // POSIX `ls -l`: `-rw-r--r--`, `drwxr-xr-x`, `lrwxrwxrwx`
+    let b = t.as_bytes();
+    if b.len() >= 10
+        && matches!(b[0], b'-' | b'd' | b'l' | b'b' | b'c' | b'p' | b's')
+        && b[1..10]
+            .iter()
+            .all(|c| matches!(c, b'r' | b'w' | b'x' | b'-' | b's' | b'S' | b't' | b'T'))
+    {
+        return true;
+    }
+    // PowerShell `Get-ChildItem` / `dir`: `d-----`, `-a----`, `l-----`
+    if b.len() >= 6
+        && matches!(b[0], b'd' | b'-' | b'l')
+        && b[1..6]
+            .iter()
+            .all(|c| matches!(c, b'a' | b'r' | b'h' | b's' | b'l' | b'-'))
+        && b[..6].contains(&b'-')
+    {
+        return true;
+    }
+    false
+}
+
+/// Derive full & relative paths for a selected terminal token (e.g., double-clicked filename from `ls`
+/// or inside a path like `src/termview.rs:5208`).
+pub fn resolve_selection_paths(
+    sel: &str,
+    line_detected_path: Option<&str>,
+    cwd: Option<&str>,
+    home: Option<&str>,
+    on_ls_line: bool,
+    exists_local: impl Fn(&str) -> bool,
+) -> Option<SelectionPaths> {
+    let sel = sel.trim();
+    if sel.is_empty()
+        || sel.contains(['\n', '\r'])
+        || sel.starts_with('-')
+        || sel.contains("://")
+        || sel == "."
+        || sel == ".."
+    {
+        return None;
+    }
+
+    // Prefer the enclosing path token on the same line when the user double-clicked its basename
+    // (e.g. double-clicked `termview.rs` inside `src/termview.rs:5208` or `D:\proj\Cargo.toml`).
+    let candidate = match line_detected_path {
+        Some(dp) => {
+            let dp_clean = dp.trim_end_matches(['/', '\\']);
+            if dp_clean == sel || file_name(dp_clean) == sel {
+                dp_clean
+            } else {
+                sel
+            }
+        }
+        None => sel,
+    };
+
+    let (resolved_raw, ok) = resolve(candidate, cwd, home);
+    let resolved = if resolved_raw.len() > 3 || (!is_windows_path(&resolved_raw) && resolved_raw.len() > 1)
+    {
+        resolved_raw.trim_end_matches(['/', '\\']).to_string()
+    } else {
+        resolved_raw
+    };
+
+    let is_confirmed = ok && exists_local(&resolved);
+    let has_path_sep =
+        candidate.contains('/') || candidate.contains('\\') || candidate.starts_with("~/");
+    let has_whitespace = sel.chars().any(char::is_whitespace);
+    if has_whitespace && !is_confirmed {
+        return None;
+    }
+    if !(is_confirmed || has_path_sep || looks_like_filename(sel) || on_ls_line) {
+        return None;
+    }
+
+    let full = ok
+        .then_some(resolved.clone())
+        .filter(|p| p != sel);
+    let mut relative = if ok {
+        relative_to_cwd(&resolved, cwd)
+    } else {
+        None
+    };
+    if relative.is_none()
+        && !candidate.starts_with('/')
+        && !is_windows_path(candidate)
+        && !candidate.starts_with("~/")
+        && candidate != sel
+    {
+        relative = Some(candidate.to_string());
+    }
+    if relative.as_deref() == Some(sel) || relative == full {
+        relative = None;
+    }
+
+    if full.is_none() && relative.is_none() {
+        return None;
+    }
+    Some(SelectionPaths { full, relative })
 }
 
 /// Fallback cwd from a classic `user@host:dir$ ` prompt on the cursor line (`~` kept as is).
@@ -405,6 +695,8 @@ fn detectors() -> &'static [(u8, regex::Regex)] {
         (b'6', regex::Regex::new(r"\[([0-9A-Fa-f:]+:[0-9A-Fa-f:.]*)\](?::(\d{1,5}))?").unwrap()),
         (b'4', regex::Regex::new(r"\b((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})(?::(\d{1,5}))?\b").unwrap()),
         (b'l', regex::Regex::new(r"\b(localhost):(\d{1,5})\b").unwrap()),
+        // Windows drive or backslash relative paths (e.g. `D:\Workspace\air2\Cargo.toml`, `.\src\main.rs`)
+        (b'w', regex::Regex::new(r#"(?:[A-Za-z]:\\|\.{1,2}\\[^\s'"`<>|;:,()\[\]{}]*|[\p{L}\p{N}_.\-]+\\)[^\s'"`<>|;:,()\[\]{}]*(?::\d+){0,2}"#).unwrap()),
         // absolute, ~/, ./, ../ paths (CJK allowed), optional :line
         (b'p', regex::Regex::new(r#"(?:(?:~|\.{1,2})?/|[\p{L}\p{N}_.\-]*\p{L}[\p{L}\p{N}_.\-]*/)[^\s'"`<>|;:,()\[\]{}]*(?::\d+){0,2}|~(?:\s|$)"#).unwrap()),
         // bare file names with an extension: build.log, 配置.yaml, a.tar.gz (optional :line)

@@ -1194,6 +1194,8 @@
 "cm.copy" = "复制"
 "cm.copy_name" = "复制文件名"
 "cm.copy_path" = "复制路径"
+"cm.copy_full_path" = "复制完整路径"
+"cm.copy_rel_path" = "复制相对路径"
 "cm.copy_to" = "复制"
 "cm.cut" = "剪切"
 "cm.curl_get" = "用 curl 下载"

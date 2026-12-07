@@ -228,6 +228,10 @@ pub struct Terminal {
     /// modifier for rectangular selection drag: alt (default) | ctrl (for desktops whose window
     /// manager grabs Alt+drag, e.g. Xfwm / many Linux WMs)
     pub block_select: String,
+    /// Characters treated as word boundaries on terminal double-click selection.
+    /// Empty string uses the built-in filename-friendly default separators.
+    #[serde(default)]
+    pub word_separators: String,
     /// Keyword highlighting on/off and the rules (regex, colour role or #rrggbb, bold).
     pub keyword_highlight: bool,
     pub highlights: Vec<HighlightRule>,
@@ -299,6 +303,7 @@ impl Default for Terminal {
             osc52_write: "allow".into(),
             osc52_read: false,
             block_select: "alt".into(),
+            word_separators: String::new(),
         }
     }
 }

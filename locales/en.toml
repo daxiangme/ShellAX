@@ -1194,6 +1194,8 @@
 "cm.copy" = "Copy"
 "cm.copy_name" = "Copy name"
 "cm.copy_path" = "Copy path"
+"cm.copy_full_path" = "Copy full path"
+"cm.copy_rel_path" = "Copy relative path"
 "cm.copy_to" = "Copy"
 "cm.cut" = "Cut"
 "cm.curl_get" = "Download with curl"
