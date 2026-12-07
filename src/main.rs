@@ -6942,6 +6942,25 @@ impl Render for Root {
                     cx.stop_propagation();
                     return;
                 }
+                if db_view::is_db_find_shortcut(k)
+                    && matches!(this.overlay, Overlay::None)
+                    && !this.settings_active()
+                    && this.sb_modal.is_none()
+                    && this.modal.is_none()
+                    && this.active_in_ws(cx)
+                {
+                    if let Some(db) = this
+                        .tabs
+                        .get(this.active)
+                        .and_then(|t| t.focused.read(cx).db.clone())
+                    {
+                        if db.update(cx, |v, cx| v.handle_find_shortcut(w, cx)) {
+                            w.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                }
                 if ev.keystroke.key == "escape" {
                     let closed_agent_menu = std::mem::take(&mut this.agent_hub.agent_menu);
                     if this.agent_hub.ctx_popover.take().is_some()

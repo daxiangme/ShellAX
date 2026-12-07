@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, App, Context, Entity, FontWeight, SharedString, WeakEntity, Window,
+    div, prelude::*, px, App, Context, Entity, FontWeight, Hsla, ScrollHandle, SharedString,
+    WeakEntity, Window,
 };
 use gpui_component::date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateTime};
 use gpui_component::time_field::{TimeField, TimeFieldEvent, TimeFieldState, TimePrecision};
@@ -441,6 +442,13 @@ pub struct DbView {
     sub: Sub,
     /// Columns with key info (table mode), for editing and the structure view.
     table_cols: Option<Result<Vec<ColumnInfo>, String>>,
+    /// In-page search & highlight for the Structure view / Designer (Cmd+F / Ctrl+F).
+    struct_search_open: bool,
+    struct_search_in: Entity<InputState>,
+    struct_search_cur: usize,
+    struct_search_filter: bool,
+    struct_scroll: ScrollHandle,
+    design_scroll: ScrollHandle,
     ddl: Option<Result<String, String>>,
     ddl_ed: Entity<EditorState>,
     /// DDL text waiting to be put into `ddl_ed` (needs a window, so done at render).
@@ -567,9 +575,26 @@ impl DbView {
         let cell_in = cx.new(|cx| InputState::new(window, cx).placeholder("NULL"));
         let hist_in = cx.new(|cx| InputState::new(window, cx).placeholder(t("db.history_search")));
         let save_in = cx.new(|cx| InputState::new(window, cx).placeholder(t("db.saved_name")));
+        let struct_search_in =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("db.struct_search_ph")));
         let mut subs = vec![];
         // 编辑、滚动后重画，让每条语句的运行图标跟上行位置。
         subs.push(cx.observe(&editor, |_, _, cx| cx.notify()));
+        subs.push(cx.subscribe_in(
+            &struct_search_in,
+            window,
+            |this: &mut Self, _, ev: &InputEvent, _w, cx| match ev {
+                InputEvent::Change => {
+                    this.struct_search_cur = 0;
+                    this.scroll_to_active_struct_match(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.step_struct_match(if *shift { -1 } else { 1 }, cx);
+                }
+                _ => {}
+            },
+        ));
         subs.push(cx.subscribe_in(
             &where_in,
             window,
@@ -636,6 +661,12 @@ impl DbView {
             total: None,
             sub: Sub::Data,
             table_cols: None,
+            struct_search_open: false,
+            struct_search_in,
+            struct_search_cur: 0,
+            struct_search_filter: false,
+            struct_scroll: ScrollHandle::new(),
+            design_scroll: ScrollHandle::new(),
             ddl: None,
             ddl_ed,
             pending_ddl: None,
@@ -1326,6 +1357,9 @@ impl DbView {
             return;
         }
         self.sub = sub;
+        if sub != Sub::Structure {
+            self.struct_search_open = false;
+        }
         if sub == Sub::Ddl && self.ddl.as_ref().is_none_or(|d| d.is_err()) {
             self.load_ddl(cx);
         }
@@ -1333,6 +1367,127 @@ impl DbView {
             self.load_meta(cx);
         }
         cx.notify();
+    }
+
+    /// Open and focus the Structure field search bar (Cmd+F on macOS, Ctrl+F on Windows/Linux).
+    /// Returns `true` when handled (active view is Table Structure / Designer).
+    pub fn handle_find_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !((self.table_mode() || self.creating) && self.sub == Sub::Structure) {
+            return false;
+        }
+        self.struct_search_open = true;
+        self.struct_search_in
+            .update(cx, |s, cx| s.focus(window, cx));
+        self.scroll_to_active_struct_match(cx);
+        cx.notify();
+        true
+    }
+
+    /// Close the Structure field search bar if currently open.
+    pub fn close_struct_search(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.struct_search_open {
+            return false;
+        }
+        self.struct_search_open = false;
+        cx.notify();
+        true
+    }
+
+    fn struct_search_query(&self, cx: &App) -> String {
+        if !self.struct_search_open {
+            return String::new();
+        }
+        self.struct_search_in.read(cx).value().trim().to_string()
+    }
+
+    fn struct_matches(&self, cx: &App) -> Vec<usize> {
+        let q = self.struct_search_query(cx);
+        if q.is_empty() {
+            return Vec::new();
+        }
+        if let Some(d) = &self.design {
+            let owned: Vec<(String, String, String, String)> = d
+                .cols
+                .iter()
+                .map(|col| {
+                    let ty = col
+                        .orig
+                        .as_ref()
+                        .filter(|o| o.generated())
+                        .map(|o| o.type_name.clone())
+                        .unwrap_or_else(|| col.ty.read(cx).value().to_string());
+                    (
+                        col.name.read(cx).value().to_string(),
+                        ty,
+                        col.default.read(cx).value().to_string(),
+                        col.comment.read(cx).value().to_string(),
+                    )
+                })
+                .collect();
+            let refs: Vec<(&str, &str, &str, &str)> = owned
+                .iter()
+                .map(|(a, b, c, d)| (a.as_str(), b.as_str(), c.as_str(), d.as_str()))
+                .collect();
+            return structure_match_indices(&refs, &q);
+        }
+        if let Some(Ok(cols)) = &self.table_cols {
+            let refs: Vec<(&str, &str, &str, &str)> = cols
+                .iter()
+                .map(|col| {
+                    (
+                        col.name.as_str(),
+                        col.type_name.as_str(),
+                        col.default.as_deref().unwrap_or(""),
+                        col.comment.as_str(),
+                    )
+                })
+                .collect();
+            return structure_match_indices(&refs, &q);
+        }
+        Vec::new()
+    }
+
+    fn step_struct_match(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let matches = self.struct_matches(cx);
+        if matches.is_empty() {
+            return;
+        }
+        self.struct_search_cur = step_match_index(self.struct_search_cur, matches.len(), delta);
+        self.scroll_to_active_struct_match(cx);
+        cx.notify();
+    }
+
+    fn scroll_to_active_struct_match(&self, cx: &App) {
+        let matches = self.struct_matches(cx);
+        if matches.is_empty() {
+            return;
+        }
+        let cur_ix = self.struct_search_cur.min(matches.len() - 1);
+        let row_ix = matches[cur_ix];
+        if self.design.is_some() {
+            let mut prefix = 1usize; // "Columns" section header
+            if self.design_err.is_some() {
+                prefix += 1;
+            }
+            if self.create_name.is_some() {
+                prefix += 1;
+            }
+            if self
+                .live
+                .as_ref()
+                .map(|l| l.driver.family())
+                .unwrap_or(ssh_term_proto::assets::Family::Sqlite)
+                == ssh_term_proto::assets::Family::Sqlite
+            {
+                prefix += 1;
+            }
+            let item = prefix + if self.struct_search_filter { cur_ix } else { row_ix };
+            self.design_scroll.scroll_to_item(item);
+        } else {
+            // Child 0 is the sticky table header row.
+            let item = 1 + if self.struct_search_filter { cur_ix } else { row_ix };
+            self.struct_scroll.scroll_to_item(item);
+        }
     }
 
     // ---- staged editing
@@ -2691,7 +2846,31 @@ impl DbView {
                     );
                 }
             } else {
-                row = row.child(div().flex_1()).when(!self.creating, |row| {
+                let find_hint = if cfg!(target_os = "macos") {
+                    format!("{} (⌘F)", t("db.struct_search_btn"))
+                } else {
+                    format!("{} (Ctrl+F)", t("db.struct_search_btn"))
+                };
+                row = row
+                    .child(div().flex_1())
+                    .when(self.sub == Sub::Structure, |row| {
+                        let open = self.struct_search_open;
+                        row.child(
+                            Self::toolbar_btn("dbv-struct-search-btn", IconName::Search, None, "")
+                                .when(open, |d| {
+                                    d.bg(crate::theme::selected_bg()).text_color(c(th.accent))
+                                })
+                                .tooltip(ui::tip(find_hint.clone()))
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    if v.struct_search_open {
+                                        v.close_struct_search(cx);
+                                    } else {
+                                        v.handle_find_shortcut(w, cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .when(!self.creating, |row| {
                     row.child(
                         Self::toolbar_btn("dbv-meta-refresh", IconName::RefreshCw, None, "")
                             .on_click(cx.listener(|v, _, _w, cx| {
@@ -3045,7 +3224,134 @@ impl DbView {
             })
     }
 
-    fn structure_el(&self) -> gpui::AnyElement {
+    fn structure_search_bar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.struct_search_open {
+            return None;
+        }
+        let th = cur();
+        let q = self.struct_search_query(cx);
+        let matches = self.struct_matches(cx);
+        let count_text = if q.is_empty() {
+            String::new()
+        } else if matches.is_empty() {
+            "0 / 0".to_string()
+        } else {
+            let cur_ix = self.struct_search_cur.min(matches.len() - 1) + 1;
+            format!("{cur_ix} / {}", matches.len())
+        };
+        let no_hit = !q.is_empty() && matches.is_empty();
+        let filter_on = self.struct_search_filter;
+
+        Some(
+            div()
+                .id("dbv-struct-searchbar")
+                .px_3()
+                .py(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(ui::SP_2))
+                .bg(crate::theme::sub_bg())
+                .border_b_1()
+                .border_color(crate::theme::divider())
+                .child(icon(IconName::Search, ui::IC_SM, c(th.overlay1)))
+                .child(
+                    div()
+                        .w(px(240.))
+                        .flex_shrink_0()
+                        .child(ui::text_field(&self.struct_search_in, false)),
+                )
+                .when(!count_text.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .min_w(px(44.))
+                            .font_family(ui::mono_family())
+                            .text_size(px(ui::fs_small()))
+                            .text_color(if no_hit { c(th.error) } else { c(th.subtext) })
+                            .child(count_text),
+                    )
+                })
+                .child(
+                    ui::icon_button(
+                        "dbv-ss-prev",
+                        IconName::ChevronUp,
+                        ui::IconBtn::Sm,
+                        t("db.struct_search_prev"),
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| v.step_struct_match(-1, cx))),
+                )
+                .child(
+                    ui::icon_button(
+                        "dbv-ss-next",
+                        IconName::ChevronDown,
+                        ui::IconBtn::Sm,
+                        t("db.struct_search_next"),
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| v.step_struct_match(1, cx))),
+                )
+                .child(
+                    div()
+                        .id("dbv-ss-filter")
+                        .h(px(24.))
+                        .px(px(8.))
+                        .rounded(px(ui::R_MD))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .cursor_pointer()
+                        .bg(if filter_on {
+                            crate::theme::selected_bg()
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .border_1()
+                        .border_color(if filter_on {
+                            crate::theme::active_border()
+                        } else {
+                            crate::theme::divider()
+                        })
+                        .text_size(px(ui::fs_caption()))
+                        .text_color(if filter_on {
+                            c(th.accent)
+                        } else {
+                            c(th.subtext)
+                        })
+                        .when(filter_on, |d| d.font_weight(FontWeight::MEDIUM))
+                        .hover(move |s| {
+                            s.bg(if filter_on {
+                                crate::theme::selected_bg()
+                            } else {
+                                crate::theme::hover_bg()
+                            })
+                            .text_color(if filter_on {
+                                c(cur().accent)
+                            } else {
+                                c(cur().text)
+                            })
+                        })
+                        .child(t("db.struct_search_filter"))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.struct_search_filter = !v.struct_search_filter;
+                            v.scroll_to_active_struct_match(cx);
+                            cx.notify();
+                        })),
+                )
+                .child(div().flex_1())
+                .child(
+                    ui::icon_button(
+                        "dbv-ss-close",
+                        IconName::X,
+                        ui::IconBtn::Sm,
+                        t("ui.close"),
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.close_struct_search(cx);
+                    })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn structure_el(&self, cx: &App) -> gpui::AnyElement {
         let th = cur();
         let cols = match &self.table_cols {
             None => {
@@ -3064,9 +3370,16 @@ impl DbView {
             }
             Some(Ok(c)) => c,
         };
+        let query = self.struct_search_query(cx);
+        let matches = self.struct_matches(cx);
+        let match_set: std::collections::HashSet<usize> = matches.iter().copied().collect();
+        let active_row = (!matches.is_empty())
+            .then(|| matches[self.struct_search_cur.min(matches.len() - 1)]);
+        let filter_only = !query.is_empty() && self.struct_search_filter;
+
         let widths = [36., 180., 200., 60., 50., 180.];
-        let cell = |w: f32, s: String, color| {
-            div()
+        let cell = |w: f32, s: String, color: Hsla, highlight: bool, is_active: bool| {
+            let mut d = div()
                 .w(px(w))
                 .flex_shrink_0()
                 .px_2()
@@ -3075,12 +3388,18 @@ impl DbView {
                 .text_ellipsis()
                 .font_family(ui::mono_family())
                 .text_size(px(ui::fs_mono()))
-                .text_color(color)
-                .child(s)
+                .text_color(color);
+            if highlight && !query.is_empty() {
+                d = d.child(highlighted_runs_el(&s, &query, color, is_active));
+            } else {
+                d = d.child(s);
+            }
+            d
         };
         let hcell = |w: f32, s: String| div().w(px(w)).flex_shrink_0().px_2().child(s);
         let mut list = div()
             .id("dbv-structure")
+            .track_scroll(&self.struct_scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -3100,7 +3419,21 @@ impl DbView {
         }
         hr = hr.child(div().flex_1().px_2().child(t("db.col_comment")));
         list = list.child(hr);
+        let mut shown = 0usize;
         for (i, col) in cols.iter().enumerate() {
+            let is_match = match_set.contains(&i);
+            if filter_only && !is_match {
+                continue;
+            }
+            shown += 1;
+            let is_active = active_row == Some(i);
+            let row_bg = if is_active {
+                Some(crate::theme::selected_bg())
+            } else if is_match {
+                Some(c(th.warning).opacity(0.08))
+            } else {
+                None
+            };
             list = list.child(
                 div()
                     .h(px(26.))
@@ -3108,9 +3441,28 @@ impl DbView {
                     .items_center()
                     .border_b_1()
                     .border_color(crate::theme::divider())
-                    .child(cell(widths[0], (i + 1).to_string(), c(th.overlay0)))
-                    .child(cell(widths[1], col.name.clone(), c(th.text)))
-                    .child(cell(widths[2], col.type_name.clone(), c(th.ansi[6])))
+                    .when_some(row_bg, |d, bg| d.bg(bg))
+                    .child(cell(
+                        widths[0],
+                        (i + 1).to_string(),
+                        if is_active { c(th.accent) } else { c(th.overlay0) },
+                        false,
+                        is_active,
+                    ))
+                    .child(cell(
+                        widths[1],
+                        col.name.clone(),
+                        if is_active { c(th.accent) } else { c(th.text) },
+                        true,
+                        is_active,
+                    ))
+                    .child(cell(
+                        widths[2],
+                        col.type_name.clone(),
+                        c(th.ansi[6]),
+                        true,
+                        is_active,
+                    ))
                     .child(cell(
                         widths[3],
                         match col.nullable {
@@ -3119,6 +3471,8 @@ impl DbView {
                             None => String::new(),
                         },
                         c(th.subtext),
+                        false,
+                        is_active,
                     ))
                     .child(cell(
                         widths[4],
@@ -3128,11 +3482,15 @@ impl DbView {
                             String::new()
                         },
                         c(th.warning),
+                        false,
+                        is_active,
                     ))
                     .child(cell(
                         widths[5],
                         col.default.clone().unwrap_or_default(),
                         c(th.subtext),
+                        true,
+                        is_active,
                     ))
                     .child(
                         div()
@@ -3144,8 +3502,26 @@ impl DbView {
                             .text_ellipsis()
                             .text_size(px(ui::fs_small()))
                             .text_color(c(th.overlay1))
-                            .child(col.comment.clone()),
+                            .child(if !query.is_empty() {
+                                highlighted_runs_el(
+                                    &col.comment,
+                                    &query,
+                                    c(th.overlay1),
+                                    is_active,
+                                )
+                            } else {
+                                div().child(col.comment.clone()).into_any_element()
+                            }),
                     ),
+            );
+        }
+        if filter_only && shown == 0 {
+            list = list.child(
+                div()
+                    .p_4()
+                    .text_size(px(ui::fs_small()))
+                    .text_color(c(th.overlay1))
+                    .child(t("db.struct_search_empty")),
             );
         }
         list.into_any_element()
@@ -3242,6 +3618,7 @@ impl DbView {
         };
         let mut list = div()
             .id("dbv-design")
+            .track_scroll(&self.design_scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -3280,10 +3657,33 @@ impl DbView {
                     .child(t("db.design_sqlite_note")),
             );
         }
+        let d_query = self.struct_search_query(cx);
+        let d_matches = self.struct_matches(cx);
+        let d_match_set: std::collections::HashSet<usize> = d_matches.iter().copied().collect();
+        let d_active_row = (!d_matches.is_empty())
+            .then(|| d_matches[self.struct_search_cur.min(d_matches.len() - 1)]);
+        let d_filter_only = !d_query.is_empty() && self.struct_search_filter;
+
         list = list.child(section(t("db.design_cols").into()));
         for (i, col) in d.cols.iter().enumerate() {
+            let is_match = d_match_set.contains(&i);
+            if d_filter_only && !is_match {
+                continue;
+            }
+            let is_active = d_active_row == Some(i);
             let locked = col.orig.as_ref().is_some_and(|o| o.generated());
-            let mut r = row(col.dropped, col.orig.is_none()).child(field(&col.name, 150.));
+            let mut r = row(col.dropped, col.orig.is_none())
+                .when(is_active, |d| {
+                    d.rounded(px(ui::R_MD))
+                        .px_1()
+                        .bg(crate::theme::selected_bg())
+                })
+                .when(!is_active && is_match, |d| {
+                    d.rounded(px(ui::R_MD))
+                        .px_1()
+                        .bg(c(th.warning).opacity(0.10))
+                })
+                .child(field(&col.name, 150.));
             r = if locked {
                 r.child(
                     div().w(px(150.)).px_2().text_color(c(th.overlay1)).child(
@@ -4117,7 +4517,12 @@ impl Render for DbView {
         let th = cur();
         let mut root = div()
             .id("db-view")
-            .capture_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, _w, cx| {
+            .capture_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, w, cx| {
+                if is_db_find_shortcut(&e.keystroke) && v.handle_find_shortcut(w, cx) {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if e.keystroke.key != "escape" {
                     return;
                 }
@@ -4126,6 +4531,8 @@ impl Render for DbView {
                     cx.stop_propagation();
                 } else if v.pop.take().is_some() {
                     cx.notify();
+                    cx.stop_propagation();
+                } else if v.close_struct_search(cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -4137,17 +4544,25 @@ impl Render for DbView {
         root = root.child(self.header(window, cx));
         if self.table_mode() || self.creating {
             let body: gpui::AnyElement = match self.sub {
-                Sub::Structure if self.design.is_some() => self.design_el(cx),
-                Sub::Structure => match &self.design_err {
-                    Some(e) => div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .child(ui::notice(ui::Notice::Error, e.clone()).mt(px(ui::SP_2)))
-                        .child(self.structure_el())
-                        .into_any_element(),
-                    None => self.structure_el(),
-                },
+                Sub::Structure if self.design.is_some() => div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .children(self.structure_search_bar(cx))
+                    .child(self.design_el(cx))
+                    .into_any_element(),
+                Sub::Structure => div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .children(self.structure_search_bar(cx))
+                    .when_some(self.design_err.clone(), |d, e| {
+                        d.child(ui::notice(ui::Notice::Error, e).mt(px(ui::SP_2)))
+                    })
+                    .child(self.structure_el(cx))
+                    .into_any_element(),
                 Sub::Ddl => self.ddl_el(),
                 Sub::Data => match (&self.conn_err, &self.error) {
                     (Some(e), _) | (None, Some(e)) => ui::notice(ui::Notice::Error, e.clone())
@@ -4278,6 +4693,108 @@ impl Render for DbView {
     }
 }
 
+pub(crate) fn is_db_find_shortcut(k: &gpui::Keystroke) -> bool {
+    k.key.eq_ignore_ascii_case("f")
+        && !k.modifiers.alt
+        && !k.modifiers.shift
+        && ((cfg!(target_os = "macos") && k.modifiers.platform && !k.modifiers.control)
+            || (!cfg!(target_os = "macos") && k.modifiers.control && !k.modifiers.platform))
+}
+
+/// Split `text` into `(segment, is_match)` runs using Unicode-safe case-insensitive matching.
+fn split_highlight_runs(text: &str, query: &str) -> Vec<(String, bool)> {
+    let q_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if q_chars.is_empty() || text.is_empty() {
+        return vec![(text.to_string(), false)];
+    }
+    let orig: Vec<char> = text.chars().collect();
+    // Map each lowercase char back to its originating index in `orig`.
+    let mut lower: Vec<char> = Vec::with_capacity(orig.len());
+    let mut origin_ix: Vec<usize> = Vec::with_capacity(orig.len());
+    for (i, &ch) in orig.iter().enumerate() {
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+            origin_ix.push(i);
+        }
+    }
+    let mut matched = vec![false; orig.len()];
+    let qlen = q_chars.len();
+    let mut pos = 0;
+    while pos + qlen <= lower.len() {
+        if lower[pos..pos + qlen] == q_chars[..] {
+            let s = origin_ix[pos];
+            let e = origin_ix[pos + qlen - 1];
+            for flag in &mut matched[s..=e] {
+                *flag = true;
+            }
+            pos += qlen;
+        } else {
+            pos += 1;
+        }
+    }
+    let mut runs: Vec<(String, bool)> = Vec::new();
+    for (ch, hit) in orig.into_iter().zip(matched) {
+        if let Some((last_s, last_hit)) = runs.last_mut() {
+            if *last_hit == hit {
+                last_s.push(ch);
+                continue;
+            }
+        }
+        runs.push((ch.to_string(), hit));
+    }
+    runs
+}
+
+/// Indices of structure columns whose name, type, default, or comment contains `query` (case-insensitive).
+fn structure_match_indices(rows: &[(&str, &str, &str, &str)], query: &str) -> Vec<usize> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let q_low = q.to_lowercase();
+    rows.iter()
+        .enumerate()
+        .filter_map(|(i, (name, ty, def, comment))| {
+            let hit = name.to_lowercase().contains(&q_low)
+                || ty.to_lowercase().contains(&q_low)
+                || def.to_lowercase().contains(&q_low)
+                || comment.to_lowercase().contains(&q_low);
+            hit.then_some(i)
+        })
+        .collect()
+}
+
+fn step_match_index(cur: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let len_i = len as isize;
+    let cur_i = (cur % len) as isize;
+    (((cur_i + delta) % len_i + len_i) % len_i) as usize
+}
+
+fn highlighted_runs_el(text: &str, query: &str, base_color: Hsla, is_active: bool) -> gpui::AnyElement {
+    let th = cur();
+    let runs = split_highlight_runs(text, query);
+    let mut row = div().flex().items_center().min_w_0();
+    for (seg, hit) in runs {
+        if hit {
+            row = row.child(
+                div()
+                    .px(px(2.))
+                    .rounded(px(3.))
+                    .bg(c(th.warning).opacity(if is_active { 0.42 } else { 0.22 }))
+                    .text_color(c(th.text))
+                    .when(is_active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .child(seg),
+            );
+        } else {
+            row = row.child(div().text_color(base_color).child(seg));
+        }
+    }
+    row.into_any_element()
+}
+
 #[cfg(test)]
 mod split_tests {
     use super::*;
@@ -4287,5 +4804,42 @@ mod split_tests {
         assert_eq!(split_ratio(0., 600.), 0.1);
         assert_eq!(split_ratio(600., 600.), 0.9);
         assert_eq!(split_ratio(50., 100.), EDITOR_RATIO);
+    }
+
+    #[test]
+    fn structure_search_matches_and_highlights_fields() {
+        let rows = [
+            ("id", "bigint", "", "主键"),
+            ("created_at", "timestamp", "CURRENT_TIMESTAMP", "创建时间"),
+            ("user_name", "varchar(64)", "", "用户名称"),
+            ("updated_at", "timestamp", "", "更新时间"),
+        ];
+        assert_eq!(structure_match_indices(&rows, "AT"), vec![1, 3]);
+        assert_eq!(structure_match_indices(&rows, "用户"), vec![2]);
+        assert_eq!(structure_match_indices(&rows, "varchar"), vec![2]);
+        assert_eq!(structure_match_indices(&rows, "current_"), vec![1]);
+        assert!(structure_match_indices(&rows, "   ").is_empty());
+
+        assert_eq!(
+            split_highlight_runs("created_at", "AT"),
+            vec![
+                ("cre".into(), false),
+                ("at".into(), true),
+                ("ed_".into(), false),
+                ("at".into(), true),
+            ]
+        );
+        assert_eq!(
+            split_highlight_runs("用户名称_ID", "名称"),
+            vec![
+                ("用户".into(), false),
+                ("名称".into(), true),
+                ("_ID".into(), false),
+            ]
+        );
+
+        assert_eq!(step_match_index(0, 3, 1), 1);
+        assert_eq!(step_match_index(2, 3, 1), 0);
+        assert_eq!(step_match_index(0, 3, -1), 2);
     }
 }

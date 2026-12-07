@@ -6480,8 +6480,21 @@ impl Render for TermView {
                 .into_any_element();
         }
         if let Some(v) = self.db.clone() {
+            let db_key = v.clone();
             return div()
                 .track_focus(&self.focus)
+                .capture_key_down(cx.listener(move |_, ev: &KeyDownEvent, w, cx| {
+                    if crate::db_view::is_db_find_shortcut(&ev.keystroke)
+                        && db_key.update(cx, |db, cx| db.handle_find_shortcut(w, cx))
+                    {
+                        w.prevent_default();
+                        cx.stop_propagation();
+                    } else if ev.keystroke.key == "escape"
+                        && db_key.update(cx, |db, cx| db.close_struct_search(cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
                 .flex_1()
                 .size_full()
                 .flex()
