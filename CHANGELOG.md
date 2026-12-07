@@ -6,6 +6,21 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.5.7
+
+### 新增与优化
+
+- **数据库表数据「删除模式」**：数据表浏览工具栏新增删除模式入口，进入后支持左侧复选框多选记录（点击行切换、全选本页、反选、清空）并批量生成 `DELETE` SQL 经二次确认后事务执行；内置「条件删除 WHERE」输入框（支持列名自动补全与一键带入当前筛选），自动生成 `DELETE` SQL 并先通过只读 `SELECT COUNT(*)` 预校验命中行数后再二次确认执行；存在已选记录或未执行条件时，退出、按 `Esc`、切页或刷新均弹出二次提醒防止误操作。
+
+### 问题修复
+
+- **SSH 连接失败编辑主机后自动重连**：修复从连接失败提示面板点击「编辑主机」保存后不会按最新主机配置自动重连，以及手动点击「重试」仍复用旧连接参数的问题。
+
+### English
+
+- **Database Table Delete Mode**: Added a dedicated Delete Mode to the table data browser with a checkbox column for multi-selecting rows (click row to toggle, Select All, Invert, Clear) and batch `DELETE` SQL confirmation; also includes a conditional `DELETE WHERE` input (with column autocomplete and one-click copy from the active filter) that generates `DELETE` SQL and runs a read-only `SELECT COUNT(*)` dry-run preview before execution. Leaving Delete Mode with unchecked/unexecuted selections or conditions prompts for confirmation.
+- **Auto-reconnect after editing a failed SSH host**: Saving a host edited from an SSH connection error overlay now automatically reconnects the pane in place using the updated host settings; clicking **Retry** also refreshes `SshTarget` from the latest saved configuration.
+
 ## 1.5.6
 
 ### 新增与优化

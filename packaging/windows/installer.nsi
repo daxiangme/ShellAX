@@ -9,7 +9,7 @@ SetCompressorDictSize 64
 !include "LogicLib.nsh"
 
 !define APP "ShellAX"
-!define VER "1.5.6"
+!define VER "1.5.7"
 !ifndef EDITION
   !define EDITION "full"
 !endif
