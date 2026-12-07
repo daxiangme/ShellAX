@@ -1669,27 +1669,11 @@ impl Root {
                         return;
                     }
                     termview::TermEvent::RetryConnect => {
-                        let spec = pane.read(cx).spec.clone();
-                        if let Some(ti) = this
-                            .tabs
-                            .iter()
-                            .position(|t| t.layout.leaves().iter().any(|x| x == pane))
-                        {
-                            let np = this.open_pane(spec, w, cx);
-                            let tab = &mut this.tabs[ti];
-                            if tab.layout.replace(pane, np.clone()) {
-                                if tab.focused == *pane {
-                                    tab.focused = np.clone();
-                                }
-                                if tab.zoomed == Some(pane.entity_id()) {
-                                    tab.zoomed = Some(np.entity_id());
-                                }
-                            }
-                            this.end_pane(pane, w, cx);
-                            let fh = np.read(cx).focus.clone();
-                            w.focus(&fh, cx);
-                            cx.notify();
-                        }
+                        let spec = match &pane.read(cx).spec {
+                            Spec::Ssh(t) => this.refresh_ssh_spec(t),
+                            other => other.clone(),
+                        };
+                        this.reconnect_pane_with_spec(pane, spec, w, cx);
                         return;
                     }
                     termview::TermEvent::EditHost => {
@@ -1704,7 +1688,13 @@ impl Root {
                                         .find(|(_, x)| x.host == t.host && x.port == t.port)
                                 })
                                 .map(|(h, _)| h.clone());
-                            this.open_host_dialog(name, None, w, cx);
+                            this.open_host_dialog_for_pane(
+                                name,
+                                None,
+                                Some(pane.downgrade()),
+                                w,
+                                cx,
+                            );
                         }
                         return;
                     }
@@ -4538,10 +4528,71 @@ impl Root {
         self.overlay = Overlay::Palette(p);
         cx.notify();
     }
+    /// Look up the latest saved `SshTarget` for a host that may have just been edited.
+    fn refresh_ssh_spec(&self, old: &SshTarget) -> Spec {
+        let lbl = old.label();
+        let all = self.host_targets();
+        let fresh = all
+            .iter()
+            .find(|(_, x)| x.label() == lbl)
+            .or_else(|| {
+                all.iter()
+                    .find(|(_, x)| x.host == old.host && x.port == old.port)
+            })
+            .map(|(_, x)| x.clone())
+            .unwrap_or_else(|| old.clone());
+        Spec::Ssh(fresh)
+    }
+
+    /// Replace an existing (typically failed) pane in place with a fresh connection using `spec`.
+    fn reconnect_pane_with_spec(
+        &mut self,
+        pane: &Entity<TermView>,
+        spec: Spec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.block_proxy(&spec, false, window, cx) {
+            return;
+        }
+        let Some(ti) = self
+            .tabs
+            .iter()
+            .position(|t| t.layout.leaves().iter().any(|x| x == pane))
+        else {
+            return;
+        };
+        let np = self.open_pane(spec, window, cx);
+        let tab = &mut self.tabs[ti];
+        if tab.layout.replace(pane, np.clone()) {
+            if tab.focused == *pane {
+                tab.focused = np.clone();
+            }
+            if tab.zoomed == Some(pane.entity_id()) {
+                tab.zoomed = Some(np.entity_id());
+            }
+        }
+        self.end_pane(pane, window, cx);
+        let fh = np.read(cx).focus.clone();
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
     fn open_host_dialog(
         &mut self,
         existing: Option<HostEntry>,
         group: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_host_dialog_for_pane(existing, group, None, window, cx);
+    }
+
+    fn open_host_dialog_for_pane(
+        &mut self,
+        existing: Option<HostEntry>,
+        group: Option<String>,
+        reconnect_pane: Option<gpui::WeakEntity<TermView>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4550,11 +4601,23 @@ impl Root {
         self._subs.push(cx.subscribe_in(
             &d,
             window,
-            |this, _, ev: &HostEvent, window, cx| match ev {
+            move |this, _, ev: &HostEvent, window, cx| match ev {
                 HostEvent::Saved(n) => {
                     this.log("host.save", n);
                     this.toast(tf("main.host_saved", &[("n", &n)]), cx);
                     this.close_overlay(window, cx);
+                    if let Some(pane) = reconnect_pane.as_ref().and_then(|w| w.upgrade()) {
+                        let all = this.host_targets();
+                        let fresh = all
+                            .iter()
+                            .find(|(h, _)| h.name == *n)
+                            .map(|(_, t)| Spec::Ssh(t.clone()))
+                            .unwrap_or_else(|| match &pane.read(cx).spec {
+                                Spec::Ssh(t) => this.refresh_ssh_spec(t),
+                                other => other.clone(),
+                            });
+                        this.reconnect_pane_with_spec(&pane, fresh, window, cx);
+                    }
                 }
                 HostEvent::Deleted(n) => {
                     this.log("host.delete", n);
