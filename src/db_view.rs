@@ -40,6 +40,10 @@ pub struct Grid {
     edits: HashMap<(usize, usize), Option<String>>,
     /// Loaded rows marked for deletion.
     deleted: BTreeSet<usize>,
+    /// Multi-select Delete Mode active in this table grid.
+    delete_mode: bool,
+    /// Loaded rows checked in Delete Mode.
+    del_selected: BTreeSet<usize>,
     /// New rows (shown after the loaded ones): column -> value for the cells the user set.
     added: Vec<HashMap<usize, Option<String>>>,
 }
@@ -66,6 +70,8 @@ impl Grid {
             owner,
             edits: HashMap::new(),
             deleted: BTreeSet::new(),
+            delete_mode: false,
+            del_selected: BTreeSet::new(),
             added: vec![],
         }
     }
@@ -104,6 +110,7 @@ impl Grid {
     fn clear_staged(&mut self) {
         self.edits.clear();
         self.deleted.clear();
+        self.del_selected.clear();
         self.added.clear();
     }
     fn set(&mut self, cols: Vec<ColumnInfo>, rows: Vec<Vec<Option<String>>>) {
@@ -171,22 +178,28 @@ fn cell_display(v: Option<&str>) -> String {
 
 impl TableDelegate for Grid {
     fn columns_count(&self, _: &App) -> usize {
-        self.cols.len()
+        self.cols.len() + usize::from(self.delete_mode)
     }
     fn rows_count(&self, _: &App) -> usize {
         self.rows.len() + self.added.len()
     }
     fn column(&self, i: usize, _: &App) -> Column {
-        let ci = &self.cols[i];
+        if self.delete_mode && i == 0 {
+            return Column::new(SharedString::from("del-sel"), SharedString::from("✓"))
+                .width(px(38.))
+                .resizable(false);
+        }
+        let di = i - usize::from(self.delete_mode);
+        let ci = &self.cols[di];
         let mut col = Column::new(
-            SharedString::from(format!("c{i}")),
+            SharedString::from(format!("c{di}")),
             SharedString::from(ci.name.clone()),
         )
-        .width(px(self.widths.get(i).copied().unwrap_or(120.)))
+        .width(px(self.widths.get(di).copied().unwrap_or(120.)))
         .resizable(true)
         .sortable();
         if let Some((s, desc)) = self.sort {
-            if s == i {
+            if s == di {
                 col = if desc {
                     col.descending()
                 } else {
@@ -203,10 +216,14 @@ impl TableDelegate for Grid {
         _w: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
+        if self.delete_mode && col == 0 {
+            return;
+        }
+        let data_col = col - usize::from(self.delete_mode);
         let prev = self.sort;
         self.sort = match sort {
-            ColumnSort::Ascending => Some((col, false)),
-            ColumnSort::Descending => Some((col, true)),
+            ColumnSort::Ascending => Some((data_col, false)),
+            ColumnSort::Descending => Some((data_col, true)),
             ColumnSort::Default => None,
         };
         if self.server_sort {
@@ -242,7 +259,43 @@ impl TableDelegate for Grid {
         _cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let th = cur();
-        let (v, mark) = self.shown(row, col);
+        if self.delete_mode && col == 0 {
+            let checked = row < self.rows.len() && self.del_selected.contains(&row);
+            return div()
+                .w_full()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(checked, |d| d.bg(c(th.error).opacity(0.12)))
+                .when(row < self.rows.len(), |d| {
+                    d.child(
+                        div()
+                            .size(px(14.))
+                            .rounded(px(ui::R_SM))
+                            .border_1()
+                            .border_color(if checked {
+                                c(th.error)
+                            } else {
+                                crate::theme::control_border()
+                            })
+                            .bg(if checked {
+                                c(th.error)
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(checked, |b| b.child(icon(IconName::Check, 10., gpui::white()))),
+                    )
+                })
+                .into_any_element();
+        }
+        let data_col = col - usize::from(self.delete_mode);
+        let del_checked = self.delete_mode && row < self.rows.len() && self.del_selected.contains(&row);
+        let (v, mark) = self.shown(row, data_col);
         let text = if mark == Mark::Default {
             t("db.default_value").to_string()
         } else {
@@ -258,6 +311,7 @@ impl TableDelegate for Grid {
             .text_ellipsis()
             .font_family(ui::mono_family())
             .text_size(px(ui::fs_mono()))
+            .when(self.delete_mode, |d| d.cursor_pointer())
             .when(v.is_none(), |d| d.italic().text_color(c(th.overlay0)))
             .when(mark == Mark::Edited, |d| d.bg(c(th.warning).opacity(0.22)))
             .when(mark == Mark::Added || mark == Mark::Default, |d| {
@@ -268,10 +322,24 @@ impl TableDelegate for Grid {
                     .text_color(c(th.error))
                     .bg(c(th.error).opacity(0.10))
             })
+            .when(del_checked && mark != Mark::Deleted, |d| {
+                d.bg(c(th.error).opacity(0.12)).text_color(c(th.error))
+            })
             .child(text)
+            .into_any_element()
     }
     fn cell_text(&self, row: usize, col: usize, _: &App) -> String {
-        self.shown(row, col).0.unwrap_or_else(|| "NULL".into())
+        if self.delete_mode && col == 0 {
+            return if row < self.rows.len() && self.del_selected.contains(&row) {
+                "✓".into()
+            } else {
+                String::new()
+            };
+        }
+        let data_col = col - usize::from(self.delete_mode);
+        self.shown(row, data_col)
+            .0
+            .unwrap_or_else(|| "NULL".into())
     }
     fn render_empty(
         &mut self,
@@ -330,6 +398,14 @@ enum Next {
     Sort(Option<(usize, bool)>),
 }
 
+/// What to do after confirming exit from Delete Mode with unsaved selections/condition.
+#[derive(Clone, Copy)]
+enum DeleteExitNext {
+    StayData,
+    SwitchSub(Sub),
+    Next(Next),
+}
+
 /// Something waiting for the user's OK.
 enum Ask {
     /// Staged edits would be lost.
@@ -345,6 +421,18 @@ enum Ask {
         stmts: Vec<String>,
         rows: usize,
         file: String,
+    },
+    /// Delete Mode execution confirmation (batch multi-select or conditional WHERE delete).
+    DeleteConfirm {
+        stmts: Vec<String>,
+        affected: Option<u64>,
+        by_condition: bool,
+    },
+    /// Leaving Delete Mode while rows are checked or a condition is typed without executing.
+    ExitDelete {
+        selected: usize,
+        has_cond: bool,
+        after: DeleteExitNext,
     },
 }
 
@@ -453,6 +541,11 @@ pub struct DbView {
     ddl_ed: Entity<EditorState>,
     /// DDL text waiting to be put into `ddl_ed` (needs a window, so done at render).
     pending_ddl: Option<String>,
+    /// Table mode Delete Mode state (multi-select rows + conditional DELETE preview).
+    delete_mode: bool,
+    del_where_in: Entity<EditorState>,
+    del_note: Option<String>,
+    del_counting: bool,
     cell_in: Entity<InputState>,
     sel: Option<(usize, usize)>,
     edit_note: Option<String>,
@@ -573,6 +666,19 @@ impl DbView {
             e
         });
         let cell_in = cx.new(|cx| InputState::new(window, cx).placeholder("NULL"));
+        let del_where_in = cx.new(|cx| {
+            let mut e = EditorState::new(window, cx)
+                .line_number(false)
+                .folding(false)
+                .soft_wrap(false)
+                .searchable(false)
+                .submit_on_enter(true)
+                .placeholder(t("db.del_cond_ph"));
+            e.lsp_mut().completion_provider = Some(Rc::new(crate::db_editor::WhereCompletion(
+                where_cols.clone(),
+            )));
+            e
+        });
         let hist_in = cx.new(|cx| InputState::new(window, cx).placeholder(t("db.history_search")));
         let save_in = cx.new(|cx| InputState::new(window, cx).placeholder(t("db.saved_name")));
         let struct_search_in =
@@ -632,11 +738,22 @@ impl DbView {
             },
         ));
         subs.push(cx.subscribe_in(
+            &del_where_in,
+            window,
+            |this: &mut Self, _, ev: &InputEvent, _w, cx| match ev {
+                InputEvent::PressEnter { .. } => this.prepare_conditional_delete(cx),
+                InputEvent::Focus | InputEvent::Blur | InputEvent::Change => cx.notify(),
+            },
+        ));
+        subs.push(cx.subscribe_in(
             &grid,
             window,
             |this: &mut Self, _, ev: &TableEvent, w, cx| match ev {
                 TableEvent::SelectCell(r, col) => this.select_cell(*r, *col, w, cx),
                 TableEvent::DoubleClickedCell(r, col) => {
+                    if this.delete_mode {
+                        return;
+                    }
                     this.select_cell(*r, *col, w, cx);
                     this.cell_in.update(cx, |s, cx| s.focus(w, cx));
                 }
@@ -670,6 +787,10 @@ impl DbView {
             ddl: None,
             ddl_ed,
             pending_ddl: None,
+            delete_mode: false,
+            del_where_in,
+            del_note: None,
+            del_counting: false,
             cell_in,
             sel: None,
             edit_note: None,
@@ -900,8 +1021,12 @@ impl DbView {
             0
         }
     }
-    /// Reload / re-filter, asking first when staged edits would be lost.
+    /// Reload / re-filter, asking first when staged edits or Delete Mode selections would be lost.
     fn guarded(&mut self, next: Next, cx: &mut Context<Self>) {
+        if self.delete_mode && self.has_unsaved_delete_state(cx) {
+            self.request_exit_delete_mode(DeleteExitNext::Next(next), cx);
+            return;
+        }
         if self.pending(cx) > 0 {
             self.ask = Some(Ask::Discard(next));
             cx.notify();
@@ -1356,6 +1481,13 @@ impl DbView {
             cx.notify();
             return;
         }
+        if sub != Sub::Data && self.delete_mode {
+            if self.has_unsaved_delete_state(cx) {
+                self.request_exit_delete_mode(DeleteExitNext::SwitchSub(sub), cx);
+                return;
+            }
+            self.exit_delete_mode_now(cx);
+        }
         self.sub = sub;
         if sub != Sub::Structure {
             self.struct_search_open = false;
@@ -1366,6 +1498,247 @@ impl DbView {
         if sub == Sub::Structure && self.table_cols.as_ref().is_none_or(|d| d.is_err()) {
             self.load_meta(cx);
         }
+        cx.notify();
+    }
+
+    // ---- Delete Mode (multi-select rows + conditional WHERE DELETE with confirmation)
+    fn del_selected_count(&self, cx: &App) -> usize {
+        self.grid.read(cx).delegate().del_selected.len()
+    }
+
+    fn del_has_condition(&self, cx: &App) -> bool {
+        !self.del_where_in.read(cx).value().trim().is_empty()
+    }
+
+    fn has_unsaved_delete_state(&self, cx: &App) -> bool {
+        self.del_selected_count(cx) > 0 || self.del_has_condition(cx)
+    }
+
+    fn enter_delete_mode(&mut self, cx: &mut Context<Self>) {
+        if self.read_only || !self.table_mode() {
+            return;
+        }
+        self.delete_mode = true;
+        self.del_note = None;
+        self.sel = None;
+        self.grid.update(cx, |s, cx| {
+            let d = s.delegate_mut();
+            d.delete_mode = true;
+            d.del_selected.clear();
+            s.refresh(cx);
+        });
+        cx.notify();
+    }
+
+    fn exit_delete_mode_now(&mut self, cx: &mut Context<Self>) {
+        self.delete_mode = false;
+        self.del_note = None;
+        self.del_counting = false;
+        self.grid.update(cx, |s, cx| {
+            let d = s.delegate_mut();
+            d.delete_mode = false;
+            d.del_selected.clear();
+            s.refresh(cx);
+        });
+        cx.notify();
+    }
+
+    fn request_exit_delete_mode(&mut self, after: DeleteExitNext, cx: &mut Context<Self>) {
+        if !self.delete_mode {
+            return;
+        }
+        let selected = self.del_selected_count(cx);
+        let has_cond = self.del_has_condition(cx);
+        if selected > 0 || has_cond {
+            self.ask = Some(Ask::ExitDelete {
+                selected,
+                has_cond,
+                after,
+            });
+            cx.notify();
+            return;
+        }
+        self.exit_delete_mode_now(cx);
+        self.finish_delete_exit_next(after, cx);
+    }
+
+    fn finish_delete_exit_next(&mut self, after: DeleteExitNext, cx: &mut Context<Self>) {
+        match after {
+            DeleteExitNext::StayData => {}
+            DeleteExitNext::SwitchSub(sub) => self.set_sub(sub, cx),
+            DeleteExitNext::Next(next) => self.guarded(next, cx),
+        }
+    }
+
+    fn del_select_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(why) = self.edit_block(cx) {
+            self.del_note = Some(if why == t("db.edit_no_pk") {
+                t("db.del_select_no_pk").to_string()
+            } else {
+                why
+            });
+            cx.notify();
+            return;
+        }
+        self.del_note = None;
+        self.grid.update(cx, |s, cx| {
+            let d = s.delegate_mut();
+            let n = d.rows.len();
+            d.del_selected = (0..n).collect();
+            s.refresh(cx);
+        });
+        cx.notify();
+    }
+
+    fn del_invert_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(why) = self.edit_block(cx) {
+            self.del_note = Some(if why == t("db.edit_no_pk") {
+                t("db.del_select_no_pk").to_string()
+            } else {
+                why
+            });
+            cx.notify();
+            return;
+        }
+        self.del_note = None;
+        self.grid.update(cx, |s, cx| {
+            let d = s.delegate_mut();
+            let n = d.rows.len();
+            let next: BTreeSet<usize> = (0..n).filter(|r| !d.del_selected.contains(r)).collect();
+            d.del_selected = next;
+            s.refresh(cx);
+        });
+        cx.notify();
+    }
+
+    fn del_clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.del_note = None;
+        self.grid.update(cx, |s, cx| {
+            s.delegate_mut().del_selected.clear();
+            s.refresh(cx);
+        });
+        cx.notify();
+    }
+
+    fn prepare_selected_delete(&mut self, cx: &mut Context<Self>) {
+        if let Some(why) = self.edit_block(cx) {
+            self.del_note = Some(if why == t("db.edit_no_pk") {
+                t("db.del_select_no_pk").to_string()
+            } else {
+                why
+            });
+            cx.notify();
+            return;
+        }
+        let Some(live) = self.live.as_ref() else {
+            self.del_note = Some(t("db.not_connected").into());
+            cx.notify();
+            return;
+        };
+        let Some(cols) = self.table_cols.as_ref().and_then(|c| c.as_ref().ok()) else {
+            self.del_note = Some(t("db.loading").into());
+            cx.notify();
+            return;
+        };
+        let Some(pk) = self.pk_idx(cols, cx) else {
+            self.del_note = Some(t("db.del_select_no_pk").into());
+            cx.notify();
+            return;
+        };
+        let d = self.grid.read(cx).delegate();
+        let selected: Vec<usize> = d
+            .del_selected
+            .iter()
+            .copied()
+            .filter(|&r| r < d.rows.len())
+            .collect();
+        if selected.is_empty() {
+            return;
+        }
+        let f = live.driver.family();
+        let q = dialect::qualified(
+            f,
+            &self.target.database,
+            self.target.schema.as_deref(),
+            self.target.table.as_deref().unwrap_or_default(),
+        );
+        let stmts = edit::batch_delete_sql(f, &q, &d.cols, &pk, &d.rows, &selected);
+        if stmts.is_empty() {
+            return;
+        }
+        self.del_note = None;
+        self.ask = Some(Ask::DeleteConfirm {
+            stmts,
+            affected: Some(selected.len() as u64),
+            by_condition: false,
+        });
+        cx.notify();
+    }
+
+    fn prepare_conditional_delete(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            self.del_note = Some(t("db.edit_read_only").into());
+            cx.notify();
+            return;
+        }
+        let Some(live) = self.live.clone() else {
+            self.del_note = Some(t("db.not_connected").into());
+            cx.notify();
+            return;
+        };
+        let raw = self.del_where_in.read(cx).value().to_string();
+        let f = live.driver.family();
+        let q = dialect::qualified(
+            f,
+            &self.target.database,
+            self.target.schema.as_deref(),
+            self.target.table.as_deref().unwrap_or_default(),
+        );
+        let (delete_sql, count_sql) = match edit::conditional_delete_sql(&q, &raw) {
+            Ok(pair) => pair,
+            Err(key) => {
+                self.del_note = Some(t(key).into());
+                cx.notify();
+                return;
+            }
+        };
+        self.del_note = None;
+        self.del_counting = true;
+        self.status = t("db.del_counting").into();
+        let db = self.target.database.clone();
+        let h = self.spawn_live(async move { live.driver.execute(&db, &count_sql, true).await });
+        cx.spawn(async move |this, cx| {
+            let r = h.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                v.del_counting = false;
+                v.status.clear();
+                match r {
+                    Ok(sets) => {
+                        if let Some(err) = sets.iter().find_map(|rs| rs.error.clone()) {
+                            v.del_note = Some(tf("db.del_count_failed", &[("e", &err)]));
+                        } else {
+                            let cnt = sets
+                                .first()
+                                .and_then(|rs| rs.rows.first())
+                                .and_then(|row| row.first())
+                                .and_then(|cell| cell.as_deref())
+                                .and_then(|s| s.trim().parse::<u64>().ok());
+                            v.ask = Some(Ask::DeleteConfirm {
+                                stmts: vec![delete_sql],
+                                affected: cnt,
+                                by_condition: true,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        v.del_note =
+                            Some(tf("db.del_count_failed", &[("e", &format!("{e:#}"))]));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1526,6 +1899,29 @@ impl DbView {
 
     fn select_cell(&mut self, r: usize, col: usize, w: &mut Window, cx: &mut Context<Self>) {
         if !self.table_mode() {
+            return;
+        }
+        if self.delete_mode {
+            if let Some(why) = self.edit_block(cx) {
+                self.del_note = Some(if why == t("db.edit_no_pk") {
+                    t("db.del_select_no_pk").to_string()
+                } else {
+                    why
+                });
+                cx.notify();
+                return;
+            }
+            self.del_note = None;
+            self.grid.update(cx, |s, cx| {
+                let d = s.delegate_mut();
+                if r < d.rows.len() {
+                    if !d.del_selected.remove(&r) {
+                        d.del_selected.insert(r);
+                    }
+                    s.refresh(cx);
+                }
+            });
+            cx.notify();
             return;
         }
         self.sel = Some((r, col));
@@ -2719,6 +3115,28 @@ impl DbView {
                             .on_click(cx.listener(|v, _, w, cx| v.add_row(w, cx))),
                         )
                     })
+                    .when(!self.read_only, |row| {
+                        let dm = self.delete_mode;
+                        row.child(
+                            Self::toolbar_btn(
+                                "dbv-del-mode-top",
+                                IconName::Trash,
+                                Some(t("db.del_mode").into()),
+                                "",
+                            )
+                            .when(dm, |d| {
+                                d.bg(c(th.error).opacity(0.14)).text_color(c(th.error))
+                            })
+                            .tooltip(ui::tip(t("db.del_mode_tip")))
+                            .on_click(cx.listener(|v, _, _w, cx| {
+                                if v.delete_mode {
+                                    v.request_exit_delete_mode(DeleteExitNext::StayData, cx);
+                                } else {
+                                    v.enter_delete_mode(cx);
+                                }
+                            })),
+                        )
+                    })
                     .child(div().flex_1());
                 let mut f = ui::toolbar().child(
                     div()
@@ -3031,8 +3449,170 @@ impl DbView {
         }
     }
 
+    /// Delete Mode bar: multi-select batch delete controls + conditional WHERE DELETE preview.
+    fn delete_bar(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if !self.delete_mode {
+            return None;
+        }
+        let th = cur();
+        let sel_n = self.del_selected_count(cx);
+        let has_pk = self.edit_block(cx).is_none();
+        let has_applied_where = !self.applied_where.trim().is_empty();
+        let counting = self.del_counting;
+
+        let cond_focused = self.del_where_in.read(cx).has_selection_focus(window, cx);
+        let cond_fs = ui::fs_body();
+        let cond_lh = ui::lh(cond_fs);
+        let cond_pad_top = ((ui::H_DEFAULT - 2. - cond_lh) * 0.5).floor();
+        let cond_cth = gpui_component::Theme::global(cx);
+        let cond_border = if cond_focused {
+            c(th.error)
+        } else {
+            cond_cth.input
+        };
+        let cond_bg = cond_cth.input_background();
+
+        let row1 = div()
+            .px_3()
+            .py(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(ui::SP_2))
+            .child(ui::tag(t("db.del_mode"), c(th.error)))
+            .child(
+                div()
+                    .text_size(px(ui::fs_small()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if sel_n > 0 { c(th.error) } else { c(th.subtext) })
+                    .child(tf("db.del_selected_n", &[("n", &sel_n)])),
+            )
+            .when(has_pk, |d| {
+                d.child(
+                    ui::button("dbv-del-all", t("db.del_select_all"), 0)
+                        .on_click(cx.listener(|v, _, _w, cx| v.del_select_all(cx))),
+                )
+                .child(
+                    ui::button("dbv-del-inv", t("db.del_invert"), 0)
+                        .on_click(cx.listener(|v, _, _w, cx| v.del_invert_selection(cx))),
+                )
+                .when(sel_n > 0, |d| {
+                    d.child(
+                        ui::button("dbv-del-clr", t("db.del_clear"), 0)
+                            .on_click(cx.listener(|v, _, _w, cx| v.del_clear_selection(cx))),
+                    )
+                    .child(
+                        ui::button("dbv-del-go", tf("db.del_exec_selected", &[("n", &sel_n)]), 2)
+                            .on_click(cx.listener(|v, _, _w, cx| v.prepare_selected_delete(cx))),
+                    )
+                })
+            })
+            .when(!has_pk, |d| {
+                d.child(
+                    div()
+                        .text_size(px(ui::fs_small()))
+                        .text_color(c(th.overlay1))
+                        .child(t("db.del_select_no_pk")),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                ui::button("dbv-del-exit", t("db.del_exit"), 0).on_click(cx.listener(
+                    |v, _, _w, cx| v.request_exit_delete_mode(DeleteExitNext::StayData, cx),
+                )),
+            );
+
+        let row2 = div()
+            .px_3()
+            .pb(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(ui::SP_2))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(ui::fs_small()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(th.error))
+                    .child(t("db.del_cond_label")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.))
+                    .h(px(ui::H_DEFAULT))
+                    .rounded(px(ui::R_MD))
+                    .bg(cond_bg)
+                    .border_1()
+                    .border_color(cond_border)
+                    .child(
+                        div().size_full().overflow_hidden().child(
+                            Editor::new(&self.del_where_in)
+                                .appearance(false)
+                                .w_full()
+                                .mt(px(cond_pad_top - 8.))
+                                .h(px(ui::H_DEFAULT + 12.))
+                                .font_family(ui::mono_family())
+                                .text_size(px(cond_fs)),
+                        ),
+                    ),
+            )
+            .when(has_applied_where, |d| {
+                d.child(
+                    ui::button("dbv-del-use-where", t("db.del_use_filter"), 0).on_click(
+                        cx.listener(|v, _, w, cx| {
+                            let cur_w = v.applied_where.clone();
+                            v.del_where_in.update(cx, |e, cx| {
+                                e.set_value(cur_w, w, cx);
+                                e.focus(w, cx);
+                            });
+                            v.del_note = None;
+                            cx.notify();
+                        }),
+                    ),
+                )
+            })
+            .child(
+                ui::button(
+                    "dbv-del-preview",
+                    if counting {
+                        t("db.del_counting")
+                    } else {
+                        t("db.del_preview_btn")
+                    },
+                    2,
+                )
+                .on_click(cx.listener(|v, _, _w, cx| {
+                    if !v.del_counting {
+                        v.prepare_conditional_delete(cx);
+                    }
+                })),
+            );
+
+        let note = self.del_note.clone().map(|n| {
+            ui::notice(ui::Notice::Error, n)
+                .flex_shrink_0()
+                .mx_3()
+                .mb(px(6.))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .bg(c(th.error).opacity(0.05))
+                .border_b_1()
+                .border_color(c(th.error).opacity(0.28))
+                .child(row1)
+                .child(row2)
+                .children(note),
+        )
+    }
+
     /// Cell editor and staging actions under the table toolbar (appears on demand when a cell is selected or edits are staged).
     fn edit_bar(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if self.delete_mode {
+            return None;
+        }
         let th = cur();
         let block = self.edit_block(cx);
         let pending = self.grid.read(cx).delegate().pending();
@@ -4247,8 +4827,13 @@ impl DbView {
     }
 
     fn dismiss_ask(&mut self, cx: &mut Context<Self>) {
-        if let Some(Ask::Discard(next)) = self.ask.take() {
-            self.keep_staged(next, cx);
+        match self.ask.take() {
+            Some(Ask::Discard(next)) => self.keep_staged(next, cx),
+            Some(Ask::ExitDelete {
+                after: DeleteExitNext::Next(next),
+                ..
+            }) => self.keep_staged(next, cx),
+            _ => {}
         }
         cx.notify();
     }
@@ -4308,6 +4893,41 @@ impl DbView {
                 stmts.first().cloned().unwrap_or_default(),
                 t("db.import").to_string(),
             ),
+            Ask::DeleteConfirm {
+                stmts,
+                affected,
+                by_condition,
+            } => {
+                let mut m = if *by_condition {
+                    match affected {
+                        Some(0) => t("db.del_confirm_cond_zero").to_string(),
+                        Some(n) => tf("db.del_confirm_cond", &[("n", n)]),
+                        None => t("db.del_confirm_cond_unknown").to_string(),
+                    }
+                } else {
+                    tf(
+                        "db.del_confirm_selected",
+                        &[
+                            ("n", &affected.unwrap_or(stmts.len() as u64)),
+                            ("s", &stmts.len()),
+                        ],
+                    )
+                };
+                if self.production {
+                    m = format!("{}{m}", t("db.del_confirm_prod_prefix"));
+                }
+                (m, stmts.join(";\n") + ";", t("db.del_confirm_exec").to_string())
+            }
+            Ask::ExitDelete {
+                selected, has_cond, ..
+            } => {
+                let m = match (*selected > 0, *has_cond) {
+                    (true, true) => tf("db.del_exit_confirm_both", &[("n", selected)]),
+                    (true, false) => tf("db.del_exit_confirm_sel", &[("n", selected)]),
+                    _ => t("db.del_exit_confirm_cond").to_string(),
+                };
+                (m, String::new(), t("db.del_exit_ok").to_string())
+            }
         };
         let preview: String = preview
             .chars()
@@ -4359,15 +4979,30 @@ impl DbView {
                             .on_click(cx.listener(|v, _, _w, cx| v.dismiss_ask(cx)))
                             .into_any_element(),
                         ui::button("dbv-cf-yes", ok_label, 2)
-                            .on_click(cx.listener(|v, _, _w, cx| match v.ask.take() {
+                            .on_click(cx.listener(|v, _, w, cx| match v.ask.take() {
                                 Some(Ask::Run { sql, .. }) => v.execute(sql, cx),
                                 Some(Ask::Commit(stmts)) | Some(Ask::Import { stmts, .. }) => {
                                     v.apply(stmts, cx)
+                                }
+                                Some(Ask::DeleteConfirm {
+                                    stmts,
+                                    by_condition,
+                                    ..
+                                }) => {
+                                    if by_condition {
+                                        v.del_where_in.update(cx, |e, cx| e.set_value("", w, cx));
+                                    }
+                                    v.apply(stmts, cx);
                                 }
                                 Some(Ask::Alter(stmts)) => v.apply_alter(stmts, cx),
                                 Some(Ask::Discard(next)) => {
                                     v.grid.update(cx, |s, _| s.delegate_mut().clear_staged());
                                     v.run_next(next, cx);
+                                }
+                                Some(Ask::ExitDelete { after, .. }) => {
+                                    v.del_where_in.update(cx, |e, cx| e.set_value("", w, cx));
+                                    v.exit_delete_mode_now(cx);
+                                    v.finish_delete_exit_next(after, cx);
                                 }
                                 None => {}
                             }))
@@ -4534,6 +5169,9 @@ impl Render for DbView {
                     cx.stop_propagation();
                 } else if v.close_struct_search(cx) {
                     cx.stop_propagation();
+                } else if v.delete_mode {
+                    v.request_exit_delete_mode(DeleteExitNext::StayData, cx);
+                    cx.stop_propagation();
                 }
             }))
             .size_full()
@@ -4580,6 +5218,7 @@ impl Render for DbView {
                         .min_h_0()
                         .flex()
                         .flex_col()
+                        .children(self.delete_bar(window, cx))
                         .children(self.edit_bar(cx))
                         .child(
                             div()

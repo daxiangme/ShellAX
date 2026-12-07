@@ -2,7 +2,8 @@
 //! one cannot be edited (there is no safe way to say which row changed).
 use crate::assets::Family;
 
-use super::dialect::{quote_ident, quote_lit};
+use super::dialect::{count as count_sql, quote_ident, quote_lit};
+use super::split::split as split_sql;
 use super::ColumnInfo;
 
 pub type Value = Option<String>;
@@ -150,6 +151,93 @@ pub fn to_sql_typed(f: Family, table: &str, cols: &[ColumnInfo], c: &Change) -> 
     }
 }
 
+/// Build `DELETE` statements for multiple selected rows in Delete Mode.
+/// Single-column non-null PKs are grouped into `WHERE pk IN (...)` chunks (up to 200 per statement)
+/// for concise SQL preview & fast execution; composite or NULL PKs emit per-row `DELETE` statements.
+pub fn batch_delete_sql(
+    f: Family,
+    table: &str,
+    cols: &[ColumnInfo],
+    pk: &[usize],
+    rows: &[Vec<Value>],
+    selected: &[usize],
+) -> Vec<String> {
+    if pk.is_empty() || selected.is_empty() {
+        return Vec::new();
+    }
+    if pk.len() == 1 {
+        let pki = pk[0];
+        let pk_col = &cols[pki];
+        let ty = pk_col.type_name.as_str();
+        let pk_ident = quote_ident(f, &pk_col.name);
+        let mut non_null_lits: Vec<String> = Vec::new();
+        let mut has_null = false;
+        for &r in selected {
+            let Some(row) = rows.get(r) else { continue };
+            match row.get(pki).and_then(|v| v.as_ref()) {
+                Some(_) => {
+                    let v = row.get(pki).cloned().flatten();
+                    non_null_lits.push(literal(f, ty, &v));
+                }
+                None => has_null = true,
+            }
+        }
+        let mut out = Vec::new();
+        for chunk in non_null_lits.chunks(200) {
+            if chunk.len() == 1 {
+                out.push(format!("DELETE FROM {table} WHERE {pk_ident} = {}", chunk[0]));
+            } else {
+                out.push(format!(
+                    "DELETE FROM {table} WHERE {pk_ident} IN ({})",
+                    chunk.join(", ")
+                ));
+            }
+        }
+        if has_null {
+            out.push(format!("DELETE FROM {table} WHERE {pk_ident} IS NULL"));
+        }
+        return out;
+    }
+    selected
+        .iter()
+        .filter_map(|&r| rows.get(r))
+        .map(|row| {
+            let key = key_of(cols, pk, row);
+            to_sql_typed(f, table, cols, &Change::Delete { key })
+        })
+        .collect()
+}
+
+/// Normalize a user-typed delete condition (stripping an optional leading `WHERE` keyword)
+/// and build `(delete_sql, count_sql)` for dry-run row counting + confirmation preview.
+/// Rejects empty conditions (never allows accidental full-table wipe) and multi-statement injection.
+pub fn conditional_delete_sql(
+    table: &str,
+    raw_condition: &str,
+) -> Result<(String, String), &'static str> {
+    let mut cond = raw_condition.trim();
+    if let Some(rest) = cond
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("where"))
+        .and_then(|_| cond.get(5..))
+    {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            cond = rest.trim();
+        }
+    }
+    cond = cond.trim_end_matches(';').trim();
+    if cond.is_empty() {
+        return Err("db.del_cond_empty");
+    }
+    let delete_sql = format!("DELETE FROM {table} WHERE {cond}");
+    let stmts = split_sql(&delete_sql);
+    if stmts.len() != 1 {
+        return Err("db.del_cond_multi");
+    }
+    let cnt = count_sql(table, cond);
+    Ok((delete_sql, cnt))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +342,41 @@ mod tests {
             "X'00FF'"
         );
         assert_eq!(literal(Family::Mysql, "int", &None), "NULL");
+    }
+
+    #[test]
+    fn batch_and_conditional_delete_builders() {
+        let c = cols();
+        let pk = pk_cols(&c).unwrap();
+        let rows = vec![
+            vec![Some("1".into()), Some("a".into())],
+            vec![Some("2".into()), Some("b".into())],
+            vec![Some("3".into()), Some("c".into())],
+        ];
+        assert_eq!(
+            batch_delete_sql(Family::Mysql, "`t`", &c, &pk, &rows, &[0, 2]),
+            vec!["DELETE FROM `t` WHERE `id` IN ('1', '3')"]
+        );
+        assert_eq!(
+            batch_delete_sql(Family::Postgres, "\"t\"", &c, &pk, &rows, &[1]),
+            vec!["DELETE FROM \"t\" WHERE \"id\" = '2'"]
+        );
+
+        let (del, cnt) =
+            conditional_delete_sql("`users`", "WHERE status = 'expired' AND id > 10;").unwrap();
+        assert_eq!(del, "DELETE FROM `users` WHERE status = 'expired' AND id > 10");
+        assert_eq!(
+            cnt,
+            "SELECT COUNT(*) FROM `users` WHERE status = 'expired' AND id > 10"
+        );
+        assert_eq!(conditional_delete_sql("`users`", "   "), Err("db.del_cond_empty"));
+        assert_eq!(
+            conditional_delete_sql("`users`", "WHERE  "),
+            Err("db.del_cond_empty")
+        );
+        assert_eq!(
+            conditional_delete_sql("`users`", "id = 1; DROP TABLE users"),
+            Err("db.del_cond_multi")
+        );
     }
 }
