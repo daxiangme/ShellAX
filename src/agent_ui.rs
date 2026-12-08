@@ -4351,10 +4351,14 @@ impl Root {
         }
 
         let focused_sid: Option<String> = self
-            .tabs
-            .get(self.active)
-            .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
-            .and_then(|t| t.focused.read(cx).agent_session_id.clone());
+            .active_in_ws(cx)
+            .then(|| {
+                self.tabs
+                    .get(self.active)
+                    .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
+                    .and_then(|t| t.focused.read(cx).agent_session_id.clone())
+            })
+            .flatten();
 
         for meta in self
             .agent_hub
@@ -4472,10 +4476,14 @@ impl Root {
         let running = self.collect_running_agent_rows(cx);
         let query = self.search_query_lower(cx);
         let focused_sid: Option<String> = self
-            .tabs
-            .get(self.active)
-            .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
-            .and_then(|t| t.focused.read(cx).agent_session_id.clone());
+            .active_in_ws(cx)
+            .then(|| {
+                self.tabs
+                    .get(self.active)
+                    .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
+                    .and_then(|t| t.focused.read(cx).agent_session_id.clone())
+            })
+            .flatten();
         let now_secs = agent_history::now_unix_secs();
         let live_sig: Vec<LiveRowSig> = running
             .iter()
@@ -5016,10 +5024,14 @@ impl Root {
 
         // 3. Urgent policy approvals & background Blocked interaction banners (pinned above projects)
         let focused_pane_id = self
-            .tabs
-            .get(self.active)
-            .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
-            .map(|t| t.focused.entity_id());
+            .active_in_ws(cx)
+            .then(|| {
+                self.tabs
+                    .get(self.active)
+                    .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
+                    .map(|t| t.focused.entity_id())
+            })
+            .flatten();
         let att_items = attention::collect(self, cx);
         let att_count = att_items.len();
         let mut urgent_approvals = Vec::new();
@@ -5100,10 +5112,14 @@ impl Root {
             .count();
 
         let focused_sid: Option<String> = self
-            .tabs
-            .get(self.active)
-            .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
-            .and_then(|t| t.focused.read(cx).agent_session_id.clone());
+            .active_in_ws(cx)
+            .then(|| {
+                self.tabs
+                    .get(self.active)
+                    .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
+                    .and_then(|t| t.focused.read(cx).agent_session_id.clone())
+            })
+            .flatten();
 
         let now_secs = agent_history::now_unix_secs();
 

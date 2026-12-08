@@ -180,15 +180,52 @@ impl Root {
         cx.notify();
     }
 
+    /// Whether the current module hides its top tab strip behind the single-session breadcrumb.
+    pub(crate) fn nav_tabs_hidden(&self) -> bool {
+        let sidebar_open =
+            self.sidebar_visible && self.sb_reveal.as_ref().is_none_or(|r| r.expanding());
+        !config::get().sidebar.show_nav_tabs
+            && sidebar_open
+            && self.tool.profile().tabs == crate::activity::TabMode::HiddenWhenSidebarOpen
+    }
+    /// True when every pane in `tab` is still waiting on lazy Agent resume and has not been woken.
+    fn tab_has_pending_agent_resume(tab: &Tab, cx: &App) -> bool {
+        let leaves = tab.layout.leaves();
+        !leaves.is_empty()
+            && leaves
+                .iter()
+                .all(|p| p.read(cx).pending_agent_resume.is_some())
+    }
     /// After tab `closed_module`'s tab went away: stay inside that module when it has tabs left.
+    /// In Agent breadcrumb mode (tab strip hidden), closing the active session returns directly to
+    /// the welcome page instead of stepping through hidden background tabs; when Agent tabs are
+    /// visible, skip un-woken lazy-restore tabs so closing never auto-resumes dormant sessions.
     pub(crate) fn after_close(&mut self, closed_module: Tool, near: usize, cx: &App) {
+        if closed_module == Tool::Agents {
+            let live_same: Vec<usize> = (0..self.tabs.len())
+                .filter(|&i| {
+                    Self::tab_module(&self.tabs[i], cx) == Tool::Agents
+                        && !Self::tab_has_pending_agent_resume(&self.tabs[i], cx)
+                })
+                .collect();
+            if let Some(i) = select_after_close_agent_tab(
+                self.tool.workspace() == Tool::Agents,
+                self.nav_tabs_hidden(),
+                &live_same,
+                near,
+            ) {
+                self.active = i;
+            } else {
+                self.agent_session_open = false;
+            }
+            self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
+            return;
+        }
         let same: Vec<usize> = (0..self.tabs.len())
             .filter(|&i| Self::tab_module(&self.tabs[i], cx) == closed_module)
             .collect();
         if let Some(&i) = same.iter().rev().find(|&&i| i < near).or(same.first()) {
             self.active = i;
-        } else if closed_module == Tool::Agents {
-            self.agent_session_open = false;
         }
         self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
     }
@@ -648,5 +685,46 @@ impl Root {
                     }),
             )
             .into_any_element()
+    }
+}
+
+fn select_after_close_agent_tab(
+    in_agents_ws: bool,
+    nav_tabs_hidden: bool,
+    remaining_live_agent_tabs: &[usize],
+    near: usize,
+) -> Option<usize> {
+    if in_agents_ws && nav_tabs_hidden {
+        return None;
+    }
+    remaining_live_agent_tabs
+        .iter()
+        .rev()
+        .find(|&&i| i < near)
+        .or(remaining_live_agent_tabs.first())
+        .copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_after_close_agent_tab;
+
+    #[test]
+    fn breadcrumb_mode_returns_to_welcome_even_with_background_agent_tabs() {
+        assert_eq!(select_after_close_agent_tab(true, true, &[0, 2, 4], 3), None);
+        assert_eq!(select_after_close_agent_tab(true, true, &[0], 1), None);
+    }
+
+    #[test]
+    fn visible_tab_bar_selects_adjacent_live_agent_tab_or_welcome() {
+        assert_eq!(
+            select_after_close_agent_tab(true, false, &[0, 2, 4], 3),
+            Some(2)
+        );
+        assert_eq!(
+            select_after_close_agent_tab(true, false, &[2, 4], 1),
+            Some(2)
+        );
+        assert_eq!(select_after_close_agent_tab(true, false, &[], 1), None);
     }
 }

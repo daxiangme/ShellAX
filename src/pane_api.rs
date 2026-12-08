@@ -180,11 +180,18 @@ impl Root {
         let closed_mod = Self::tab_module(&self.tabs[ti], cx);
         self.end_pane(target, window, cx);
         if !self.tabs[ti].layout.remove(target) {
+            let was_active = ti == self.active;
             self.tabs.remove(ti);
-            if self.active >= self.tabs.len() {
+            if self.active > ti {
+                self.active -= 1;
+            } else if self.active >= self.tabs.len() {
                 self.active = self.tabs.len().saturating_sub(1);
             }
-            self.after_close(closed_mod, ti, cx);
+            if was_active {
+                self.after_close(closed_mod, ti, cx);
+            } else {
+                self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
+            }
         } else {
             let tab = &mut self.tabs[ti];
             if tab.zoomed == Some(target.entity_id()) || tab.layout.leaves().len() <= 1 {
@@ -193,7 +200,11 @@ impl Root {
             let next = tab.layout.leaves()[0].clone();
             tab.set_focused(next);
         }
-        self.focus_active(window, cx);
+        if self.active_in_ws(cx) {
+            self.focus_active(window, cx);
+        } else {
+            window.blur(cx);
+        }
         cx.notify();
         true
     }

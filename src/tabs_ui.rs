@@ -25,6 +25,7 @@ impl Root {
                 self.closed_tabs.remove(0);
             }
         }
+        let was_active = i == self.active;
         let module = Self::tab_module(&self.tabs[i], cx);
         let tab = self.tabs.remove(i);
         for p in tab.layout.leaves() {
@@ -34,9 +35,17 @@ impl Root {
             self.active = self.active.saturating_sub(1);
         }
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
-        self.after_close(module, i, cx);
+        if was_active {
+            self.after_close(module, i, cx);
+        } else {
+            self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
+        }
         self.log("tab.close", format!("index={i}"));
-        self.focus_active(window, cx);
+        if self.active_in_ws(cx) {
+            self.focus_active(window, cx);
+        } else {
+            window.blur(cx);
+        }
         cx.notify();
     }
     fn close_others(&mut self, keep: usize, window: &mut Window, cx: &mut Context<Self>) {

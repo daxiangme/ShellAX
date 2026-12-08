@@ -2708,7 +2708,7 @@ impl Root {
             }
         }
         self.tabs.clear();
-        self.restore_from(l, window, cx);
+        self.restore_from(l, false, window, cx);
         self.log("layout.rollback", format!("to={:?}", snap.name));
         self.modal = None;
     }
@@ -3058,16 +3058,24 @@ impl Root {
         cx.notify();
     }
     fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active_in_ws(cx) {
+            return;
+        }
         let Some(target) = self.focused_pane(window, cx) else {
             return;
         };
         self.end_pane(&target, window, cx);
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let closed_idx = self.active;
+        let closed_mod = self.tabs.get(closed_idx).map(|t| Self::tab_module(t, cx));
+        let Some(tab) = self.tabs.get_mut(closed_idx) else {
             return;
         };
         if !tab.layout.remove(&target) {
-            self.tabs.remove(self.active);
+            self.tabs.remove(closed_idx);
             self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            if let Some(m) = closed_mod {
+                self.after_close(m, closed_idx, cx);
+            }
         } else {
             if tab.zoomed == Some(target.entity_id()) || tab.layout.leaves().len() <= 1 {
                 tab.zoomed = None;
@@ -3075,7 +3083,11 @@ impl Root {
             let next = tab.layout.leaves()[0].clone();
             tab.set_focused(next);
         }
-        self.focus_active(window, cx);
+        if self.active_in_ws(cx) {
+            self.focus_active(window, cx);
+        } else {
+            window.blur(cx);
+        }
         cx.notify();
     }
     /// Move tab `src` into the active tab as a split at `edge` of `target`.
@@ -3356,6 +3368,25 @@ impl Root {
         let mut pane_ids: Vec<Vec<String>> = Vec::with_capacity(self.tabs.len());
         let mut index_map: Vec<Option<usize>> = Vec::with_capacity(self.tabs.len());
         for t in &self.tabs {
+            let is_agent_tab = Self::tab_module(t, cx) == activity::Tool::Agents;
+            if is_agent_tab {
+                let has_worktree = t
+                    .task
+                    .as_ref()
+                    .and_then(|tk| tk.worktree.as_ref())
+                    .is_some();
+                let has_live_daemon = t.layout.leaves().iter().any(|p| {
+                    let v = p.read(cx);
+                    v.daemon_id.is_some()
+                        && v.session
+                            .as_ref()
+                            .is_some_and(|s| !s.exited.load(Ordering::Acquire))
+                });
+                if !should_persist_agent_tab(has_worktree, has_live_daemon) {
+                    index_map.push(None);
+                    continue;
+                }
+            }
             let mut ids = Vec::new();
             if let Some(node) = Self::save_node_with_ids(&t.layout, cx, &mut ids) {
                 let new_idx = tabs.len();
@@ -3363,7 +3394,7 @@ impl Root {
                 tabs.push(node);
                 names.push(t.name.clone());
                 tasks.push(t.task.clone());
-                agent_tabs.push(Self::tab_module(t, cx) == activity::Tool::Agents);
+                agent_tabs.push(is_agent_tab);
                 pane_ids.push(ids);
             } else {
                 index_map.push(None);
@@ -3444,7 +3475,7 @@ impl Root {
         if l.tabs.is_empty() {
             return false;
         }
-        self.restore_from(l, window, cx)
+        self.restore_from(l, !secondary(), window, cx)
     }
     pub(crate) fn build_node(
         &mut self,
@@ -3590,6 +3621,7 @@ impl Root {
     fn restore_from(
         &mut self,
         l: ssh_term_proto::session_store::LayoutSave,
+        prune_idle_agent_tabs: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -3598,16 +3630,43 @@ impl Root {
         }
         let has_agent_tabs = l.agent_tabs.iter().any(|&b| b)
             || l.tasks.iter().any(|t| t.is_some());
-        if has_agent_tabs {
-            self.ensure_agent_hub_started(cx);
-        }
+        #[cfg(unix)]
+        let alive_daemons: std::collections::HashSet<String> = if prune_idle_agent_tabs
+            && has_agent_tabs
+            && config::get().session.local_daemon
+        {
+            ssh_term_proto::daemon::list(&ssh_term_proto::daemon::socket_path(&data_dir()))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| i.alive)
+                .map(|i| i.id)
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        #[cfg(not(unix))]
+        let alive_daemons: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut agent_hub_started = false;
         let base = self.tabs.len();
+        let mut index_map: Vec<Option<usize>> = Vec::with_capacity(l.tabs.len());
         for (i, n) in l.tabs.iter().enumerate() {
+            let task = l.tasks.get(i).cloned().flatten();
+            let is_agent_tab = l.agent_tabs.get(i) == Some(&true) || task.is_some();
+            if is_agent_tab && prune_idle_agent_tabs {
+                let has_worktree = task.as_ref().and_then(|t| t.worktree.as_ref()).is_some();
+                let has_live_daemon = node_has_alive_daemon(n, &alive_daemons);
+                if !should_restore_saved_agent_tab(false, has_worktree, has_live_daemon) {
+                    index_map.push(None);
+                    continue;
+                }
+            }
+            if is_agent_tab && !agent_hub_started {
+                self.ensure_agent_hub_started(cx);
+                agent_hub_started = true;
+            }
             let saved_ids = l.pane_ids.get(i).map(Vec::as_slice).unwrap_or(&[]);
             let mut id_iter = saved_ids.iter();
             let layout = self.build_node_with_ids(n, &mut id_iter, window, cx);
-            let task = l.tasks.get(i).cloned().flatten();
-            let is_agent_tab = l.agent_tabs.get(i) == Some(&true) || task.is_some();
             if is_agent_tab {
                 let task_agent = task
                     .as_ref()
@@ -3656,6 +3715,8 @@ impl Root {
             }
             self.relink_follow(&layout, cx);
             let focused = layout.leaves()[0].clone();
+            let new_idx = self.tabs.len() - base;
+            index_map.push(Some(new_idx));
             self.tabs.push(Tab {
                 layout,
                 focused,
@@ -3664,13 +3725,19 @@ impl Root {
                 zoomed: None,
             });
         }
+        if self.tabs.len() == base {
+            return false;
+        }
         for (mod_id, idx) in &l.active_by_module {
             let ws_id = activity::Tool::from_id(mod_id).workspace().id();
-            if let Some(tab) = self.tabs.get(base + *idx) {
-                self.ws_last.insert(ws_id, Self::tab_key(tab));
+            if let Some(new_idx) = index_map.get(*idx).copied().flatten() {
+                if let Some(tab) = self.tabs.get(base + new_idx) {
+                    self.ws_last.insert(ws_id, Self::tab_key(tab));
+                }
             }
         }
-        self.active = (base + l.active).min(self.tabs.len() - 1);
+        let remapped_active = remap_saved_active(&index_map, l.active);
+        self.active = (base + remapped_active).min(self.tabs.len() - 1);
         if !self.active_in_ws(cx) {
             let ws = self.tool.workspace();
             if !(ws == activity::Tool::Agents && !self.agent_session_open) {
@@ -6243,12 +6310,7 @@ impl Render for Root {
                     ),
             );
         }
-        let sidebar_open =
-            self.sidebar_visible && self.sb_reveal.as_ref().is_none_or(|r| r.expanding());
-        let hide_tabs = !settings_on
-            && !s.sidebar.show_nav_tabs
-            && sidebar_open
-            && self.tool.profile().tabs == activity::TabMode::HiddenWhenSidebarOpen;
+        let hide_tabs = !settings_on && self.nav_tabs_hidden();
 
         if hide_tabs {
             // Navigator-style modules (Agent, Homebrew, Tools, Ports): hide duplicate top tabs
@@ -9125,6 +9187,40 @@ fn collapse_split_save(
     }
 }
 
+fn should_persist_agent_tab(has_worktree: bool, has_live_daemon: bool) -> bool {
+    has_worktree || has_live_daemon
+}
+
+fn should_restore_saved_agent_tab(
+    secondary_window: bool,
+    has_worktree: bool,
+    has_live_daemon: bool,
+) -> bool {
+    secondary_window || has_worktree || has_live_daemon
+}
+
+fn node_has_alive_daemon(
+    node: &ssh_term_proto::session_store::NodeSave,
+    alive_daemons: &std::collections::HashSet<String>,
+) -> bool {
+    if alive_daemons.is_empty() {
+        return false;
+    }
+    match node {
+        ssh_term_proto::session_store::NodeSave::Leaf {
+            pane:
+                ssh_term_proto::session_store::PaneSave::Local {
+                    daemon_id: Some(id),
+                    ..
+                },
+        } => alive_daemons.contains(id),
+        ssh_term_proto::session_store::NodeSave::Leaf { .. } => false,
+        ssh_term_proto::session_store::NodeSave::Split { a, b, .. } => {
+            node_has_alive_daemon(a, alive_daemons) || node_has_alive_daemon(b, alive_daemons)
+        }
+    }
+}
+
 fn remap_saved_active(index_map: &[Option<usize>], active: usize) -> usize {
     index_map
         .get(active)
@@ -9141,8 +9237,12 @@ fn remap_saved_active(index_map: &[Option<usize>], active: usize) -> usize {
 
 #[cfg(test)]
 mod tab_reorder_tests {
-    use super::{collapse_split_save, remap_saved_active, reorder_tabs_and_active};
+    use super::{
+        collapse_split_save, node_has_alive_daemon, remap_saved_active, reorder_tabs_and_active,
+        should_persist_agent_tab, should_restore_saved_agent_tab,
+    };
     use ssh_term_proto::session_store::{NodeSave, PaneSave};
+    use std::collections::HashSet;
 
     #[test]
     fn move_right_and_left_updates_active_tab_index() {
@@ -9215,5 +9315,49 @@ mod tab_reorder_tests {
         assert_eq!(remap_saved_active(&map, 3), 1);
         assert_eq!(remap_saved_active(&[None, Some(0)], 0), 0);
         assert_eq!(remap_saved_active(&[None, None], 1), 0);
+    }
+
+    #[test]
+    fn agent_tab_persistence_only_keeps_worktree_or_live_daemon() {
+        assert!(!should_persist_agent_tab(false, false));
+        assert!(should_persist_agent_tab(true, false));
+        assert!(should_persist_agent_tab(false, true));
+
+        assert!(!should_restore_saved_agent_tab(false, false, false));
+        assert!(should_restore_saved_agent_tab(true, false, false));
+        assert!(should_restore_saved_agent_tab(false, true, false));
+        assert!(should_restore_saved_agent_tab(false, false, true));
+    }
+
+    #[test]
+    fn node_has_alive_daemon_checks_leaves_and_splits() {
+        let alive: HashSet<String> = ["d-alive".to_string()].into_iter().collect();
+        let dead_leaf = NodeSave::Leaf {
+            pane: PaneSave::Local {
+                cwd: "/tmp".into(),
+                daemon_id: Some("d-dead".into()),
+                resume: None,
+                agent_session: None,
+            },
+        };
+        let alive_leaf = NodeSave::Leaf {
+            pane: PaneSave::Local {
+                cwd: "/tmp".into(),
+                daemon_id: Some("d-alive".into()),
+                resume: None,
+                agent_session: None,
+            },
+        };
+        let split = NodeSave::Split {
+            vertical: true,
+            ratio: 0.5,
+            a: Box::new(dead_leaf.clone()),
+            b: Box::new(alive_leaf.clone()),
+        };
+
+        assert!(!node_has_alive_daemon(&dead_leaf, &alive));
+        assert!(node_has_alive_daemon(&alive_leaf, &alive));
+        assert!(node_has_alive_daemon(&split, &alive));
+        assert!(!node_has_alive_daemon(&split, &HashSet::new()));
     }
 }
