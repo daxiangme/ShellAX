@@ -6,6 +6,21 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.5.8
+
+### 新增与优化
+
+- **数据库表结构字段名快捷复制**：表结构视图字段行悬停展示一键复制字段名按钮，点击后写入剪贴板并展示短暂勾选态与 Toast 提示反馈。
+
+### 问题修复
+
+- **Agent 顶部关闭会话反复切出历史标签与布局累积**：修复 Agent 面包屑模式下关闭当前会话后不断切到后台隐藏/历史恢复标签并自动唤醒的问题，关闭后直接回到欢迎页；同时在布局持久化与启动恢复阶段过滤无独立 worktree 且无存活 daemon 的普通 Agent 标签，避免历史标签跨重启累积，并同步修正后台标签关闭误切焦点、空态 `Cmd+W` 误关隐藏标签及欢迎页侧栏残留高亮问题。
+
+### English
+
+- **Quick column-name copy in Database Structure view**: Hovering a column row in the Table Structure view now reveals a one-click Copy button with brief check-icon feedback and a toast notification.
+- **Fixed Agent close cycling through hidden historical tabs & layout accumulation**: Closing the active session in Agent breadcrumb mode now returns directly to the welcome view instead of stepping through and waking background/lazy-restored Agent tabs. Layout snapshots and startup restore also prune ordinary Agent tabs without an active worktree or live daemon, and fix background-close focus jumps, `Cmd+W` on empty states, and stale sidebar selection highlights.
+
 ## 1.5.7
 
 ### 新增与优化
