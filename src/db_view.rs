@@ -536,6 +536,9 @@ pub struct DbView {
     struct_search_cur: usize,
     struct_search_filter: bool,
     struct_scroll: ScrollHandle,
+    /// Recently copied column `(row_index, col_name)` in the Structure view for brief check feedback.
+    struct_copied: Option<(usize, String)>,
+    struct_copy_seq: u64,
     design_scroll: ScrollHandle,
     ddl: Option<Result<String, String>>,
     ddl_ed: Entity<EditorState>,
@@ -606,6 +609,7 @@ pub struct DbView {
 pub enum DbEvent {
     Refresh(String),
     OpenQuery(Target, String),
+    Toast(String),
 }
 impl gpui::EventEmitter<DbEvent> for DbView {}
 
@@ -783,6 +787,8 @@ impl DbView {
             struct_search_cur: 0,
             struct_search_filter: false,
             struct_scroll: ScrollHandle::new(),
+            struct_copied: None,
+            struct_copy_seq: 0,
             design_scroll: ScrollHandle::new(),
             ddl: None,
             ddl_ed,
@@ -2951,6 +2957,23 @@ impl DbView {
         cx.notify();
     }
 
+    fn copy_struct_col_name(&mut self, row: usize, name: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(name.clone()));
+        self.struct_copy_seq = self.struct_copy_seq.wrapping_add(1);
+        let seq = self.struct_copy_seq;
+        self.struct_copied = Some((row, name.clone()));
+        ui::flash_after(
+            cx,
+            seq,
+            |v| v.struct_copy_seq,
+            |v| {
+                v.struct_copied = None;
+            },
+        );
+        cx.emit(DbEvent::Toast(tf("db.struct_copied_col", &[("col", &name)])));
+        cx.notify();
+    }
+
     fn save_query(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let name = self.save_in.read(cx).value().trim().to_string();
         let sql = self.editor.read(cx).value().to_string();
@@ -3931,7 +3954,7 @@ impl DbView {
         )
     }
 
-    fn structure_el(&self, cx: &App) -> gpui::AnyElement {
+    fn structure_el(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let th = cur();
         let cols = match &self.table_cols {
             None => {
@@ -3957,7 +3980,7 @@ impl DbView {
             .then(|| matches[self.struct_search_cur.min(matches.len() - 1)]);
         let filter_only = !query.is_empty() && self.struct_search_filter;
 
-        let widths = [36., 180., 200., 60., 50., 180.];
+        let widths = [36., 200., 200., 60., 50., 180.];
         let cell = |w: f32, s: String, color: Hsla, highlight: bool, is_active: bool| {
             let mut d = div()
                 .w(px(w))
@@ -4014,14 +4037,74 @@ impl DbView {
             } else {
                 None
             };
+            let row_gid: SharedString = format!("dbv-srow-{i}").into();
+            let copied = self
+                .struct_copied
+                .as_ref()
+                .is_some_and(|(ri, nm)| *ri == i && nm == &col.name);
+            let name_color = if is_active { c(th.accent) } else { c(th.text) };
+            let mut name_text = div()
+                .min_w_0()
+                .flex_shrink(1.)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .font_family(ui::mono_family())
+                .text_size(px(ui::fs_mono()))
+                .text_color(name_color);
+            if !query.is_empty() {
+                name_text =
+                    name_text.child(highlighted_runs_el(&col.name, &query, name_color, is_active));
+            } else {
+                name_text = name_text.child(col.name.clone());
+            }
+            let copy_name = col.name.clone();
+            let name_cell = div()
+                .w(px(widths[1]))
+                .flex_shrink_0()
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(name_text)
+                .child(
+                    ui::row_actions(row_gid.clone())
+                        .when(copied, |d| d.visible())
+                        .child(
+                            ui::icon_button_state(
+                                ("dbv-struct-cp", i),
+                                if copied {
+                                    IconName::Check
+                                } else {
+                                    IconName::Copy
+                                },
+                                ui::IconBtn::Sm,
+                                if copied {
+                                    t("db.copied")
+                                } else {
+                                    t("db.struct_copy_col")
+                                },
+                                copied,
+                                false,
+                            )
+                            .on_click(cx.listener(move |v, _, _w, cx| {
+                                cx.stop_propagation();
+                                v.copy_struct_col_name(i, copy_name.clone(), cx);
+                            })),
+                        ),
+                );
             list = list.child(
                 div()
+                    .group(row_gid)
                     .h(px(26.))
                     .flex()
                     .items_center()
                     .border_b_1()
                     .border_color(crate::theme::divider())
                     .when_some(row_bg, |d, bg| d.bg(bg))
+                    .when(!is_active, |d| {
+                        d.hover(|s| s.bg(crate::theme::hover_bg()))
+                    })
                     .child(cell(
                         widths[0],
                         (i + 1).to_string(),
@@ -4029,13 +4112,7 @@ impl DbView {
                         false,
                         is_active,
                     ))
-                    .child(cell(
-                        widths[1],
-                        col.name.clone(),
-                        if is_active { c(th.accent) } else { c(th.text) },
-                        true,
-                        is_active,
-                    ))
+                    .child(name_cell)
                     .child(cell(
                         widths[2],
                         col.type_name.clone(),

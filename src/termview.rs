@@ -1334,10 +1334,14 @@ impl TermView {
             cx.notify();
         }));
         me._subs
-            .push(cx.subscribe(&v, |_, _, ev: &crate::db_view::DbEvent, cx| {
-                if let crate::db_view::DbEvent::Refresh(k) = ev {
+            .push(cx.subscribe(&v, |_, _, ev: &crate::db_view::DbEvent, cx| match ev {
+                crate::db_view::DbEvent::Refresh(k) => {
                     cx.emit(TermEvent::RefreshDb(k.clone()));
                 }
+                crate::db_view::DbEvent::Toast(msg) => {
+                    cx.emit(TermEvent::Toast(msg.clone()));
+                }
+                crate::db_view::DbEvent::OpenQuery(_, _) => {}
             }));
         me.db = Some(v);
         me

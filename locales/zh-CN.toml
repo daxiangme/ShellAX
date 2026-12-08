@@ -3362,6 +3362,8 @@
 "db.struct_search_next" = "下一个匹配 (Enter)"
 "db.struct_search_filter" = "仅显示匹配"
 "db.struct_search_empty" = "没有匹配的字段"
+"db.struct_copy_col" = "复制字段名"
+"db.struct_copied_col" = "已复制字段名：{col}"
 "db.del_mode" = "删除模式"
 "db.del_mode_tip" = "进入删除模式：多选记录批量删除，或按 WHERE 条件生成删除 SQL 并二次校验"
 "db.del_exit" = "退出删除模式"

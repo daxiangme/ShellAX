@@ -3362,6 +3362,8 @@
 "db.struct_search_next" = "Next match (Enter)"
 "db.struct_search_filter" = "Matches only"
 "db.struct_search_empty" = "No matching fields"
+"db.struct_copy_col" = "Copy column name"
+"db.struct_copied_col" = "Copied column name: {col}"
 "db.del_mode" = "Delete mode"
 "db.del_mode_tip" = "Enter delete mode: multi-select rows or build conditional DELETE SQL with confirmation"
 "db.del_exit" = "Exit delete mode"
