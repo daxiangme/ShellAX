@@ -6,6 +6,7 @@
 //!   continuation-chain collapsing, click-to-preview details, and one-click / split resume.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{Local, TimeZone};
 use gpui::{
@@ -19,8 +20,8 @@ use ssh_term_proto::i18n::{t, tf};
 
 use crate::activity::Tool;
 use crate::agent_ui::{
-    abbreviate_home, agent_badge_color, agent_mark_tile, render_ctx_bar, reveal_in_file_manager,
-    AgentMenuTarget,
+    abbreviate_home, agent_badge_color, agent_mark_tile, archive_key, render_ctx_bar,
+    render_select_checkbox, reveal_in_file_manager, AgentMenuTarget, SelectCheckState,
 };
 use crate::theme::{c, cur};
 use crate::ui::{self, icon, IconName};
@@ -82,6 +83,7 @@ pub(crate) fn time_bucket_for(updated_secs: i64, today_start: i64) -> TimeBucket
 pub(crate) struct CollapsedSession {
     pub meta: SessionMeta,
     pub chain_len: usize,
+    pub chain_members: Vec<SessionMeta>,
 }
 
 /// Collapse `continued_in` chains so multi-part continuations appear once under their latest segment
@@ -98,7 +100,7 @@ pub(crate) fn collapse_continuation_chains(sessions: &[SessionMeta]) -> Vec<Coll
 
     // Map each session index to the terminal successor index present in `sessions`.
     let mut root_of: Vec<usize> = Vec::with_capacity(sessions.len());
-    let mut counts: Vec<usize> = vec![0; sessions.len()];
+    let mut members_by_root: Vec<Vec<SessionMeta>> = vec![Vec::new(); sessions.len()];
     for i in 0..sessions.len() {
         let mut cur_i = i;
         let mut hops = 0usize;
@@ -115,15 +117,18 @@ pub(crate) fn collapse_continuation_chains(sessions: &[SessionMeta]) -> Vec<Coll
             hops += 1;
         }
         root_of.push(cur_i);
-        counts[cur_i] += 1;
+        members_by_root[cur_i].push(sessions[i].clone());
     }
 
     let mut out: Vec<CollapsedSession> = Vec::new();
     for (i, m) in sessions.iter().enumerate() {
         if root_of[i] == i {
+            let members = std::mem::take(&mut members_by_root[i]);
+            let chain_len = members.len().max(1);
             out.push(CollapsedSession {
                 meta: m.clone(),
-                chain_len: counts[i].max(1),
+                chain_len,
+                chain_members: members,
             });
         }
     }
@@ -282,9 +287,11 @@ impl Root {
             .any(|b| buckets.get(b).is_some_and(|v| !v.is_empty()));
         let earlier_collapsed =
             has_newer_buckets && query.is_empty() && !self.agent_hub.hist_earlier_expanded;
+        let select_mode = self.agent_hub.select_mode;
 
-        // Collect navigable items for keyboard Up/Down/Enter
+        // Collect navigable items for keyboard Up/Down/Enter and ordered selectable keys
         let mut nav_metas: Vec<SessionMeta> = Vec::new();
+        let mut ordered_visible_keys: Vec<String> = Vec::new();
         for b in TimeBucket::ALL {
             if b == TimeBucket::Earlier && earlier_collapsed {
                 continue;
@@ -292,9 +299,15 @@ impl Root {
             if let Some(items) = buckets.get(&b) {
                 for cs in items {
                     nav_metas.push(cs.meta.clone());
+                    let is_open = open_sids.contains(&cs.meta.id)
+                        || cs.chain_members.iter().any(|m| open_sids.contains(&m.id));
+                    if !is_open {
+                        ordered_visible_keys.push(archive_key(&cs.meta.agent, &cs.meta.id));
+                    }
                 }
             }
         }
+        let ordered_visible_keys = Arc::new(ordered_visible_keys);
         let nav_total = nav_metas.len();
         if self.agent_hub.hist_selected_idx >= nav_total.max(1) {
             self.agent_hub.hist_selected_idx = nav_total.saturating_sub(1);
@@ -469,6 +482,46 @@ impl Root {
                         cx.notify();
                     }));
                 }
+                if select_mode && !(is_earlier && earlier_collapsed) {
+                    let bucket_keys: Vec<String> = items
+                        .iter()
+                        .filter(|cs| {
+                            !open_sids.contains(&cs.meta.id)
+                                && !cs.chain_members.iter().any(|m| open_sids.contains(&m.id))
+                        })
+                        .map(|cs| archive_key(&cs.meta.agent, &cs.meta.id))
+                        .collect();
+                    if !bucket_keys.is_empty() {
+                        let sel_cnt = bucket_keys
+                            .iter()
+                            .filter(|k| self.agent_hub.selected_keys.contains(*k))
+                            .count();
+                        let st = if sel_cnt == 0 {
+                            SelectCheckState::Unchecked
+                        } else if sel_cnt == bucket_keys.len() {
+                            SelectCheckState::Checked
+                        } else {
+                            SelectCheckState::Partial
+                        };
+                        let keys_click = bucket_keys;
+                        hdr = hdr.child(
+                            render_select_checkbox(
+                                ("ag-hist-bkt-chk", b as usize),
+                                st,
+                                false,
+                                Some(t("ag.batch_select_group")),
+                            )
+                            .ml(px(ui::SP_1))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_select_agent_group(&keys_click, cx);
+                            })),
+                        );
+                    }
+                }
                 list = list.child(hdr);
 
                 if is_earlier && earlier_collapsed {
@@ -478,10 +531,16 @@ impl Root {
                 for cs in items {
                     let row_nav = nav_cursor;
                     nav_cursor += 1;
-                    let is_open = open_sids.contains(&cs.meta.id);
+                    let is_open = open_sids.contains(&cs.meta.id)
+                        || cs.chain_members.iter().any(|m| open_sids.contains(&m.id));
                     let is_archived = self.is_meta_archived(&cs.meta);
-                    let is_expanded = expanded_sid.as_deref() == Some(cs.meta.id.as_str());
+                    let is_expanded =
+                        !select_mode && expanded_sid.as_deref() == Some(cs.meta.id.as_str());
                     let is_kbd = kbd_active && row_nav == sel_idx;
+                    let row_key = archive_key(&cs.meta.agent, &cs.meta.id);
+                    let is_checked = select_mode
+                        && !is_open
+                        && self.agent_hub.selected_keys.contains(&row_key);
                     list = list.child(self.render_history_dock_row(
                         row_nav,
                         cs,
@@ -489,6 +548,9 @@ impl Root {
                         is_archived,
                         is_expanded,
                         is_kbd,
+                        select_mode,
+                        is_checked,
+                        ordered_visible_keys.clone(),
                         effective_scope_all,
                         now_secs,
                         cx,
@@ -505,6 +567,11 @@ impl Root {
             .flex()
             .flex_col()
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, w, cx| {
+                if ev.keystroke.key == "escape" && this.agent_hub.select_mode {
+                    this.exit_agent_select_mode(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if nav_total == 0 {
                     return;
                 }
@@ -537,7 +604,32 @@ impl Root {
                 }
             }))
             .child(controls)
-            .child(list);
+            .child(list)
+            .when(select_mode, |d| {
+                d.child(self.render_agent_batch_footer(
+                    "ag-hd-batch",
+                    ordered_visible_keys.as_ref().clone(),
+                    cx,
+                ))
+            });
+
+        let batch_btn = ui::icon_button(
+            "ag-hist-batch",
+            IconName::ListChecks,
+            ui::IconBtn::Md,
+            t("ag.batch_select_tip"),
+        )
+        .when(select_mode, |d| {
+            d.bg(crate::theme::selected_bg()).text_color(c(th.accent))
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.agent_hub.select_mode {
+                this.exit_agent_select_mode(cx);
+            } else {
+                this.enter_agent_select_mode(None, cx);
+            }
+        }))
+        .into_any_element();
 
         let refresh_btn = ui::icon_button(
             "ag-hist-refresh",
@@ -554,7 +646,7 @@ impl Root {
             t("ag.history_dock_title").into(),
             sub,
             IconName::Clock,
-            vec![refresh_btn],
+            vec![batch_btn, refresh_btn],
             body,
             cx,
         )
@@ -569,6 +661,9 @@ impl Root {
         is_archived: bool,
         is_expanded: bool,
         is_kbd: bool,
+        select_mode: bool,
+        is_checked: bool,
+        ordered_keys: Arc<Vec<String>>,
         show_project: bool,
         now_secs: i64,
         cx: &mut Context<Self>,
@@ -601,6 +696,8 @@ impl Root {
         let sub_line = meta_parts.join(" · ");
 
         let sid_toggle = meta.id.clone();
+        let row_key = archive_key(&meta.agent, &meta.id);
+        let row_highlight = if select_mode { is_checked } else { is_expanded };
         let meta_dbl = meta.clone();
         let meta_ctx = meta.clone();
         let meta_play = meta.clone();
@@ -618,15 +715,32 @@ impl Root {
             .flex()
             .items_center()
             .gap(px(ui::SP_2))
-            .when(is_archived && !is_expanded, |d| d.opacity(0.68))
-            .when(is_expanded, |d| d.bg(crate::theme::selected_bg()))
-            .when(!is_expanded && is_kbd, |d| d.bg(crate::theme::hover_bg()))
-            .when(!is_expanded && !is_kbd, |d| {
+            .when(select_mode && is_open, |d| d.opacity(0.55))
+            .when(!select_mode && is_archived && !is_expanded, |d| d.opacity(0.68))
+            .when(select_mode && is_open, |d| {
+                d.tooltip(ui::tip(t("ag.del_running_disabled")))
+            })
+            .when(row_highlight, |d| d.bg(crate::theme::selected_bg()))
+            .when(!row_highlight && is_kbd, |d| d.bg(crate::theme::hover_bg()))
+            .when(!row_highlight && !is_kbd, |d| {
                 d.hover(|s| s.bg(crate::theme::hover_bg()))
             })
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, w, cx| {
                 this.agent_hub.hist_selected_idx = idx;
                 this.agent_hub.hist_kbd_active = false;
+                if select_mode {
+                    if is_open {
+                        this.toast_kind(ToastKind::Info, t("ag.del_running_disabled"), cx);
+                    } else {
+                        this.toggle_select_agent_key(
+                            row_key.clone(),
+                            ev.modifiers().shift,
+                            &ordered_keys,
+                            cx,
+                        );
+                    }
+                    return;
+                }
                 if ev.click_count() >= 2 {
                     if ev.modifiers().alt {
                         this.resume_history_session_split(&meta_dbl, w, cx);
@@ -651,6 +765,19 @@ impl Root {
                     cx.notify();
                 }),
             )
+            .when(select_mode, |d| {
+                let st = if is_checked {
+                    SelectCheckState::Checked
+                } else {
+                    SelectCheckState::Unchecked
+                };
+                d.child(render_select_checkbox(
+                    ("ag-hd-chk", idx),
+                    st,
+                    is_open,
+                    None,
+                ))
+            })
             .child(agent_mark_tile(&meta.agent))
             .child(
                 div()
@@ -718,8 +845,9 @@ impl Root {
                                     .text_color(c(th.overlay1))
                                     .child(sub_line),
                             )
-                            .child(
-                                ui::row_actions(gid)
+                            .when(!select_mode, |d| {
+                                d.child(
+                                    ui::row_actions(gid)
                                     .child(
                                         ui::icon_button(
                                             ("ag-hd-play", idx),
@@ -787,14 +915,15 @@ impl Root {
                                             this.toggle_archive_session(&meta_arch, cx);
                                         })),
                                     ),
-                            )
+                                )
+                            })
                             .when_some(ctx_label.as_ref(), |d, lbl| {
                                 d.child(render_ctx_bar(ctx_frac, lbl, false))
                             }),
                     ),
             );
 
-        if !is_expanded {
+        if !is_expanded || select_mode {
             return main_row.into_any_element();
         }
 
@@ -805,6 +934,7 @@ impl Root {
         let meta_rev = meta.clone();
         let meta_ar2 = meta.clone();
         let meta_cp = meta.clone();
+        let meta_del = meta.clone();
         let meta_ctx_pop = meta.clone();
 
         let mut preview = div()
@@ -1009,7 +1139,23 @@ impl Root {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_archive_session(&meta_ar2, cx);
                 })),
-            );
+            )
+            .when(!is_open, |d| {
+                d.child(
+                    ui::icon_button(
+                        ("ag-hd-act-del", idx),
+                        IconName::Trash,
+                        ui::IconBtn::Sm,
+                        t("ag.delete_session"),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_delete_sessions_dialog(
+                            vec![archive_key(&meta_del.agent, &meta_del.id)],
+                            cx,
+                        );
+                    })),
+                )
+            });
 
         preview = preview.child(actions);
 
@@ -1090,5 +1236,14 @@ mod tests {
             summary,
             vec![("s3", 3), ("standalone", 1), ("orphan", 1)]
         );
+        assert_eq!(collapsed[0].chain_members.len(), collapsed[0].chain_len);
+        let s3_ids: Vec<&str> = collapsed[0]
+            .chain_members
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(s3_ids, vec!["s1", "s2", "s3"]);
+        assert_eq!(collapsed[1].chain_members.len(), 1);
+        assert_eq!(collapsed[2].chain_members.len(), 1);
     }
 }

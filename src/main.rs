@@ -7096,6 +7096,8 @@ impl Render for Root {
                         || this.agent_hub.menu.take().is_some()
                         || closed_agent_menu
                         || this.agent_hub.finish_task.take().is_some()
+                        || this.agent_hub.delete_confirm.as_ref().is_some_and(|d| !d.running)
+                            && this.agent_hub.delete_confirm.take().is_some()
                         || this.agent_hub.new_task.take().is_some()
                         || this.tab_menu.take().is_some()
                         || this.new_menu.take().is_some()
@@ -7251,7 +7253,8 @@ impl Render for Root {
             || self.dbp.transfer.is_some()
             || self.sb_modal.is_some()
             || self.agent_hub.new_task.is_some()
-            || self.agent_hub.finish_task.is_some();
+            || self.agent_hub.finish_task.is_some()
+            || self.agent_hub.delete_confirm.is_some();
         root = root
             .child(body.when(modal_active, |d| d.opacity(0.28)))
             .when_some(statusbar, |d, sb| {

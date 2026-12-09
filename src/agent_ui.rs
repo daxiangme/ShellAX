@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, ClipboardItem, Context, Entity, FontWeight, Hsla,
-    KeyDownEvent, Point, Pixels, ScrollHandle, SharedString, WeakEntity, Window,
+    div, prelude::*, px, AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity,
+    FontWeight, Hsla, KeyDownEvent, Point, Pixels, ScrollHandle, SharedString, Stateful, WeakEntity,
+    Window,
 };
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::switch::Switch;
@@ -79,6 +80,70 @@ pub(crate) struct FinishTaskDialog {
     pub diff_stat: String,
     pub force: bool,
     pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DeleteSessionsDialog {
+    pub conversation_count: usize,
+    pub display_titles: Vec<String>,
+    pub targets: Vec<SessionMeta>,
+    pub agent_counts: Vec<(String, usize)>,
+    pub running: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelectCheckState {
+    Unchecked,
+    Partial,
+    Checked,
+}
+
+pub(crate) fn render_select_checkbox(
+    id: impl Into<ElementId>,
+    state: SelectCheckState,
+    disabled: bool,
+    tooltip: Option<&'static str>,
+) -> Stateful<Div> {
+    let th = cur();
+    let active = state != SelectCheckState::Unchecked && !disabled;
+    let box_el = div()
+        .id(id)
+        .flex_shrink_0()
+        .size(px(14.))
+        .rounded(px(ui::R_SM))
+        .border_1()
+        .border_color(if disabled {
+            crate::theme::divider()
+        } else if active {
+            c(th.accent)
+        } else {
+            c(th.overlay0)
+        })
+        .bg(if disabled {
+            crate::theme::sub_bg()
+        } else if active {
+            c(th.accent)
+        } else {
+            gpui::transparent_black()
+        })
+        .when(disabled, |d| d.opacity(0.45))
+        .when(!disabled, |d| d.cursor_pointer())
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(active, |d| {
+            let ic = if state == SelectCheckState::Partial {
+                IconName::Minus
+            } else {
+                IconName::Check
+            };
+            d.child(icon(ic, 10., crate::theme::on_accent()))
+        });
+    if let Some(tip) = tooltip {
+        box_el.tooltip(ui::tip(tip))
+    } else {
+        box_el
+    }
 }
 
 #[derive(Clone)]
@@ -334,6 +399,11 @@ pub(crate) struct AgentHub {
     pub hist_scroll: ScrollHandle,
     pub hist_selected_idx: usize,
     pub hist_kbd_active: bool,
+    /// Multi-select batch mode shared across Agent left sidebar and right history dock.
+    pub select_mode: bool,
+    pub selected_keys: HashSet<String>,
+    pub last_selected_key: Option<String>,
+    pub delete_confirm: Option<DeleteSessionsDialog>,
 }
 
 impl AgentHub {
@@ -433,6 +503,10 @@ impl Default for AgentHub {
             hist_scroll: ScrollHandle::new(),
             hist_selected_idx: 0,
             hist_kbd_active: false,
+            select_mode: false,
+            selected_keys: HashSet::new(),
+            last_selected_key: None,
+            delete_confirm: None,
         }
     }
 }
@@ -445,7 +519,7 @@ fn archive_file_path() -> PathBuf {
     data_dir().join("agent-archived.json")
 }
 
-fn archive_key(agent_id: &str, session_id: &str) -> String {
+pub(crate) fn archive_key(agent_id: &str, session_id: &str) -> String {
     format!("{agent_id}:{session_id}")
 }
 
@@ -4585,6 +4659,484 @@ impl Root {
         cx.notify();
     }
 
+    pub(crate) fn collect_open_session_ids(&self, cx: &App) -> HashSet<String> {
+        let mut open_sids: HashSet<String> = HashSet::new();
+        for tab in &self.tabs {
+            if Self::tab_module(tab, cx) == Tool::Agents {
+                for pane in tab.layout.leaves() {
+                    if let Some(ref sid) = pane.read(cx).agent_session_id {
+                        open_sids.insert(sid.clone());
+                    }
+                }
+            }
+        }
+        open_sids
+    }
+
+    pub(crate) fn enter_agent_select_mode(
+        &mut self,
+        initial_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_hub.select_mode = true;
+        self.agent_hub.menu = None;
+        self.agent_hub.agent_menu = false;
+        if let Some(k) = initial_key {
+            self.agent_hub.selected_keys.insert(k.clone());
+            self.agent_hub.last_selected_key = Some(k);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn exit_agent_select_mode(&mut self, cx: &mut Context<Self>) {
+        self.agent_hub.select_mode = false;
+        self.agent_hub.selected_keys.clear();
+        self.agent_hub.last_selected_key = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_select_agent_key(
+        &mut self,
+        key: String,
+        shift: bool,
+        ordered_visible_keys: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if shift {
+            if let Some(anchor) = self.agent_hub.last_selected_key.as_deref() {
+                if let (Some(a), Some(b)) = (
+                    ordered_visible_keys.iter().position(|k| k == anchor),
+                    ordered_visible_keys.iter().position(|k| k == &key),
+                ) {
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    for k in &ordered_visible_keys[lo..=hi] {
+                        self.agent_hub.selected_keys.insert(k.clone());
+                    }
+                    self.agent_hub.last_selected_key = Some(key);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if !self.agent_hub.selected_keys.remove(&key) {
+            self.agent_hub.selected_keys.insert(key.clone());
+        }
+        self.agent_hub.last_selected_key = Some(key);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_select_agent_group(
+        &mut self,
+        group_keys: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if group_keys.is_empty() {
+            return;
+        }
+        let all_selected = group_keys
+            .iter()
+            .all(|k| self.agent_hub.selected_keys.contains(k));
+        if all_selected {
+            for k in group_keys {
+                self.agent_hub.selected_keys.remove(k);
+            }
+        } else {
+            for k in group_keys {
+                self.agent_hub.selected_keys.insert(k.clone());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn archive_selected_sessions(&mut self, cx: &mut Context<Self>) {
+        if self.agent_hub.selected_keys.is_empty() {
+            return;
+        }
+        let open_sids = self.collect_open_session_ids(cx);
+        let collapsed =
+            crate::agent_history_dock::collapse_continuation_chains(&self.agent_hub.sessions);
+        let mut by_key: HashMap<String, crate::agent_history_dock::CollapsedSession> =
+            HashMap::new();
+        for cs in collapsed {
+            by_key.insert(archive_key(&cs.meta.agent, &cs.meta.id), cs);
+        }
+        let direct: HashMap<String, SessionMeta> = self
+            .agent_hub
+            .sessions
+            .iter()
+            .map(|m| (archive_key(&m.agent, &m.id), m.clone()))
+            .collect();
+
+        let keys: Vec<String> = self.agent_hub.selected_keys.iter().cloned().collect();
+        let mut archived_convs = 0usize;
+        for key in keys {
+            if let Some(cs) = by_key.get(&key) {
+                if open_sids.contains(&cs.meta.id)
+                    || cs.chain_members.iter().any(|m| open_sids.contains(&m.id))
+                {
+                    continue;
+                }
+                archived_convs += 1;
+                if cs.chain_members.is_empty() {
+                    let k = archive_key(&cs.meta.agent, &cs.meta.id);
+                    self.agent_hub.archive.unarchived.remove(&k);
+                    self.agent_hub.archive.archived.insert(k);
+                } else {
+                    for m in &cs.chain_members {
+                        let k = archive_key(&m.agent, &m.id);
+                        self.agent_hub.archive.unarchived.remove(&k);
+                        self.agent_hub.archive.archived.insert(k);
+                    }
+                }
+            } else if let Some(m) = direct.get(&key) {
+                if open_sids.contains(&m.id) {
+                    continue;
+                }
+                archived_convs += 1;
+                let k = archive_key(&m.agent, &m.id);
+                self.agent_hub.archive.unarchived.remove(&k);
+                self.agent_hub.archive.archived.insert(k);
+            }
+        }
+        if archived_convs > 0 {
+            save_archive_state(&self.agent_hub.archive);
+            self.agent_hub.selected_keys.clear();
+            self.agent_hub.last_selected_key = None;
+            self.agent_hub.select_mode = false;
+            self.agent_hub.invalidate_layout();
+            self.toast_kind(
+                ToastKind::Info,
+                tf("ag.batch_archived_done", &[("n", &archived_convs)]),
+                cx,
+            );
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_delete_sessions_dialog(
+        &mut self,
+        keys: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        let open_sids = self.collect_open_session_ids(cx);
+        let single_request = keys.len() == 1;
+        let collapsed =
+            crate::agent_history_dock::collapse_continuation_chains(&self.agent_hub.sessions);
+        let mut by_key: HashMap<String, crate::agent_history_dock::CollapsedSession> =
+            HashMap::new();
+        for cs in collapsed {
+            by_key.insert(archive_key(&cs.meta.agent, &cs.meta.id), cs);
+        }
+        let direct: HashMap<String, SessionMeta> = self
+            .agent_hub
+            .sessions
+            .iter()
+            .map(|m| (archive_key(&m.agent, &m.id), m.clone()))
+            .collect();
+
+        let mut seen_input: HashSet<String> = HashSet::new();
+        let mut seen_targets: HashSet<(String, String)> = HashSet::new();
+        let mut conversation_count = 0usize;
+        let mut display_titles: Vec<String> = Vec::new();
+        let mut targets: Vec<SessionMeta> = Vec::new();
+        let mut agent_map: HashMap<String, usize> = HashMap::new();
+        let mut skipped_live = false;
+
+        for key in keys {
+            if !seen_input.insert(key.clone()) {
+                continue;
+            }
+            if let Some(cs) = by_key.get(&key) {
+                if open_sids.contains(&cs.meta.id)
+                    || cs.chain_members.iter().any(|m| open_sids.contains(&m.id))
+                {
+                    skipped_live = true;
+                    continue;
+                }
+                conversation_count += 1;
+                display_titles.push(cs.meta.display_title().to_string());
+                *agent_map.entry(cs.meta.agent.clone()).or_insert(0) += 1;
+                if cs.chain_members.is_empty() {
+                    if seen_targets.insert((cs.meta.agent.clone(), cs.meta.id.clone())) {
+                        targets.push(cs.meta.clone());
+                    }
+                } else {
+                    for m in &cs.chain_members {
+                        if seen_targets.insert((m.agent.clone(), m.id.clone())) {
+                            targets.push(m.clone());
+                        }
+                    }
+                }
+            } else if let Some(m) = direct.get(&key) {
+                if open_sids.contains(&m.id) {
+                    skipped_live = true;
+                    continue;
+                }
+                conversation_count += 1;
+                display_titles.push(m.display_title().to_string());
+                *agent_map.entry(m.agent.clone()).or_insert(0) += 1;
+                if seen_targets.insert((m.agent.clone(), m.id.clone())) {
+                    targets.push(m.clone());
+                }
+            }
+        }
+
+        if targets.is_empty() {
+            if single_request && skipped_live {
+                self.toast_kind(ToastKind::Info, t("ag.del_running_disabled"), cx);
+            }
+            return;
+        }
+
+        let mut agent_counts: Vec<(String, usize)> = agent_map.into_iter().collect();
+        agent_counts.sort_by(|(a_id, a_n), (b_id, b_n)| {
+            b_n.cmp(a_n)
+                .then_with(|| agent::display_name(a_id).cmp(agent::display_name(b_id)))
+        });
+
+        self.agent_hub.menu = None;
+        self.agent_hub.agent_menu = false;
+        self.agent_hub.delete_confirm = Some(DeleteSessionsDialog {
+            conversation_count,
+            display_titles,
+            targets,
+            agent_counts,
+            running: false,
+        });
+        cx.notify();
+    }
+
+    fn execute_delete_sessions(&mut self, cx: &mut Context<Self>) {
+        let Some(dlg) = self.agent_hub.delete_confirm.as_mut() else {
+            return;
+        };
+        if dlg.running {
+            return;
+        }
+        dlg.running = true;
+        let targets = dlg.targets.clone();
+        let conv_count = dlg.conversation_count;
+        let cache_path = cache_file_path();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move {
+                    let providers = agent_history::default_providers();
+                    agent_history::delete_sessions(&cache_path, &providers, &targets)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.agent_hub.delete_confirm = None;
+                let deleted_set: HashSet<(String, String)> =
+                    report.deleted.iter().cloned().collect();
+                if !deleted_set.is_empty() {
+                    this.agent_hub
+                        .sessions
+                        .retain(|m| !deleted_set.contains(&(m.agent.clone(), m.id.clone())));
+                    let mut archive_dirty = false;
+                    for (ag, id) in &report.deleted {
+                        let k = archive_key(ag, id);
+                        this.agent_hub.selected_keys.remove(&k);
+                        if this.agent_hub.archive.archived.remove(&k) {
+                            archive_dirty = true;
+                        }
+                        if this.agent_hub.archive.unarchived.remove(&k) {
+                            archive_dirty = true;
+                        }
+                        if this.agent_hub.hist_expanded_sid.as_deref() == Some(id.as_str()) {
+                            this.agent_hub.hist_expanded_sid = None;
+                        }
+                    }
+                    if archive_dirty {
+                        save_archive_state(&this.agent_hub.archive);
+                    }
+                    this.agent_hub.invalidate_sessions();
+                    this.agent_hub.invalidate_layout();
+                }
+
+                if this.agent_hub.selected_keys.is_empty() && report.failed.is_empty() {
+                    this.agent_hub.select_mode = false;
+                    this.agent_hub.last_selected_key = None;
+                }
+
+                let ok_n = if report.failed.is_empty() {
+                    conv_count
+                } else {
+                    report.deleted.len()
+                };
+                if report.failed.is_empty() {
+                    this.toast_kind(
+                        ToastKind::Success,
+                        tf("ag.deleted_done", &[("n", &ok_n)]),
+                        cx,
+                    );
+                } else if report.deleted.is_empty() {
+                    let err = report
+                        .failed
+                        .first()
+                        .map(|(_, _, e)| e.as_str())
+                        .unwrap_or("unknown");
+                    this.toast_kind(
+                        ToastKind::Error,
+                        tf("ag.delete_failed", &[("e", &err)]),
+                        cx,
+                    );
+                } else {
+                    let fail_n = report.failed.len();
+                    let err = report
+                        .failed
+                        .first()
+                        .map(|(_, _, e)| e.as_str())
+                        .unwrap_or("unknown");
+                    this.toast_kind(
+                        ToastKind::Warn,
+                        tf(
+                            "ag.deleted_partial",
+                            &[("ok", &ok_n), ("fail", &fail_n), ("err", &err)],
+                        ),
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_agent_batch_footer(
+        &self,
+        id_prefix: &'static str,
+        visible_keys: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let th = cur();
+        let sel_count = self.agent_hub.selected_keys.len();
+        let all_sel_visible = !visible_keys.is_empty()
+            && visible_keys
+                .iter()
+                .all(|k| self.agent_hub.selected_keys.contains(k));
+        let keys_for_all = visible_keys;
+        let selected_vec: Vec<String> = self.agent_hub.selected_keys.iter().cloned().collect();
+
+        div()
+            .flex_shrink_0()
+            .px(px(ui::PANEL_PX))
+            .py(px(ui::SP_2))
+            .border_t_1()
+            .border_color(crate::theme::divider())
+            .bg(crate::theme::sub_bg())
+            .flex()
+            .flex_col()
+            .gap(px(ui::SP_1 + 2.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(ui::SP_2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(ui::fs_small()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if sel_count > 0 {
+                                c(th.text)
+                            } else {
+                                c(th.subtext)
+                            })
+                            .child(tf("ag.batch_selected_n", &[("n", &sel_count)])),
+                    )
+                    .when(!keys_for_all.is_empty() && !all_sel_visible, |d| {
+                        d.child(
+                            div()
+                                .id((id_prefix, 1usize))
+                                .text_size(px(ui::fs_small()))
+                                .text_color(c(th.accent))
+                                .cursor_pointer()
+                                .hover(|s| s.underline())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    for k in &keys_for_all {
+                                        this.agent_hub.selected_keys.insert(k.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(t("ag.batch_select_all")),
+                        )
+                    })
+                    .when(sel_count > 0, |d| {
+                        d.child(
+                            div()
+                                .id((id_prefix, 2usize))
+                                .text_size(px(ui::fs_small()))
+                                .text_color(c(th.subtext))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(c(cur().text)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.agent_hub.selected_keys.clear();
+                                    this.agent_hub.last_selected_key = None;
+                                    cx.notify();
+                                }))
+                                .child(t("ag.batch_clear")),
+                        )
+                    })
+                    .child(
+                        ui::icon_button(
+                            (id_prefix, 3usize),
+                            IconName::X,
+                            ui::IconBtn::Sm,
+                            t("ag.batch_exit"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.exit_agent_select_mode(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(ui::SP_2))
+                    .child(if sel_count == 0 {
+                        ui::button_sm_disabled((id_prefix, 4usize), t("ag.batch_archive"), 0)
+                            .flex_1()
+                    } else {
+                        ui::button_sm((id_prefix, 4usize), t("ag.batch_archive"), 0)
+                            .flex_1()
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.archive_selected_sessions(cx)),
+                            )
+                    })
+                    .child(if sel_count == 0 {
+                        ui::button_sm_disabled(
+                            (id_prefix, 5usize),
+                            tf("ag.batch_delete", &[("n", &sel_count)]),
+                            2,
+                        )
+                        .flex_1()
+                    } else {
+                        ui::button_sm(
+                            (id_prefix, 5usize),
+                            tf("ag.batch_delete", &[("n", &sel_count)]),
+                            2,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_delete_sessions_dialog(selected_vec.clone(), cx);
+                        }))
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn pick_project_directory(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
@@ -5441,6 +5993,7 @@ impl Root {
             );
         }
 
+        let select_mode = self.agent_hub.select_mode;
         let search_inp_focus = search_inp.clone();
         let proj_header = div()
             .flex_shrink_0()
@@ -5496,6 +6049,24 @@ impl Root {
                     this.agent_hub.agent_menu = !this.agent_hub.agent_menu;
                     this.agent_hub.agent_menu_pos = Some(ev.position());
                     cx.notify();
+                })),
+            )
+            .child(
+                ui::icon_button(
+                    "ag-batch-toggle",
+                    IconName::ListChecks,
+                    ui::IconBtn::Sm,
+                    t("ag.batch_select_tip"),
+                )
+                .when(select_mode, |d| {
+                    d.bg(crate::theme::selected_bg()).text_color(c(th.accent))
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.agent_hub.select_mode {
+                        this.exit_agent_select_mode(cx);
+                    } else {
+                        this.enter_agent_select_mode(None, cx);
+                    }
                 })),
             )
             .child(
@@ -5871,8 +6442,9 @@ impl Root {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
 
-        // Build navigable conversation list matching visible rows
+        // Build navigable conversation list matching visible rows (+ ordered selectable keys)
         let mut nav_targets: Vec<NavTarget> = Vec::new();
+        let mut ordered_visible_keys: Vec<String> = Vec::new();
         for p in &projects {
             if self.agent_hub.collapsed_projects.contains(&p.name) {
                 continue;
@@ -5888,8 +6460,14 @@ impl Root {
             };
             for item in p.items.iter().take(limit) {
                 nav_targets.push(item.nav.clone());
+                if item.live_pane.is_none() {
+                    if let Some(ref m) = item.meta {
+                        ordered_visible_keys.push(archive_key(&m.agent, &m.id));
+                    }
+                }
             }
         }
+        let ordered_visible_keys = Arc::new(ordered_visible_keys);
         let nav_total = nav_targets.len();
         if self.agent_hub.selected_session_idx >= nav_total.max(1) {
             self.agent_hub.selected_session_idx = nav_total.saturating_sub(1);
@@ -5971,6 +6549,25 @@ impl Root {
                 let name_rc = proj.name.clone();
                 let cwd_rc = proj.cwd.clone();
                 let launch_dir = (!proj.cwd.is_empty()).then(|| proj.cwd.clone());
+                let proj_selectable_keys: Vec<String> = proj
+                    .items
+                    .iter()
+                    .take(limit)
+                    .filter(|it| it.live_pane.is_none())
+                    .filter_map(|it| it.meta.as_ref().map(|m| archive_key(&m.agent, &m.id)))
+                    .collect();
+                let proj_sel_count = proj_selectable_keys
+                    .iter()
+                    .filter(|k| self.agent_hub.selected_keys.contains(*k))
+                    .count();
+                let proj_chk_state = if proj_sel_count == 0 {
+                    SelectCheckState::Unchecked
+                } else if proj_sel_count == proj_selectable_keys.len() {
+                    SelectCheckState::Checked
+                } else {
+                    SelectCheckState::Partial
+                };
+                let proj_keys_click = proj_selectable_keys.clone();
 
                 let proj_row = div()
                     .id(("ag-proj-row", p_idx))
@@ -6014,6 +6611,23 @@ impl Root {
                             cx.notify();
                         }),
                     )
+                    .when(select_mode && !proj_selectable_keys.is_empty(), |d| {
+                        d.child(
+                            render_select_checkbox(
+                                ("ag-proj-chk", p_idx),
+                                proj_chk_state,
+                                false,
+                                Some(t("ag.batch_select_group")),
+                            )
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_select_agent_group(&proj_keys_click, cx);
+                            })),
+                        )
+                    })
                     .child(icon(IconName::Folder, ui::IC_SM, c(th.overlay0)))
                     .child(
                         div()
@@ -6126,43 +6740,79 @@ impl Root {
                         )
                     });
                     let rc_meta = item.meta.clone();
+                    let is_live = item.live_pane.is_some();
+                    let row_sel_key = (!is_live)
+                        .then(|| item.meta.as_ref().map(|m| archive_key(&m.agent, &m.id)))
+                        .flatten();
+                    let is_checked = select_mode
+                        && row_sel_key
+                            .as_ref()
+                            .is_some_and(|k| self.agent_hub.selected_keys.contains(k));
+                    let row_highlight = if select_mode { is_checked } else { item.selected };
+                    let row_sel_key_click = row_sel_key.clone();
+                    let ordered_keys_click = ordered_visible_keys.clone();
+                    let row_disabled_in_select = is_live || row_sel_key.is_none();
 
                     let conv_row = div()
                         .id(("ag-conv-row", row_idx))
                         .flex_shrink_0()
                         .h(px(29.))
                         .mx(px(ui::SP_1 + 2.))
-                        .pl(px(22.))
+                        .pl(px(if select_mode { 16. } else { 22. }))
                         .pr(px(ui::SP_2))
                         .rounded(px(ui::R_MD))
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .when(item.selected, |d| d.bg(crate::theme::selected_bg()))
+                        .when(select_mode && row_disabled_in_select, |d| d.opacity(0.55))
+                        .when(row_highlight, |d| d.bg(crate::theme::selected_bg()))
                         .when(
-                            !item.selected && item.live_state == Some(AgentState::Blocked),
+                            !select_mode
+                                && !row_highlight
+                                && item.live_state == Some(AgentState::Blocked),
                             |d| {
                                 d.bg(c(th.warning).opacity(0.09))
                                     .hover(|s| s.bg(c(cur().warning).opacity(0.14)))
                             },
                         )
                         .when(
-                            !item.selected
-                                && item.live_state != Some(AgentState::Blocked)
+                            !row_highlight
+                                && (select_mode || item.live_state != Some(AgentState::Blocked))
                                 && is_kbd,
                             |d| d.bg(crate::theme::hover_bg()),
                         )
                         .when(
-                            !item.selected
-                                && item.live_state != Some(AgentState::Blocked)
+                            !row_highlight
+                                && (select_mode || item.live_state != Some(AgentState::Blocked))
                                 && !is_kbd,
                             |d| d.hover(|s| s.bg(crate::theme::hover_bg())),
                         )
-                        .tooltip(ui::tip(item.tip_text))
-                        .on_click(cx.listener(move |this, _, w, cx| {
+                        .tooltip(ui::tip(if select_mode && row_disabled_in_select {
+                            t("ag.del_running_disabled").to_string()
+                        } else {
+                            item.tip_text
+                        }))
+                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, w, cx| {
                             this.agent_hub.selected_session_idx = row_idx;
                             this.agent_hub.kbd_active = false;
+                            if select_mode {
+                                if let Some(ref k) = row_sel_key_click {
+                                    this.toggle_select_agent_key(
+                                        k.clone(),
+                                        ev.modifiers().shift,
+                                        &ordered_keys_click,
+                                        cx,
+                                    );
+                                } else {
+                                    this.toast_kind(
+                                        ToastKind::Info,
+                                        t("ag.del_running_disabled"),
+                                        cx,
+                                    );
+                                }
+                                return;
+                            }
                             match &nav_click {
                                 NavTarget::Live(p) => this.focus_pane_anywhere(p, w, cx),
                                 NavTarget::History(m) => {
@@ -6195,6 +6845,19 @@ impl Root {
                                 }
                             }),
                         )
+                        .when(select_mode, |d| {
+                            let st = if is_checked {
+                                SelectCheckState::Checked
+                            } else {
+                                SelectCheckState::Unchecked
+                            };
+                            d.child(render_select_checkbox(
+                                ("ag-conv-chk", row_idx),
+                                st,
+                                row_disabled_in_select,
+                                None,
+                            ))
+                        })
                         .child(lead_icon)
                         .child(
                             div()
@@ -6299,42 +6962,51 @@ impl Root {
                     .child(tf("ag.history_footer", &[("n", &hist_total)])),
             );
 
-        let footer = div()
-            .h(px(ui::H_COMPACT + 6.))
-            .flex_shrink_0()
-            .px(px(ui::PANEL_PX))
-            .border_t_1()
-            .border_color(crate::theme::divider())
-            .flex()
-            .items_center()
-            .gap(px(ui::SP_2))
-            .child(if att_count > 0 {
-                div()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(c(th.warning))
-                    .into_any_element()
-            } else if running_active_count > 0 {
-                working_pulse_dot("ag-footer-run", c(th.accent))
-            } else {
-                div()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(c(th.overlay0))
-                    .into_any_element()
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .text_size(px(ui::fs_caption()))
-                    .text_color(c(th.subtext))
-                    .child(footer_text),
+        let footer = if select_mode {
+            self.render_agent_batch_footer(
+                "ag-sb-batch",
+                ordered_visible_keys.as_ref().clone(),
+                cx,
             )
-            .child(hist_btn);
+        } else {
+            div()
+                .h(px(ui::H_COMPACT + 6.))
+                .flex_shrink_0()
+                .px(px(ui::PANEL_PX))
+                .border_t_1()
+                .border_color(crate::theme::divider())
+                .flex()
+                .items_center()
+                .gap(px(ui::SP_2))
+                .child(if att_count > 0 {
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(c(th.warning))
+                        .into_any_element()
+                } else if running_active_count > 0 {
+                    working_pulse_dot("ag-footer-run", c(th.accent))
+                } else {
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(c(th.overlay0))
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(ui::fs_caption()))
+                        .text_color(c(th.subtext))
+                        .child(footer_text),
+                )
+                .child(hist_btn)
+                .into_any_element()
+        };
 
         let search_inp_esc = search_inp.clone();
         div()
@@ -6349,6 +7021,11 @@ impl Root {
                     search_inp_esc.update(cx, |inp, cx| inp.set_value("", w, cx));
                     cx.stop_propagation();
                     cx.notify();
+                    return;
+                }
+                if ev.keystroke.key == "escape" && this.agent_hub.select_mode {
+                    this.exit_agent_select_mode(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 if nav_total == 0 {
@@ -7549,6 +8226,9 @@ fn render_running_row_el(
         }
         if self.agent_hub.finish_task.is_some() {
             out.push(self.render_finish_task_modal(cx));
+        }
+        if self.agent_hub.delete_confirm.is_some() {
+            out.push(self.render_delete_sessions_modal(cx));
         }
         if self.agent_hub.ctx_popover.is_some() {
             out.push(self.render_context_popover(cx));
@@ -9695,7 +10375,9 @@ fn render_running_row_el(
         match target {
             AgentMenuTarget::History(meta) => {
                 let is_archived = self.is_meta_archived(&meta);
-                let (m1, m2, m3, m4, m5, m6, m7) = (
+                let (m1, m2, m3, m4, m5, m6, m7, m8, m9) = (
+                    meta.clone(),
+                    meta.clone(),
                     meta.clone(),
                     meta.clone(),
                     meta.clone(),
@@ -9815,6 +10497,37 @@ fn render_running_row_el(
                             this.agent_hub.menu = None;
                             reveal_in_file_manager(&m5.path);
                             cx.notify();
+                        })),
+                    )
+                    .child(
+                        ui::menu_item(
+                            "ag-m-batch",
+                            Some(IconName::ListChecks),
+                            t("ag.batch_select"),
+                            true,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.enter_agent_select_mode(
+                                Some(archive_key(&m8.agent, &m8.id)),
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(ui::menu_sep())
+                    .child(
+                        ui::menu_item(
+                            "ag-m-del",
+                            Some(IconName::Trash),
+                            t("ag.delete_session"),
+                            true,
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_delete_sessions_dialog(
+                                vec![archive_key(&m9.agent, &m9.id)],
+                                cx,
+                            );
                         })),
                     );
             }
@@ -11111,6 +11824,144 @@ fn render_running_row_el(
                             cx.listener(|this, _, w, cx| this.execute_finish_task(true, w, cx)),
                         )
                     }),
+                ),
+        )
+        .into_any_element()
+    }
+
+    fn render_delete_sessions_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let th = cur();
+        let dlg = self.agent_hub.delete_confirm.clone().unwrap();
+        let running = dlg.running;
+        let conv_n = dlg.conversation_count;
+        let total_segs = dlg.targets.len();
+
+        let close_btn = ui::icon_button("ag-del-x", IconName::X, ui::IconBtn::Md, t("ui.cancel"))
+            .when(!running, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| {
+                    this.agent_hub.delete_confirm = None;
+                    cx.notify();
+                }))
+            })
+            .into_any_element();
+
+        let confirm_text = if conv_n <= 1 {
+            t("ag.delete_confirm_single").to_string()
+        } else {
+            tf("ag.delete_confirm_multi", &[("n", &conv_n)])
+        };
+
+        let mut form = div()
+            .id("ag-del-form")
+            .p(px(ui::SP_5))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(ui::SP_3))
+            .child(ui::notice(ui::Notice::Warn, confirm_text));
+
+        if total_segs > conv_n {
+            form = form.child(ui::notice(
+                ui::Notice::Info,
+                tf("ag.delete_chain_note", &[("m", &total_segs)]),
+            ));
+        }
+
+        if !dlg.agent_counts.is_empty() {
+            let mut badges = div().flex().flex_wrap().items_center().gap(px(ui::SP_1 + 2.));
+            for (aid, cnt) in &dlg.agent_counts {
+                badges = badges.child(
+                    div()
+                        .h(px(22.))
+                        .px(px(ui::SP_2))
+                        .rounded(px(ui::R_SM))
+                        .bg(crate::theme::sub_bg())
+                        .border_1()
+                        .border_color(crate::theme::divider())
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(crate::file_icon::agent_color_icon(aid, 12.))
+                        .child(
+                            div()
+                                .text_size(px(ui::fs_small()))
+                                .text_color(c(th.text))
+                                .child(format!("{} · {}", agent::display_name(aid), cnt)),
+                        ),
+                );
+            }
+            form = form.child(badges);
+        }
+
+        if !dlg.display_titles.is_empty() {
+            let preview_limit = 5usize;
+            let mut list = div()
+                .p(px(ui::SP_2 + 2.))
+                .rounded(px(ui::R_MD))
+                .bg(crate::theme::sub_bg())
+                .border_1()
+                .border_color(crate::theme::divider())
+                .flex()
+                .flex_col()
+                .gap(px(4.));
+            for title in dlg.display_titles.iter().take(preview_limit) {
+                list = list.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(ui::fs_small()))
+                        .text_color(c(th.text))
+                        .child(format!("• {title}")),
+                );
+            }
+            if dlg.display_titles.len() > preview_limit {
+                let rem = dlg.display_titles.len() - preview_limit;
+                list = list.child(
+                    div()
+                        .text_size(px(ui::fs_caption()))
+                        .text_color(c(th.subtext))
+                        .child(tf("ag.delete_more_n", &[("n", &rem)])),
+                );
+            }
+            form = form.child(list);
+        }
+
+        ui::modal(
+            ui::card(460.)
+                .child(ui::dialog_header(
+                    Some(IconName::Trash),
+                    c(th.error),
+                    t("ag.delete_title"),
+                    None,
+                    Some(close_btn),
+                ))
+                .child(form)
+                .child(
+                    ui::dialog_footer(None, vec![])
+                        .child(if running {
+                            ui::button_disabled("ag-del-cancel", t("ui.cancel"), 0)
+                        } else {
+                            ui::button("ag-del-cancel", t("ui.cancel"), 0).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.agent_hub.delete_confirm = None;
+                                    cx.notify();
+                                }),
+                            )
+                        })
+                        .child(if running {
+                            ui::button_disabled("ag-del-confirm", t("ag.deleting"), 2)
+                        } else {
+                            ui::button("ag-del-confirm", t("ag.delete_exec"), 2).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.execute_delete_sessions(cx);
+                                }),
+                            )
+                        }),
                 ),
         )
         .into_any_element()

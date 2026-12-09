@@ -4,10 +4,10 @@
 //! using bounded head/tail reads (never loading multi-MB transcripts into memory), caches metadata
 //! by `(mtime, size)` in `<data_dir>/agent-history.json`, and groups sessions by project.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -1224,6 +1224,63 @@ impl SessionMeta {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DeleteSessionsReport {
+    pub deleted: Vec<(String, String)>,
+    pub failed: Vec<(String, String, String)>,
+}
+
+fn is_safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains("..")
+        && !id.contains('\0')
+}
+
+fn path_within_any(path: &Path, roots: &[PathBuf]) -> bool {
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let canon_roots: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect();
+    if canon_roots.is_empty() {
+        return false;
+    }
+    let candidate = if let Ok(c) = std::fs::canonicalize(path) {
+        c
+    } else if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let Ok(cp) = std::fs::canonicalize(parent) else {
+            return false;
+        };
+        cp.join(name)
+    } else {
+        return false;
+    };
+    canon_roots.iter().any(|root| candidate.starts_with(root))
+}
+
+fn remove_file_allow_missing(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_dir_all_allow_missing(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 pub trait HistoryProvider: Send + Sync {
     fn agent(&self) -> &'static str;
     fn roots(&self) -> Vec<PathBuf>;
@@ -1231,6 +1288,17 @@ pub trait HistoryProvider: Send + Sync {
     fn parse_file(&self, path: &Path, mtime: i64, size: u64) -> Option<SessionMeta>;
     fn extra_sessions(&self) -> Vec<SessionMeta> {
         Vec::new()
+    }
+    fn delete_sessions(&self, metas: &[SessionMeta]) -> DeleteSessionsReport {
+        let mut rep = DeleteSessionsReport::default();
+        for m in metas {
+            rep.failed.push((
+                m.agent.clone(),
+                m.id.clone(),
+                format!("deletion not supported for provider {}", self.agent()),
+            ));
+        }
+        rep
     }
 }
 
@@ -1358,6 +1426,84 @@ pub fn scan_all(cache_path: &Path, providers: &[Box<dyn HistoryProvider>]) -> Ve
     }
     out.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
     out
+}
+
+/// Delete local session records across matching providers and prune the incremental scan cache.
+pub fn delete_sessions(
+    cache_path: &Path,
+    providers: &[Box<dyn HistoryProvider>],
+    targets: &[SessionMeta],
+) -> DeleteSessionsReport {
+    let mut report = DeleteSessionsReport::default();
+    if targets.is_empty() {
+        return report;
+    }
+
+    let mut deduped: Vec<SessionMeta> = Vec::with_capacity(targets.len());
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+    for m in targets {
+        if seen_keys.insert((m.agent.clone(), m.id.clone())) {
+            deduped.push(m.clone());
+        }
+    }
+
+    let mut by_agent: HashMap<String, Vec<SessionMeta>> = HashMap::new();
+    for m in &deduped {
+        by_agent.entry(m.agent.clone()).or_default().push(m.clone());
+    }
+
+    for (agent_id, group) in by_agent {
+        if let Some(provider) = providers.iter().find(|p| p.agent() == agent_id) {
+            let sub = provider.delete_sessions(&group);
+            report.deleted.extend(sub.deleted);
+            report.failed.extend(sub.failed);
+        } else {
+            for m in group {
+                report.failed.push((
+                    m.agent,
+                    m.id,
+                    format!("unknown history provider: {agent_id}"),
+                ));
+            }
+        }
+    }
+
+    if !report.deleted.is_empty() && cache_path.is_file() {
+        let deleted_ids: HashSet<(String, String)> = report.deleted.iter().cloned().collect();
+        let deleted_paths: HashSet<String> = deduped
+            .iter()
+            .filter(|m| deleted_ids.contains(&(m.agent.clone(), m.id.clone())))
+            .map(|m| m.path.to_string_lossy().into_owned())
+            .collect();
+        if let Ok(bytes) = std::fs::read(cache_path) {
+            if let Ok(mut cf) = serde_json::from_slice::<CacheFile>(&bytes) {
+                if cf.version == CACHE_VERSION {
+                    let before = cf.entries.len();
+                    cf.entries.retain(|k, entry| {
+                        if deleted_paths.contains(k) {
+                            return false;
+                        }
+                        if let Some(meta) = entry.meta.as_ref() {
+                            if deleted_ids.contains(&(meta.agent.clone(), meta.id.clone())) {
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    if cf.entries.len() != before {
+                        if let Ok(out_bytes) = serde_json::to_vec(&cf) {
+                            let tmp = cache_path.with_extension("json.tmp");
+                            if std::fs::write(&tmp, out_bytes).is_ok() {
+                                let _ = std::fs::rename(tmp, cache_path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    report
 }
 
 /// Parse an optional bracketed context-window suffix such as `"claude-fable-5-2[1M]"`
@@ -2574,6 +2720,45 @@ impl HistoryProvider for ClaudeProvider {
             quota: ctx_st.quota,
         })
     }
+
+    fn delete_sessions(&self, metas: &[SessionMeta]) -> DeleteSessionsReport {
+        let mut rep = DeleteSessionsReport::default();
+        let Some(root) = self.projects_dir() else {
+            for m in metas {
+                rep.failed.push((
+                    m.agent.clone(),
+                    m.id.clone(),
+                    "Claude projects directory not found".into(),
+                ));
+            }
+            return rep;
+        };
+        let roots = [root];
+        for m in metas {
+            if m.path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                || !path_within_any(&m.path, &roots)
+            {
+                rep.failed.push((
+                    m.agent.clone(),
+                    m.id.clone(),
+                    format!("unsafe Claude session path: {}", m.path.display()),
+                ));
+                continue;
+            }
+            if let Err(e) = remove_file_allow_missing(&m.path) {
+                rep.failed.push((m.agent.clone(), m.id.clone(), e.to_string()));
+                continue;
+            }
+            if let (Some(parent), Some(stem)) = (m.path.parent(), m.path.file_stem()) {
+                let sub = parent.join(stem);
+                if sub.is_dir() && path_within_any(&sub, &roots) {
+                    let _ = remove_dir_all_allow_missing(&sub);
+                }
+            }
+            rep.deleted.push((m.agent.clone(), m.id.clone()));
+        }
+        rep
+    }
 }
 
 fn is_claude_local_cmd_wrapper(raw: &str) -> bool {
@@ -2926,6 +3111,78 @@ impl HistoryProvider for CodexProvider {
             quota: ctx_st.quota,
         })
     }
+
+    fn delete_sessions(&self, metas: &[SessionMeta]) -> DeleteSessionsReport {
+        let mut rep = DeleteSessionsReport::default();
+        let roots = self.roots();
+        if roots.is_empty() {
+            for m in metas {
+                rep.failed.push((
+                    m.agent.clone(),
+                    m.id.clone(),
+                    "Codex home directory not found".into(),
+                ));
+            }
+            return rep;
+        }
+        let mut deleted_ids: HashSet<String> = HashSet::new();
+        for m in metas {
+            if m.path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                || !path_within_any(&m.path, &roots)
+            {
+                rep.failed.push((
+                    m.agent.clone(),
+                    m.id.clone(),
+                    format!("unsafe Codex session path: {}", m.path.display()),
+                ));
+                continue;
+            }
+            if let Err(e) = remove_file_allow_missing(&m.path) {
+                rep.failed.push((m.agent.clone(), m.id.clone(), e.to_string()));
+                continue;
+            }
+            deleted_ids.insert(m.id.clone());
+            rep.deleted.push((m.agent.clone(), m.id.clone()));
+        }
+
+        if !deleted_ids.is_empty() {
+            if let Some(idx_path) = self.codex_home().map(|h| h.join("session_index.jsonl")) {
+                if idx_path.is_file() {
+                    if let Ok(body) = std::fs::read_to_string(&idx_path) {
+                        let had_trailing_nl = body.ends_with('\n');
+                        let mut changed = false;
+                        let mut kept: Vec<&str> = Vec::new();
+                        for line in body.lines() {
+                            let drop_line = serde_json::from_str::<Value>(line)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("id")
+                                        .and_then(Value::as_str)
+                                        .map(|id| deleted_ids.contains(id))
+                                })
+                                .unwrap_or(false);
+                            if drop_line {
+                                changed = true;
+                            } else {
+                                kept.push(line);
+                            }
+                        }
+                        if changed {
+                            let mut out = kept.join("\n");
+                            if had_trailing_nl && !out.is_empty() {
+                                out.push('\n');
+                            }
+                            let tmp = idx_path.with_extension("jsonl.tmp");
+                            if std::fs::write(&tmp, out).is_ok() {
+                                let _ = std::fs::rename(tmp, &idx_path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rep
+    }
 }
 
 // ============================================================================
@@ -2990,6 +3247,218 @@ impl HistoryProvider for AntigravityProvider {
         }
         out
     }
+
+    fn delete_sessions(&self, metas: &[SessionMeta]) -> DeleteSessionsReport {
+        let mut rep = DeleteSessionsReport::default();
+        let Some(home) = self.agy_home() else {
+            for m in metas {
+                rep.failed.push((
+                    m.agent.clone(),
+                    m.id.clone(),
+                    "Antigravity home directory not found".into(),
+                ));
+            }
+            return rep;
+        };
+
+        let mut valid_metas: Vec<&SessionMeta> = Vec::with_capacity(metas.len());
+        for m in metas {
+            if !is_safe_session_id(&m.id) {
+                rep.failed.push((
+                    m.agent.clone(),
+                    m.id.clone(),
+                    format!("unsafe Antigravity session id: {}", m.id),
+                ));
+            } else {
+                valid_metas.push(m);
+            }
+        }
+        if valid_metas.is_empty() {
+            return rep;
+        }
+
+        let db_path = home.join("conversation_summaries.db");
+        if db_path.is_file() {
+            let ids: Vec<&str> = valid_metas.iter().map(|m| m.id.as_str()).collect();
+            if let Err(e) = delete_antigravity_summaries_db(&db_path, &ids) {
+                for m in valid_metas {
+                    rep.failed
+                        .push((m.agent.clone(), m.id.clone(), e.clone()));
+                }
+                return rep;
+            }
+        }
+
+        let roots = [home.clone()];
+        let mut deleted_ids: HashSet<String> = HashSet::new();
+        for m in valid_metas {
+            let pb_path = home.join("conversations").join(format!("{}.pb", m.id));
+            if path_within_any(&pb_path, &roots) {
+                if let Err(e) = remove_file_allow_missing(&pb_path) {
+                    rep.failed.push((m.agent.clone(), m.id.clone(), e.to_string()));
+                    continue;
+                }
+            }
+            let brain_dir = home.join("brain").join(&m.id);
+            if path_within_any(&brain_dir, &roots) {
+                if let Err(e) = remove_dir_all_allow_missing(&brain_dir) {
+                    rep.failed.push((m.agent.clone(), m.id.clone(), e.to_string()));
+                    continue;
+                }
+            }
+            deleted_ids.insert(m.id.clone());
+            rep.deleted.push((m.agent.clone(), m.id.clone()));
+        }
+
+        if !deleted_ids.is_empty() {
+            let meta_path = home.join("cache").join("conversation_metadata.json");
+            if meta_path.is_file() {
+                if let Ok(bytes) = std::fs::read(&meta_path) {
+                    if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Some(convs) =
+                            v.get_mut("conversations").and_then(Value::as_object_mut)
+                        {
+                            let before = convs.len();
+                            for id in &deleted_ids {
+                                convs.remove(id);
+                            }
+                            if convs.len() != before {
+                                if let Ok(out_bytes) = serde_json::to_vec(&v) {
+                                    let tmp = meta_path.with_extension("json.tmp");
+                                    if std::fs::write(&tmp, out_bytes).is_ok() {
+                                        let _ = std::fs::rename(tmp, &meta_path);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        rep
+    }
+}
+
+fn delete_antigravity_summaries_db(db_path: &Path, ids: &[&str]) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    struct DbGuard(*mut libsqlite3_sys::sqlite3);
+    impl Drop for DbGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    libsqlite3_sys::sqlite3_close(self.0);
+                }
+            }
+        }
+    }
+    struct StmtGuard(*mut libsqlite3_sys::sqlite3_stmt);
+    impl Drop for StmtGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    libsqlite3_sys::sqlite3_finalize(self.0);
+                }
+            }
+        }
+    }
+
+    let sqlite_err = |db: *mut libsqlite3_sys::sqlite3, ctx: &str| -> String {
+        if db.is_null() {
+            return ctx.to_string();
+        }
+        unsafe {
+            let ptr = libsqlite3_sys::sqlite3_errmsg(db);
+            if ptr.is_null() {
+                ctx.to_string()
+            } else {
+                let msg = std::ffi::CStr::from_ptr(ptr).to_string_lossy();
+                format!("{ctx}: {msg}")
+            }
+        }
+    };
+
+    let cpath = std::ffi::CString::new(db_path.to_string_lossy().as_bytes())
+        .map_err(|e| format!("invalid db path: {e}"))?;
+    let mut db: *mut libsqlite3_sys::sqlite3 = std::ptr::null_mut();
+    let rc = unsafe {
+        libsqlite3_sys::sqlite3_open_v2(
+            cpath.as_ptr(),
+            &mut db,
+            libsqlite3_sys::SQLITE_OPEN_READWRITE | libsqlite3_sys::SQLITE_OPEN_NOMUTEX,
+            std::ptr::null(),
+        )
+    };
+    let _db_guard = DbGuard(db);
+    if rc != libsqlite3_sys::SQLITE_OK || db.is_null() {
+        return Err(sqlite_err(db, "failed to open Antigravity summary DB"));
+    }
+    unsafe {
+        libsqlite3_sys::sqlite3_busy_timeout(db, 1500);
+    }
+
+    let exec_sql = |sql: &std::ffi::CStr| -> Result<(), String> {
+        let mut errmsg: *mut std::ffi::c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            libsqlite3_sys::sqlite3_exec(
+                db,
+                sql.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+                &mut errmsg,
+            )
+        };
+        if !errmsg.is_null() {
+            unsafe {
+                libsqlite3_sys::sqlite3_free(errmsg as *mut std::ffi::c_void);
+            }
+        }
+        if rc != libsqlite3_sys::SQLITE_OK {
+            Err(sqlite_err(db, "sqlite exec failed"))
+        } else {
+            Ok(())
+        }
+    };
+
+    exec_sql(c"BEGIN IMMEDIATE")?;
+
+    let sql = c"DELETE FROM conversation_summaries WHERE conversation_id = ?1 AND app_data_dir = 'antigravity-cli'";
+    let mut stmt: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+    let prep = unsafe {
+        libsqlite3_sys::sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
+    };
+    let _stmt_guard = StmtGuard(stmt);
+    if prep != libsqlite3_sys::SQLITE_OK || stmt.is_null() {
+        let _ = exec_sql(c"ROLLBACK");
+        return Err(sqlite_err(db, "failed to prepare delete statement"));
+    }
+
+    for id in ids {
+        unsafe {
+            libsqlite3_sys::sqlite3_reset(stmt);
+            libsqlite3_sys::sqlite3_clear_bindings(stmt);
+            let bind_rc = libsqlite3_sys::sqlite3_bind_text(
+                stmt,
+                1,
+                id.as_ptr() as *const std::ffi::c_char,
+                id.len() as i32,
+                None,
+            );
+            if bind_rc != libsqlite3_sys::SQLITE_OK {
+                let _ = exec_sql(c"ROLLBACK");
+                return Err(sqlite_err(db, "failed to bind conversation_id"));
+            }
+            let step_rc = libsqlite3_sys::sqlite3_step(stmt);
+            if step_rc != libsqlite3_sys::SQLITE_DONE {
+                let _ = exec_sql(c"ROLLBACK");
+                return Err(sqlite_err(db, "failed to delete conversation summary"));
+            }
+        }
+    }
+
+    exec_sql(c"COMMIT")
 }
 
 fn decode_workspace_uri(raw: &str) -> Option<String> {
@@ -6468,5 +6937,181 @@ mod tests {
         );
         let cx_acct = parse_codex_login_status("Logged in using ChatGPT (dev@openai.example)").unwrap();
         assert_eq!(cx_acct.label, "dev@openai.example");
+    }
+
+    #[test]
+    fn delete_sessions_claude_codex_agy_and_cache() {
+        let tmp = std::env::temp_dir().join(format!("shellax_del_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Claude setup
+        let claude_root = tmp.join("claude_projects");
+        let claude_proj = claude_root.join("-Users-dev-proj");
+        std::fs::create_dir_all(&claude_proj).unwrap();
+        let claude_file = claude_proj.join("s-claude-1.jsonl");
+        let claude_sub = claude_proj.join("s-claude-1");
+        std::fs::create_dir_all(&claude_sub).unwrap();
+        std::fs::write(claude_sub.join("subagent.jsonl"), "{}").unwrap();
+        std::fs::write(
+            &claude_file,
+            r#"{"type":"user","sessionId":"s-claude-1","cwd":"/Users/dev/proj","timestamp":"2026-11-17T10:00:00Z","message":{"role":"user","content":"hello"}}"#,
+        )
+        .unwrap();
+        let outside_file = tmp.join("outside.jsonl");
+        std::fs::write(&outside_file, "{}").unwrap();
+
+        // 2. Codex setup
+        let codex_home = tmp.join("codex_home");
+        let codex_sess_dir = codex_home.join("sessions").join("2026").join("11");
+        let codex_arch_dir = codex_home.join("archived_sessions");
+        std::fs::create_dir_all(&codex_sess_dir).unwrap();
+        std::fs::create_dir_all(&codex_arch_dir).unwrap();
+        let codex_f1 = codex_sess_dir.join("rollout-1.jsonl");
+        let codex_f2 = codex_arch_dir.join("rollout-2.jsonl");
+        std::fs::write(
+            &codex_f1,
+            r#"{"timestamp":"2026-11-17T10:00:00Z","type":"session_meta","payload":{"id":"cx-1","cwd":"/Users/dev/proj"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &codex_f2,
+            r#"{"timestamp":"2026-11-17T10:01:00Z","type":"session_meta","payload":{"id":"cx-2","cwd":"/Users/dev/proj"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            codex_home.join("session_index.jsonl"),
+            "{\"id\":\"cx-1\",\"thread_name\":\"First\"}\n{\"id\":\"cx-2\",\"thread_name\":\"Second\"}\n",
+        )
+        .unwrap();
+
+        // 3. Antigravity setup (SQLite + brain/ + conversations/*.pb + metadata cache)
+        let agy_home = tmp.join("agy_home");
+        std::fs::create_dir_all(agy_home.join("brain").join("agy-1").join(".system_generated")).unwrap();
+        std::fs::write(
+            agy_home.join("brain").join("agy-1").join(".system_generated").join("log.txt"),
+            "log",
+        )
+        .unwrap();
+        std::fs::create_dir_all(agy_home.join("conversations")).unwrap();
+        std::fs::write(agy_home.join("conversations").join("agy-1.pb"), "pb").unwrap();
+        std::fs::create_dir_all(agy_home.join("cache")).unwrap();
+        std::fs::write(
+            agy_home.join("cache").join("conversation_metadata.json"),
+            r#"{"conversations":{"agy-1":{"summary":{"Title":"Delete me"}},"agy-keep":{"summary":{"Title":"Keep me"}}}}"#,
+        )
+        .unwrap();
+        let db_path = agy_home.join("conversation_summaries.db");
+        {
+            let cdb = std::ffi::CString::new(db_path.to_string_lossy().as_bytes()).unwrap();
+            let mut db: *mut libsqlite3_sys::sqlite3 = std::ptr::null_mut();
+            let rc = unsafe {
+                libsqlite3_sys::sqlite3_open_v2(
+                    cdb.as_ptr(),
+                    &mut db,
+                    libsqlite3_sys::SQLITE_OPEN_READWRITE
+                        | libsqlite3_sys::SQLITE_OPEN_CREATE
+                        | libsqlite3_sys::SQLITE_OPEN_NOMUTEX,
+                    std::ptr::null(),
+                )
+            };
+            assert_eq!(rc, libsqlite3_sys::SQLITE_OK);
+            let setup_sql = c"
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT,
+                    app_data_dir TEXT,
+                    title TEXT,
+                    preview TEXT,
+                    step_count INTEGER,
+                    workspace_uris TEXT,
+                    last_modified_time TEXT,
+                    last_user_input_time TEXT
+                );
+                INSERT INTO conversation_summaries VALUES ('agy-1','antigravity-cli','One','hi',2,'[\"file:///Users/dev/proj\"]','2026-11-17T10:00:00Z','2026-11-17T10:00:00Z');
+                INSERT INTO conversation_summaries VALUES ('agy-keep','antigravity-cli','Two','yo',2,'[\"file:///Users/dev/proj\"]','2026-11-17T10:05:00Z','2026-11-17T10:05:00Z');
+            ";
+            let mut errmsg: *mut std::ffi::c_char = std::ptr::null_mut();
+            let exec_rc = unsafe {
+                libsqlite3_sys::sqlite3_exec(
+                    db,
+                    setup_sql.as_ptr(),
+                    None,
+                    std::ptr::null_mut(),
+                    &mut errmsg,
+                )
+            };
+            if !errmsg.is_null() {
+                unsafe { libsqlite3_sys::sqlite3_free(errmsg as *mut std::ffi::c_void) };
+            }
+            assert_eq!(exec_rc, libsqlite3_sys::SQLITE_OK);
+            unsafe { libsqlite3_sys::sqlite3_close(db) };
+        }
+
+        let cache_path = tmp.join("agent-history.json");
+        let providers: Vec<Box<dyn HistoryProvider>> = vec![
+            Box::new(ClaudeProvider::with_root(claude_root.clone())),
+            Box::new(CodexProvider::with_home(codex_home.clone())),
+            Box::new(AntigravityProvider::with_home(agy_home.clone())),
+        ];
+        let scanned = scan_all(&cache_path, &providers);
+        assert!(scanned.iter().any(|m| m.id == "s-claude-1"));
+        assert!(scanned.iter().any(|m| m.id == "cx-1"));
+        assert!(scanned.iter().any(|m| m.id == "cx-2"));
+        assert!(scanned.iter().any(|m| m.id == "agy-1"));
+        assert!(scanned.iter().any(|m| m.id == "agy-keep"));
+
+        let claude_meta = scanned.iter().find(|m| m.id == "s-claude-1").unwrap().clone();
+        let codex_meta = scanned.iter().find(|m| m.id == "cx-1").unwrap().clone();
+        let mut agy_meta = scanned.iter().find(|m| m.id == "agy-1").unwrap().clone();
+        // Force fallback path to conversation_summaries.db to verify DB itself is never unlinked
+        agy_meta.path = db_path.clone();
+
+        let mut bad_claude = claude_meta.clone();
+        bad_claude.id = "bad-outside".into();
+        bad_claude.path = outside_file.clone();
+
+        let mut bad_agy = agy_meta.clone();
+        bad_agy.id = "../escape".into();
+
+        let report = delete_sessions(
+            &cache_path,
+            &providers,
+            &[claude_meta, codex_meta, agy_meta, bad_claude, bad_agy],
+        );
+        assert_eq!(report.deleted.len(), 3);
+        assert_eq!(report.failed.len(), 2);
+
+        // Claude file + companion dir removed, outside file untouched
+        assert!(!claude_file.exists());
+        assert!(!claude_sub.exists());
+        assert!(outside_file.exists());
+
+        // Codex file removed, session_index pruned while keeping cx-2
+        assert!(!codex_f1.exists());
+        assert!(codex_f2.exists());
+        let idx_after = std::fs::read_to_string(codex_home.join("session_index.jsonl")).unwrap();
+        assert!(!idx_after.contains("cx-1"));
+        assert!(idx_after.contains("cx-2"));
+
+        // Antigravity DB kept intact with agy-keep, agy-1 removed everywhere
+        assert!(db_path.is_file());
+        assert!(!agy_home.join("brain").join("agy-1").exists());
+        assert!(!agy_home.join("conversations").join("agy-1.pb").exists());
+        let agy_meta_after =
+            std::fs::read_to_string(agy_home.join("cache").join("conversation_metadata.json"))
+                .unwrap();
+        assert!(!agy_meta_after.contains("agy-1"));
+        assert!(agy_meta_after.contains("agy-keep"));
+        let remaining_agy = read_antigravity_summaries_db(&agy_home, &db_path);
+        assert_eq!(remaining_agy.len(), 1);
+        assert_eq!(remaining_agy[0].id, "agy-keep");
+
+        // Incremental cache pruned
+        let cached_after = load_cached(&cache_path);
+        assert!(!cached_after.iter().any(|m| m.id == "s-claude-1"));
+        assert!(!cached_after.iter().any(|m| m.id == "cx-1"));
+        assert!(cached_after.iter().any(|m| m.id == "cx-2"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
