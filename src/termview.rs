@@ -803,6 +803,174 @@ fn build_row(
 }
 
 // ---------------------------------------------------------------- cursor + suggestion layer
+/// Display width in terminal cells (`0`, `1`, or `2`) for inline ghost text and IME preedit.
+fn char_cell_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if ch.is_control()
+        || matches!(
+            cp,
+            0x0300..=0x036F
+                | 0x1AB0..=0x1AFF
+                | 0x1DC0..=0x1DFF
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0x20D0..=0x20FF
+                | 0xFE00..=0xFE0F
+                | 0xFE20..=0xFE2F
+                | 0xE0100..=0xE01EF
+        )
+    {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x231A..=0x231B
+            | 0x2329..=0x232A
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7FF
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F004
+            | 0x1F0CF
+            | 0x1F18E
+            | 0x1F191..=0x1F19A
+            | 0x1F200..=0x1F2FF
+            | 0x1F300..=0x1F64F
+            | 0x1F680..=0x1F6FF
+            | 0x1F900..=0x1F9FF
+            | 0x1FA70..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SuggestionRow {
+    row: usize,
+    start_col: usize,
+    narrow_text: String,
+    wide: Vec<(usize, String)>,
+}
+
+/// Lay out inline ghost suggestion text across terminal grid rows, separating 2-cell wide glyphs
+/// into `wide` (painted individually without `force_width = cw`) and keeping 1-cell narrow glyphs
+/// in `narrow_text` with two placeholder spaces per wide cell.
+fn layout_suggestion(
+    sug: &str,
+    start_col: usize,
+    start_row: usize,
+    ncols: usize,
+    nrows: usize,
+) -> Vec<SuggestionRow> {
+    if ncols == 0 || nrows == 0 || start_row >= nrows {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let mut row = start_row;
+    let mut col = start_col;
+    let mut chunk_start = start_col;
+    let mut narrow_text = String::new();
+    let mut wide: Vec<(usize, String)> = Vec::new();
+    let mut last_was_wide = false;
+
+    for ch in sug.chars() {
+        if ch == '\n' || ch == '\r' {
+            break;
+        }
+        let w = char_cell_width(ch);
+        if w == 0 {
+            if last_was_wide {
+                if let Some((_, gs)) = wide.last_mut() {
+                    gs.push(ch);
+                }
+            } else if !narrow_text.is_empty() {
+                narrow_text.push(ch);
+            }
+            continue;
+        }
+        if w == 2 && ncols < 2 {
+            break;
+        }
+        if col + w > ncols {
+            if !narrow_text.is_empty() || !wide.is_empty() {
+                rows.push(SuggestionRow {
+                    row,
+                    start_col: chunk_start,
+                    narrow_text: std::mem::take(&mut narrow_text),
+                    wide: std::mem::take(&mut wide),
+                });
+            }
+            row += 1;
+            col = 0;
+            chunk_start = 0;
+            if row >= nrows {
+                break;
+            }
+        }
+        if w == 2 {
+            wide.push((col, ch.to_string()));
+            narrow_text.push_str("  ");
+            col += 2;
+            last_was_wide = true;
+        } else {
+            narrow_text.push(ch);
+            col += 1;
+            last_was_wide = false;
+        }
+    }
+    if row < nrows && (!narrow_text.is_empty() || !wide.is_empty()) {
+        rows.push(SuggestionRow {
+            row,
+            start_col: chunk_start,
+            narrow_text,
+            wide,
+        });
+    }
+    rows
+}
+
 pub struct CursorLayer {
     session: Option<Arc<Session>>,
     st: Rc<RefCell<PaintState>>,
@@ -832,10 +1000,7 @@ impl Render for CursorLayer {
                 if let Some(pe) = st.preedit.as_ref().filter(|p| !p.is_empty()) {
                     let x = origin.x + px(cursor.column.0 as f32 * cw);
                     let y = origin.y + px(cursor.line.0.max(0) as f32 * lh);
-                    let cells: usize = pe
-                        .chars()
-                        .map(|c| if (c as u32) < 0x1100 { 1 } else { 2 })
-                        .sum();
+                    let cells: usize = pe.chars().map(char_cell_width).sum();
                     window.paint_quad(fill(
                         Bounds::new(point(x, y), size(px(cells as f32 * cw), px(lh))),
                         c(sc.bg),
@@ -858,47 +1023,50 @@ impl Render for CursorLayer {
                 }
                 // suggestion: grey text from the cursor, wrapping onto following rows
                 if let Some(sug) = &st.suggestion {
-                    let (mut col, mut row) = (cursor.column.0, cursor.line.0.max(0) as usize);
-                    let mut chunk = String::new();
-                    let mut chunk_start = col;
-                    let mut pieces: Vec<(usize, usize, String)> = Vec::new();
-                    for ch in sug.chars() {
-                        if col >= ncols {
-                            pieces.push((row, chunk_start, std::mem::take(&mut chunk)));
-                            row += 1;
-                            col = 0;
-                            chunk_start = 0;
-                            if row >= nrows {
-                                break;
-                            }
+                    for sr in layout_suggestion(
+                        sug,
+                        cursor.column.0,
+                        cursor.line.0.max(0) as usize,
+                        ncols,
+                        nrows,
+                    ) {
+                        let y = origin.y + px(sr.row as f32 * lh);
+                        if !sr.narrow_text.trim().is_empty() {
+                            let sh = window.text_system().shape_line(
+                                sr.narrow_text.clone().into(),
+                                px(font_size()),
+                                &[plain_run(sr.narrow_text.len(), c(sc.suggestion))],
+                                Some(px(cw)),
+                            );
+                            let _ = sh.paint(
+                                point(origin.x + px(sr.start_col as f32 * cw), y),
+                                px(lh),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
                         }
-                        chunk.push(ch);
-                        col += 1;
-                    }
-                    if row < nrows && !chunk.is_empty() {
-                        pieces.push((row, chunk_start, chunk));
-                    }
-                    for (r, start, text) in pieces {
-                        if text.is_empty() {
-                            continue;
+                        for (wcol, gs) in sr.wide {
+                            let sh = window.text_system().shape_line(
+                                gs.clone().into(),
+                                px(font_size()),
+                                &[plain_run(gs.len(), c(sc.suggestion))],
+                                None,
+                            );
+                            let gw = f32::from(sh.width).min(2.0 * cw);
+                            let _ = sh.paint(
+                                point(
+                                    origin.x + px(wcol as f32 * cw + (2.0 * cw - gw) / 2.0),
+                                    y,
+                                ),
+                                px(lh),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
                         }
-                        let sh = window.text_system().shape_line(
-                            text.clone().into(),
-                            px(font_size()),
-                            &[plain_run(text.len(), c(sc.suggestion))],
-                            Some(px(cw)),
-                        );
-                        let _ = sh.paint(
-                            point(
-                                origin.x + px(start as f32 * cw),
-                                origin.y + px(r as f32 * lh),
-                            ),
-                            px(lh),
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
                     }
                 }
                 if !t.mode().contains(TermMode::SHOW_CURSOR) || cursor.line.0 < 0 {
@@ -907,11 +1075,12 @@ impl Render for CursorLayer {
                 let x = origin.x + px(cursor.column.0 as f32 * cw);
                 let y = origin.y + px(cursor.line.0 as f32 * lh);
                 let cell = &g[cursor.line][cursor.column];
-                let w = if cell.flags.contains(Flags::WIDE_CHAR) {
-                    2.0 * cw
-                } else {
-                    cw
-                };
+                let sug_first = (cell.c == ' ' || cell.c == '\0')
+                    .then(|| st.suggestion.as_ref().and_then(|s| s.chars().next()))
+                    .flatten();
+                let cursor_is_wide = cell.flags.contains(Flags::WIDE_CHAR)
+                    || sug_first.is_some_and(|ch| char_cell_width(ch) == 2);
+                let w = if cursor_is_wide { 2.0 * cw } else { cw };
                 let b = Bounds::new(point(x, y + px(1.)), size(px(w), px(lh - 2.)));
                 let style = config::get().terminal.cursor_style.clone();
                 if st.focused && style != "block" {
@@ -929,17 +1098,23 @@ impl Render for CursorLayer {
                         let ch = if cell.c != ' ' && cell.c != '\0' {
                             Some(cell.c)
                         } else {
-                            st.suggestion.as_ref().and_then(|s| s.chars().next())
+                            sug_first
                         };
                         if let Some(ch) = ch {
                             let sh = window.text_system().shape_line(
                                 ch.to_string().into(),
                                 px(font_size()),
                                 &[plain_run(ch.len_utf8(), c(sc.cursor_text))],
-                                Some(px(w)),
+                                if cursor_is_wide { None } else { Some(px(cw)) },
                             );
+                            let gx = if cursor_is_wide {
+                                let gw = f32::from(sh.width).min(2.0 * cw);
+                                x + px((2.0 * cw - gw) / 2.0)
+                            } else {
+                                x
+                            };
                             let _ =
-                                sh.paint(point(x, y), px(lh), TextAlign::Left, None, window, cx);
+                                sh.paint(point(gx, y), px(lh), TextAlign::Left, None, window, cx);
                         }
                     }
                 } else {
@@ -8357,6 +8532,67 @@ mod tests {
         let chars: Vec<char> = line.chars().collect();
         let (s, e) = semantic_word_span(&chars, idx, custom_seps);
         chars[s..=e].iter().collect()
+    }
+
+    #[test]
+    fn suggestion_layout_respects_cjk_wide_cells_and_wraps() {
+        let rows = layout_suggestion("界面可以优化吗?给个建议", 6, 2, 80, 24);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(r.row, 2);
+        assert_eq!(r.start_col, 6);
+        let wide_cols: Vec<(usize, &str)> =
+            r.wide.iter().map(|(c, s)| (*c, s.as_str())).collect();
+        assert_eq!(
+            wide_cols,
+            vec![
+                (6, "界"),
+                (8, "面"),
+                (10, "可"),
+                (12, "以"),
+                (14, "优"),
+                (16, "化"),
+                (18, "吗"),
+                (21, "给"),
+                (23, "个"),
+                (25, "建"),
+                (27, "议"),
+            ]
+        );
+        assert_eq!(r.narrow_text, "              ?        ");
+
+        // Wide char at `ncols - 1` must wrap cleanly onto the next row instead of splitting
+        let wrapped = layout_suggestion("a界b", 7, 0, 8, 4);
+        assert_eq!(
+            wrapped,
+            vec![
+                SuggestionRow {
+                    row: 0,
+                    start_col: 7,
+                    narrow_text: "a".into(),
+                    wide: vec![],
+                },
+                SuggestionRow {
+                    row: 1,
+                    start_col: 0,
+                    narrow_text: "  b".into(),
+                    wide: vec![(0, "界".into())],
+                },
+            ]
+        );
+
+        // Mixed ASCII + fullwidth punctuation + combining mark
+        let mixed = layout_suggestion("ok，世界\u{0301}", 0, 0, 20, 4);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].narrow_text, "ok      ");
+        assert_eq!(
+            mixed[0].wide,
+            vec![
+                (2, "，".into()),
+                (4, "世".into()),
+                (6, "界\u{0301}".into()),
+            ]
+        );
     }
 
     #[test]
