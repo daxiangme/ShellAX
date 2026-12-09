@@ -3,7 +3,6 @@
 //! completion, highlighting, history and result tabs. Lives inside a layout leaf
 //! (`TermView.db`) so tabs, splits and layout restore work as for terminals.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,11 +12,13 @@ use gpui::{
 };
 use gpui_component::date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateTime};
 use gpui_component::time_field::{TimeField, TimeFieldEvent, TimeFieldState, TimePrecision};
-use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
+use gpui_component::input::{
+    Editor, EditorState, Enter, Escape, IndentInline, InputEvent, InputState, MoveDown, MoveUp,
+};
 use gpui_component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState};
 use ssh_term_proto::db::{
-    self, alter, dialect, edit, export, history, live::Live, split, CancelSlot, ColumnInfo,
-    ResultSet, RunOpts,
+    self, alter, complete, dialect, edit, export, history, live::Live, split, CancelSlot,
+    ColumnInfo, ResultSet, RunOpts,
 };
 use ssh_term_proto::i18n::{t, tf};
 use ssh_term_proto::session_store::PaneSave;
@@ -510,6 +511,22 @@ pub struct Target {
     pub table: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompTarget {
+    Sql = 0,
+    Where = 1,
+    DelWhere = 2,
+}
+
+struct CompMenu {
+    target: CompTarget,
+    prefix: String,
+    items: Vec<complete::Item>,
+    sel: usize,
+    cursor: usize,
+    text_len: usize,
+}
+
 pub struct DbView {
     pub target: Target,
     pub title: String,
@@ -567,6 +584,12 @@ pub struct DbView {
     /// 平滑过渡分割比例的动画标识（用于取消被新动画或手动拖拽打断的旧动画）。
     editor_anim: Option<Instant>,
     comp: crate::db_editor::SharedComp,
+    comp_menu: Option<CompMenu>,
+    comp_scroll: ScrollHandle,
+    comp_inserting: bool,
+    comp_lens: [usize; 3],
+    comp_gen: u64,
+    _comp_task: Option<gpui::Task<()>>,
     hist: history::Store,
     hist_in: Entity<InputState>,
     save_in: Entity<InputState>,
@@ -638,19 +661,16 @@ impl DbView {
         });
         let where_cols: crate::db_editor::SharedCols = Default::default();
         let where_in = cx.new(|cx| {
-            let mut e = EditorState::new(window, cx)
+            EditorState::new(window, cx)
                 .line_number(false)
                 .folding(false)
                 .soft_wrap(false)
                 .searchable(false)
                 .submit_on_enter(true)
-                .placeholder(t("db.where_placeholder"));
-            e.lsp_mut().completion_provider = Some(Rc::new(crate::db_editor::WhereCompletion(
-                where_cols.clone(),
-            )));
-            e
+                .placeholder(t("db.where_placeholder"))
         });
         let comp: crate::db_editor::SharedComp = Default::default();
+        let sql_len = sql.len();
         let editor = cx.new(|cx| {
             let mut e = EditorState::new(window, cx)
                 .language("sql")
@@ -658,8 +678,6 @@ impl DbView {
                 .placeholder(t("db.sql_placeholder"))
                 .default_value(sql);
             crate::db_editor::install_highlighter(&mut e, cx);
-            e.lsp_mut().completion_provider =
-                Some(Rc::new(crate::db_editor::SqlCompletion(comp.clone())));
             e
         });
         let ddl_ed = cx.new(|cx| {
@@ -671,17 +689,13 @@ impl DbView {
         });
         let cell_in = cx.new(|cx| InputState::new(window, cx).placeholder("NULL"));
         let del_where_in = cx.new(|cx| {
-            let mut e = EditorState::new(window, cx)
+            EditorState::new(window, cx)
                 .line_number(false)
                 .folding(false)
                 .soft_wrap(false)
                 .searchable(false)
                 .submit_on_enter(true)
-                .placeholder(t("db.del_cond_ph"));
-            e.lsp_mut().completion_provider = Some(Rc::new(crate::db_editor::WhereCompletion(
-                where_cols.clone(),
-            )));
-            e
+                .placeholder(t("db.del_cond_ph"))
         });
         let hist_in = cx.new(|cx| InputState::new(window, cx).placeholder(t("db.history_search")));
         let save_in = cx.new(|cx| InputState::new(window, cx).placeholder(t("db.saved_name")));
@@ -689,7 +703,27 @@ impl DbView {
             cx.new(|cx| InputState::new(window, cx).placeholder(t("db.struct_search_ph")));
         let mut subs = vec![];
         // 编辑、滚动后重画，让每条语句的运行图标跟上行位置。
-        subs.push(cx.observe(&editor, |_, _, cx| cx.notify()));
+        subs.push(cx.observe(&editor, |this, ed, cx| {
+            this.check_comp_cursor(CompTarget::Sql, ed, cx);
+            cx.notify();
+        }));
+        subs.push(cx.subscribe_in(
+            &editor,
+            window,
+            |this: &mut Self, _, ev: &InputEvent, w, cx| match ev {
+                InputEvent::Change => this.on_comp_change(CompTarget::Sql, false, w, cx),
+                InputEvent::Blur => {
+                    if this
+                        .comp_menu
+                        .as_ref()
+                        .is_some_and(|m| m.target == CompTarget::Sql)
+                    {
+                        this.close_comp(cx);
+                    }
+                }
+                _ => {}
+            },
+        ));
         subs.push(cx.subscribe_in(
             &struct_search_in,
             window,
@@ -705,12 +739,29 @@ impl DbView {
                 _ => {}
             },
         ));
+        subs.push(cx.observe(&where_in, |this, ed, cx| {
+            this.check_comp_cursor(CompTarget::Where, ed, cx);
+        }));
         subs.push(cx.subscribe_in(
             &where_in,
             window,
-            |this: &mut Self, _, ev: &InputEvent, _w, cx| match ev {
+            |this: &mut Self, _, ev: &InputEvent, w, cx| match ev {
                 InputEvent::PressEnter { .. } => this.guarded(Next::Where, cx),
-                InputEvent::Focus | InputEvent::Blur | InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.on_comp_change(CompTarget::Where, false, w, cx);
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    if this
+                        .comp_menu
+                        .as_ref()
+                        .is_some_and(|m| m.target == CompTarget::Where)
+                    {
+                        this.close_comp(cx);
+                    }
+                    cx.notify();
+                }
+                InputEvent::Focus => cx.notify(),
             },
         ));
         subs.push(cx.subscribe_in(
@@ -741,12 +792,29 @@ impl DbView {
                 }
             },
         ));
+        subs.push(cx.observe(&del_where_in, |this, ed, cx| {
+            this.check_comp_cursor(CompTarget::DelWhere, ed, cx);
+        }));
         subs.push(cx.subscribe_in(
             &del_where_in,
             window,
-            |this: &mut Self, _, ev: &InputEvent, _w, cx| match ev {
+            |this: &mut Self, _, ev: &InputEvent, w, cx| match ev {
                 InputEvent::PressEnter { .. } => this.prepare_conditional_delete(cx),
-                InputEvent::Focus | InputEvent::Blur | InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.on_comp_change(CompTarget::DelWhere, false, w, cx);
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    if this
+                        .comp_menu
+                        .as_ref()
+                        .is_some_and(|m| m.target == CompTarget::DelWhere)
+                    {
+                        this.close_comp(cx);
+                    }
+                    cx.notify();
+                }
+                InputEvent::Focus => cx.notify(),
             },
         ));
         subs.push(cx.subscribe_in(
@@ -809,6 +877,12 @@ impl DbView {
             editor_h_manual: false,
             editor_anim: None,
             comp,
+            comp_menu: None,
+            comp_scroll: ScrollHandle::new(),
+            comp_inserting: false,
+            comp_lens: [sql_len, 0, 0],
+            comp_gen: 0,
+            _comp_task: None,
             hist: history::Store::load(),
             hist_in,
             save_in,
@@ -942,12 +1016,337 @@ impl DbView {
         .detach();
     }
     fn reset_completion(&mut self, cx: &mut Context<Self>) {
+        self.close_comp(cx);
         {
             let mut cc = self.comp.borrow_mut();
             cc.asked.clear();
             cc.cache = Default::default();
         }
         self.load_tables(cx);
+    }
+
+    fn comp_editor(&self, target: CompTarget) -> &Entity<EditorState> {
+        match target {
+            CompTarget::Sql => &self.editor,
+            CompTarget::Where => &self.where_in,
+            CompTarget::DelWhere => &self.del_where_in,
+        }
+    }
+
+    fn close_comp(&mut self, cx: &mut Context<Self>) {
+        self.comp_gen = self.comp_gen.wrapping_add(1);
+        self._comp_task = None;
+        if self.comp_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn check_comp_cursor(
+        &mut self,
+        target: CompTarget,
+        ed: Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.comp_inserting {
+            return;
+        }
+        let Some(m) = self.comp_menu.as_ref().filter(|m| m.target == target) else {
+            return;
+        };
+        let st = ed.read(cx);
+        if st.value().len() == m.text_len
+            && (st.cursor() != m.cursor || !st.selected_range().is_empty())
+        {
+            self.close_comp(cx);
+        }
+    }
+
+    fn on_comp_change(
+        &mut self,
+        target: CompTarget,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.comp_inserting {
+            return;
+        }
+        let (focused, text, sel_range) = {
+            let st = self.comp_editor(target).read(cx);
+            (
+                st.has_selection_focus(window, cx),
+                st.value().to_string(),
+                st.selected_range(),
+            )
+        };
+        let ix = target as usize;
+        let prev_len = self.comp_lens[ix];
+        self.comp_lens[ix] = text.len();
+        if !focused || !sel_range.is_empty() {
+            self.close_comp(cx);
+            return;
+        }
+        let was_open = self.comp_menu.as_ref().is_some_and(|m| m.target == target);
+        let offset = complete::clamp_char_boundary(&text, sel_range.end);
+        if !force {
+            if text.len() < prev_len {
+                if !was_open {
+                    return;
+                }
+            } else {
+                let last = text[..offset].chars().next_back();
+                let trigger = match target {
+                    CompTarget::Sql => last.is_some_and(crate::db_editor::is_sql_trigger_char),
+                    CompTarget::Where | CompTarget::DelWhere => {
+                        last.is_some_and(crate::db_editor::is_where_trigger_char)
+                    }
+                };
+                if !trigger {
+                    self.close_comp(cx);
+                    return;
+                }
+            }
+        }
+
+        match target {
+            CompTarget::Sql => {
+                let (prefix, items) =
+                    crate::db_editor::sql_items(&text, offset, &self.comp.borrow().cache);
+                let (want, live, rt, db, schema) =
+                    crate::db_editor::sql_missing_tables(&text, offset, &self.comp);
+                if items.is_empty() {
+                    self.comp_menu = None;
+                    cx.notify();
+                } else {
+                    self.comp_menu = Some(CompMenu {
+                        target,
+                        prefix,
+                        items,
+                        sel: 0,
+                        cursor: offset,
+                        text_len: text.len(),
+                    });
+                    self.comp_scroll.scroll_to_item(0);
+                    cx.notify();
+                }
+                if let (Some(live), Some(rt), false) = (live, rt, want.is_empty()) {
+                    self.comp_gen = self.comp_gen.wrapping_add(1);
+                    let gen = self.comp_gen;
+                    let shared = self.comp.clone();
+                    let expected_len = text.len();
+                    let expected_cursor = offset;
+                    self._comp_task = Some(cx.spawn(async move |this, cx| {
+                        let h = rt.spawn(async move {
+                            let mut out = vec![];
+                            for t in want {
+                                if let Ok(cols) =
+                                    live.driver.columns(&db, schema.as_deref(), &t).await
+                                {
+                                    out.push((t, cols));
+                                }
+                            }
+                            out
+                        });
+                        if let Ok(got) = h.await {
+                            let mut s = shared.borrow_mut();
+                            for (t, cols) in got {
+                                s.cache.columns.insert(
+                                    t.to_lowercase(),
+                                    cols.into_iter().map(|c| c.name).collect(),
+                                );
+                            }
+                        }
+                        let _ = this.update(cx, |v, cx| {
+                            if v.comp_gen != gen {
+                                return;
+                            }
+                            let st = v.editor.read(cx);
+                            if st.value().len() != expected_len
+                                || st.cursor() != expected_cursor
+                                || !st.selected_range().is_empty()
+                            {
+                                return;
+                            }
+                            let cur_text = st.value().to_string();
+                            let cur_off = complete::clamp_char_boundary(&cur_text, st.cursor());
+                            let (prefix, items) = crate::db_editor::sql_items(
+                                &cur_text,
+                                cur_off,
+                                &v.comp.borrow().cache,
+                            );
+                            if items.is_empty() {
+                                v.comp_menu = None;
+                            } else {
+                                v.comp_menu = Some(CompMenu {
+                                    target: CompTarget::Sql,
+                                    prefix,
+                                    items,
+                                    sel: 0,
+                                    cursor: cur_off,
+                                    text_len: cur_text.len(),
+                                });
+                                v.comp_scroll.scroll_to_item(0);
+                            }
+                            cx.notify();
+                        });
+                    }));
+                }
+            }
+            CompTarget::Where | CompTarget::DelWhere => {
+                let (prefix, items) =
+                    crate::db_editor::where_items(&text, offset, &self.where_cols.borrow());
+                if (!force && prefix.is_empty()) || items.is_empty() {
+                    self.close_comp(cx);
+                    return;
+                }
+                self.comp_menu = Some(CompMenu {
+                    target,
+                    prefix,
+                    items,
+                    sel: 0,
+                    cursor: offset,
+                    text_len: text.len(),
+                });
+                self.comp_scroll.scroll_to_item(0);
+                cx.notify();
+            }
+        }
+    }
+
+    fn move_comp(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(menu) = self.comp_menu.as_mut() else {
+            return;
+        };
+        if menu.items.is_empty() {
+            return;
+        }
+        menu.sel = step_match_index(menu.sel, menu.items.len(), delta);
+        self.comp_scroll.scroll_to_item(menu.sel);
+        cx.notify();
+    }
+
+    fn accept_comp(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.comp_menu.take() else {
+            return false;
+        };
+        self.comp_gen = self.comp_gen.wrapping_add(1);
+        self._comp_task = None;
+        let Some(picked) = menu.items.get(menu.sel) else {
+            cx.notify();
+            return false;
+        };
+        let ed = self.comp_editor(menu.target).clone();
+        let (text, cursor) = {
+            let st = ed.read(cx);
+            (st.value().to_string(), st.cursor())
+        };
+        let range = complete::replace_range(&text, cursor);
+        let item = lsp_types::CompletionItem {
+            label: picked.label.clone(),
+            ..Default::default()
+        };
+        self.comp_inserting = true;
+        ed.update(cx, |e, cx| e.insert_completion(&item, range, window, cx));
+        self.comp_inserting = false;
+        self.comp_lens[menu.target as usize] = ed.read(cx).value().len();
+        cx.notify();
+        true
+    }
+
+    fn bind_comp_keys(d: gpui::Div, target: CompTarget, cx: &mut Context<Self>) -> gpui::Div {
+        d.capture_action(cx.listener(move |v, _: &MoveUp, _w, cx| {
+            if v.comp_menu.as_ref().is_some_and(|m| m.target == target) {
+                v.move_comp(-1, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(move |v, _: &MoveDown, _w, cx| {
+            if v.comp_menu.as_ref().is_some_and(|m| m.target == target) {
+                v.move_comp(1, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(move |v, a: &Enter, w, cx| {
+            if !a.secondary
+                && !a.shift
+                && v.comp_menu.as_ref().is_some_and(|m| m.target == target)
+                && v.accept_comp(w, cx)
+            {
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(move |v, _: &IndentInline, w, cx| {
+            if v.comp_menu.as_ref().is_some_and(|m| m.target == target) && v.accept_comp(w, cx) {
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(move |v, _: &Escape, _w, cx| {
+            if v.comp_menu.as_ref().is_some_and(|m| m.target == target) {
+                v.close_comp(cx);
+                cx.stop_propagation();
+            }
+        }))
+        .capture_key_down(cx.listener(move |v, e: &gpui::KeyDownEvent, w, cx| {
+            let k = &e.keystroke;
+            if k.key == "space"
+                && k.modifiers.control
+                && !k.modifiers.alt
+                && !k.modifiers.platform
+                && !k.modifiers.shift
+            {
+                v.on_comp_change(target, true, w, cx);
+                w.prevent_default();
+                cx.stop_propagation();
+            }
+        }))
+    }
+
+    fn comp_popup_el(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.comp_menu.as_ref()?;
+        if menu.items.is_empty() {
+            return None;
+        }
+        let ed = self.comp_editor(menu.target).downgrade();
+        let items = menu.items.clone();
+        let prefix = menu.prefix.clone();
+        let sel = menu.sel;
+        let scroll = self.comp_scroll.clone();
+        let font_size = match menu.target {
+            CompTarget::Sql => crate::font_size().clamp(13.5, 18.).max(ui::fs_body()),
+            CompTarget::Where | CompTarget::DelWhere => ui::fs_body().max(13.),
+        };
+        let view = cx.entity().downgrade();
+        Some(
+            gpui::deferred(crate::db_editor::CaretPopup::new(ed, move |max_w, _w, _cx| {
+                let v_pick = view.clone();
+                let v_dismiss = view.clone();
+                crate::db_editor::render_comp_menu(
+                    &items,
+                    &prefix,
+                    sel,
+                    &scroll,
+                    font_size,
+                    max_w,
+                    move |ix, window, cx| {
+                        let _ = v_pick.update(cx, |v, cx| {
+                            if let Some(m) = v.comp_menu.as_mut() {
+                                if ix < m.items.len() {
+                                    m.sel = ix;
+                                }
+                            }
+                            v.accept_comp(window, cx);
+                        });
+                    },
+                    move |_window, cx| {
+                        let _ = v_dismiss.update(cx, |v, cx| {
+                            v.close_comp(cx);
+                        });
+                    },
+                )
+            }))
+            .with_priority(3)
+            .into_any_element(),
+        )
     }
 
     fn spawn_live<T: Send + 'static>(
@@ -1188,6 +1587,7 @@ impl DbView {
     }
 
     pub fn run_sql(&mut self, all: bool, cx: &mut Context<Self>) {
+        self.close_comp(cx);
         let sql = self.pick_sql(all, cx);
         if sql.trim().is_empty() {
             return;
@@ -3002,6 +3402,8 @@ impl DbView {
 
     fn load_sql(&mut self, sql: String, w: &mut Window, cx: &mut Context<Self>) {
         self.pop = None;
+        self.close_comp(cx);
+        self.comp_lens[CompTarget::Sql as usize] = sql.len();
         self.editor.update(cx, |s, cx| {
             s.set_value(sql, w, cx);
             s.focus(w, cx);
@@ -3190,26 +3592,30 @@ impl DbView {
                 let where_bg = where_cth.input_background();
                 f = f
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(160.))
-                            .h(px(ui::H_DEFAULT))
-                            .rounded(px(ui::R_MD))
-                            .bg(where_bg)
-                            .border_1()
-                            .border_color(where_border)
-                            .child(
-                                div().size_full().overflow_hidden().child(
-                                    Editor::new(&self.where_in)
-                                        .appearance(false)
-                                        .w_full()
-                                        .mt(px(where_pad_top - 8.))
-                                        .ml(px(ui::INPUT_PX - 12.))
-                                        .font_family(ui::mono_family())
-                                        .text_size(px(where_fs))
-                                        .line_height(px(where_lh)),
-                                ),
+                        Self::bind_comp_keys(
+                            div()
+                                .flex_1()
+                                .min_w(px(160.))
+                                .h(px(ui::H_DEFAULT))
+                                .rounded(px(ui::R_MD))
+                                .bg(where_bg)
+                                .border_1()
+                                .border_color(where_border),
+                            CompTarget::Where,
+                            cx,
+                        )
+                        .child(
+                            div().size_full().overflow_hidden().child(
+                                Editor::new(&self.where_in)
+                                    .appearance(false)
+                                    .w_full()
+                                    .mt(px(where_pad_top - 8.))
+                                    .ml(px(ui::INPUT_PX - 12.))
+                                    .font_family(ui::mono_family())
+                                    .text_size(px(where_fs))
+                                    .line_height(px(where_lh)),
                             ),
+                        ),
                     )
                     .child(
                         ui::button("dbv-apply", t("db.apply"), 1)
@@ -3218,6 +3624,8 @@ impl DbView {
                 if !self.applied_where.is_empty() || !self.where_in.read(cx).value().is_empty() {
                     f = f.child(ui::button("dbv-clear", t("db.clear_filter"), 3).on_click(
                         cx.listener(|v, _, window, cx| {
+                            v.close_comp(cx);
+                            v.comp_lens[CompTarget::Where as usize] = 0;
                             v.where_in.update(cx, |s, cx| s.set_value("", window, cx));
                             v.guarded(Next::Where, cx);
                         }),
@@ -3559,31 +3967,37 @@ impl DbView {
                     .child(t("db.del_cond_label")),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(180.))
-                    .h(px(ui::H_DEFAULT))
-                    .rounded(px(ui::R_MD))
-                    .bg(cond_bg)
-                    .border_1()
-                    .border_color(cond_border)
-                    .child(
-                        div().size_full().overflow_hidden().child(
-                            Editor::new(&self.del_where_in)
-                                .appearance(false)
-                                .w_full()
-                                .mt(px(cond_pad_top - 8.))
-                                .h(px(ui::H_DEFAULT + 12.))
-                                .font_family(ui::mono_family())
-                                .text_size(px(cond_fs)),
-                        ),
+                Self::bind_comp_keys(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.))
+                        .h(px(ui::H_DEFAULT))
+                        .rounded(px(ui::R_MD))
+                        .bg(cond_bg)
+                        .border_1()
+                        .border_color(cond_border),
+                    CompTarget::DelWhere,
+                    cx,
+                )
+                .child(
+                    div().size_full().overflow_hidden().child(
+                        Editor::new(&self.del_where_in)
+                            .appearance(false)
+                            .w_full()
+                            .mt(px(cond_pad_top - 8.))
+                            .h(px(ui::H_DEFAULT + 12.))
+                            .font_family(ui::mono_family())
+                            .text_size(px(cond_fs)),
                     ),
+                ),
             )
             .when(has_applied_where, |d| {
                 d.child(
                     ui::button("dbv-del-use-where", t("db.del_use_filter"), 0).on_click(
                         cx.listener(|v, _, w, cx| {
                             let cur_w = v.applied_where.clone();
+                            v.close_comp(cx);
+                            v.comp_lens[CompTarget::DelWhere as usize] = cur_w.len();
                             v.del_where_in.update(cx, |e, cx| {
                                 e.set_value(cur_w, w, cx);
                                 e.focus(w, cx);
@@ -5067,6 +5481,8 @@ impl DbView {
                                     ..
                                 }) => {
                                     if by_condition {
+                                        v.close_comp(cx);
+                                        v.comp_lens[CompTarget::DelWhere as usize] = 0;
                                         v.del_where_in.update(cx, |e, cx| e.set_value("", w, cx));
                                     }
                                     v.apply(stmts, cx);
@@ -5077,6 +5493,8 @@ impl DbView {
                                     v.run_next(next, cx);
                                 }
                                 Some(Ask::ExitDelete { after, .. }) => {
+                                    v.close_comp(cx);
+                                    v.comp_lens[CompTarget::DelWhere as usize] = 0;
                                     v.del_where_in.update(cx, |e, cx| e.set_value("", w, cx));
                                     v.exit_delete_mode_now(cx);
                                     v.finish_delete_exit_next(after, cx);
@@ -5204,10 +5622,14 @@ impl DbView {
     /// Snippet insert from the snippets tool window: at the SQL editor's cursor.
     pub fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = text.to_string();
+        self.close_comp(cx);
+        self.comp_inserting = true;
         self.editor.update(cx, |e, cx| {
             e.insert(text, window, cx);
             e.focus(window, cx);
         });
+        self.comp_inserting = false;
+        self.comp_lens[CompTarget::Sql as usize] = self.editor.read(cx).value().len();
         cx.notify();
     }
 }
@@ -5218,6 +5640,8 @@ impl Render for DbView {
             self.ddl_ed.update(cx, |e, cx| e.set_value(s, window, cx));
         }
         if let Some(s) = self.pending_sql.take() {
+            self.close_comp(cx);
+            self.comp_lens[CompTarget::Sql as usize] = s.len();
             self.editor.update(cx, |e, cx| {
                 e.set_value(s, window, cx);
                 e.focus(window, cx);
@@ -5240,6 +5664,9 @@ impl Render for DbView {
                 }
                 if v.ask.is_some() {
                     v.dismiss_ask(cx);
+                    cx.stop_propagation();
+                } else if v.comp_menu.is_some() {
+                    v.close_comp(cx);
                     cx.stop_propagation();
                 } else if v.pop.take().is_some() {
                     cx.notify();
@@ -5311,13 +5738,17 @@ impl Render for DbView {
         } else {
             let h = self.editor_h;
             let card = |_d: gpui::Div| crate::card_layout::sub_card();
-            let editor = card(div())
-                .flex_basis(px(0.))
-                .flex_grow(h)
-                .min_h(px(SPLIT_MIN_PX))
-                .flex_shrink_0()
-                .text_size(px(crate::font_size()))
-                .capture_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, _w, cx| {
+            let editor = Self::bind_comp_keys(
+                card(div())
+                    .flex_basis(px(0.))
+                    .flex_grow(h)
+                    .min_h(px(SPLIT_MIN_PX))
+                    .flex_shrink_0()
+                    .text_size(px(crate::font_size())),
+                CompTarget::Sql,
+                cx,
+            )
+            .capture_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, _w, cx| {
                     let k = &e.keystroke;
                     if k.key == "enter" && (k.modifiers.control || k.modifiers.platform) {
                         v.run_sql(k.modifiers.shift, cx);
@@ -5406,6 +5837,7 @@ impl Render for DbView {
         }
         root.children(self.pop_el(cx)).children(self.confirm_el(cx))
             .children(self.add_el(cx))
+            .children(self.comp_popup_el(cx))
     }
 }
 

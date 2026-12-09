@@ -29,8 +29,18 @@ fn unquote(s: &str) -> String {
         .to_string()
 }
 
+/// Clamp `i` to `<= s.len()` and walk back to a valid UTF-8 char boundary.
+pub fn clamp_char_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// Word prefix before `offset` and its `qualifier.` if any.
 pub fn word_at(s: &str, offset: usize) -> (String, Option<String>) {
+    let offset = clamp_char_boundary(s, offset);
     let before = &s[..offset];
     let w0 = before
         .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
@@ -46,6 +56,50 @@ pub fn word_at(s: &str, offset: usize) -> (String, Option<String>) {
         })
         .filter(|q| !q.is_empty());
     (prefix, qual)
+}
+
+/// Byte range of the identifier prefix immediately before `offset` to replace on completion.
+pub fn replace_range(s: &str, offset: usize) -> std::ops::Range<usize> {
+    let offset = clamp_char_boundary(s, offset);
+    let w0 = s[..offset]
+        .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
+        .len();
+    w0..offset
+}
+
+/// First case-insensitive byte range in `label` matching `prefix`, for popup highlighting.
+pub fn match_range(label: &str, prefix: &str) -> Option<std::ops::Range<usize>> {
+    if label.is_empty() || prefix.is_empty() {
+        return None;
+    }
+    if label.is_ascii() && prefix.is_ascii() {
+        return label
+            .as_bytes()
+            .windows(prefix.len())
+            .position(|w| w.eq_ignore_ascii_case(prefix.as_bytes()))
+            .map(|p| p..p + prefix.len());
+    }
+    let orig: Vec<(usize, usize, char)> = label
+        .char_indices()
+        .map(|(s, ch)| (s, s + ch.len_utf8(), ch))
+        .collect();
+    let mut lower = Vec::with_capacity(orig.len());
+    let mut origin_ix = Vec::with_capacity(orig.len());
+    for (i, &(_, _, ch)) in orig.iter().enumerate() {
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+            origin_ix.push(i);
+        }
+    }
+    let p_chars: Vec<char> = prefix.chars().flat_map(char::to_lowercase).collect();
+    let plen = p_chars.len();
+    if plen == 0 || plen > lower.len() {
+        return None;
+    }
+    let pos = lower.windows(plen).position(|w| w == p_chars.as_slice())?;
+    let s = orig[origin_ix[pos]].0;
+    let e = orig[origin_ix[pos + plen - 1]].1;
+    Some(s..e)
 }
 
 /// Tables named after FROM / JOIN / UPDATE / INTO in `stmt`, with their aliases.
@@ -247,5 +301,35 @@ mod tests {
         assert_eq!(suggest(q3, 3, &schema())[0].label, "SELECT");
         let q4 = "select tot from public.orders";
         assert_eq!(suggest(q4, 10, &schema())[0].label, "total");
+    }
+
+    #[test]
+    fn replace_range_and_match_range() {
+        let q = "select * from T_REPORT_";
+        let r = replace_range(q, q.len());
+        assert_eq!(r, 14..23);
+        let mut replaced = q.to_string();
+        replaced.replace_range(r, "T_REPORT_EVENT_OUTBOX");
+        assert_eq!(replaced, "select * from T_REPORT_EVENT_OUTBOX");
+
+        let q_dot = "select u.";
+        assert_eq!(replace_range(q_dot, q_dot.len()), 9..9);
+
+        let q_qual = "select u.na";
+        assert_eq!(replace_range(q_qual, q_qual.len()), 9..11);
+
+        let q_utf8 = "-- 查询\nselect * from T_REPORT_";
+        let r_utf8 = replace_range(q_utf8, q_utf8.len());
+        assert_eq!(&q_utf8[r_utf8], "T_REPORT_");
+        // Clamping inside a multi-byte char boundary doesn't panic.
+        assert_eq!(clamp_char_boundary(q_utf8, 4), 3);
+
+        assert_eq!(match_range("select", "se"), Some(0..2));
+        assert_eq!(match_range("T_REPORT_SEAL", "T_REPORT_"), Some(0..9));
+        assert_eq!(match_range("T_REPORT_SEAL", "t_report_"), Some(0..9));
+        assert_eq!(match_range("T_REPORT_SEAL", "se"), Some(9..11));
+        assert_eq!(match_range("用户_名称", "名称"), Some(7..13));
+        assert_eq!(match_range("T_REPORT_SEAL", ""), None);
+        assert_eq!(match_range("", "se"), None);
     }
 }
