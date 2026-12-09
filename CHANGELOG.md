@@ -6,6 +6,18 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.5.10
+
+### 问题修复
+
+- **SQL 补全弹窗字号优化与替换拼接修复**：替换数据库查询编辑器与 `WHERE` 过滤框的默认补全浮层为自定义光标锚定弹窗，增大候选文字字号、放宽弹窗宽度并展示表 / 列 / 关键字徽标与精确子串高亮；确认补全时改为基于光标前完整标识符区间实时替换，修复输入下划线等前缀后选中表名或列名错误拼接在末尾的问题。
+- **终端行内补全与宽字符光标布局**：按终端单元格宽度（含中文、全角标点、Emoji 与组合字符）重新计算行内灰字建议的折行与宽字符居中绘制，并同步修正宽字符建议首字下的块状光标宽度与 IME 预编辑宽度。
+
+### English
+
+- **SQL autocomplete popup sizing & prefix replacement fix**: Replaced the default completion popover in the SQL query editor and `WHERE` filter inputs with a custom caret-anchored menu featuring larger readable monospace typography, wider layout without truncating long table names, table/column/keyword badges, and accurate substring highlighting. Accepting a completion now replaces the exact identifier prefix before the caret, fixing duplicate concatenation when completing names with underscores or after edits.
+- **Terminal inline suggestion & wide-character cursor layout**: Fixed cell-width calculation and row wrapping for CJK/fullwidth/emoji characters and combining marks in terminal ghost suggestions, IME preedit, and wide block cursors.
+
 ## 1.5.9
 
 ### 新增与优化
