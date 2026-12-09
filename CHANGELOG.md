@@ -6,6 +6,18 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.5.9
+
+### 新增与优化
+
+- **Agent 对话单条删除与批量选择管理**：左侧 Agent 面板与右侧历史会话面板均新增多选模式（支持按项目 / 时间分桶三态全选、`Shift+点击` 区间连选、`Esc` 退出，运行中的会话自动禁用勾选保护）；底部操作栏支持批量归档与批量永久删除，右键菜单与历史预览卡片同步提供单条删除入口，经二次确认弹窗（展示选中条数、续接分段总数、Agent 分布与标题预览）后后台清理 Claude Code、Codex 与 Antigravity 的本地会话记录及增量缓存，并自动连带清理续接链前置分段。
+- **Agent 账号套餐状态同步与推理强度切换**：支持读取并展示 Claude Code、Codex 与 Antigravity 的登录账号与订阅套餐信息，新增 `shellax-cli agy-telemetry` / `install agy` 及设置页 Antigravity 状态同步开关（无需篡改全局配置即可会话级注入状态采集），并在模型与额度面板中支持推理强度（Effort）查看与一键切换。
+
+### English
+
+- **Single & batch deletion for Agent conversations**: Added multi-select mode to both the left Agent sidebar and right Session History dock (tri-state project/bucket group selection, `Shift+click` range selection, `Esc` to exit, and automatic safeguard disabling live running sessions). The batch footer supports bulk archiving and permanent deletion, alongside single-item delete actions in context menus and expanded preview cards. A confirmation dialog previews conversation count, continuation-chain segments, agent breakdown, and top titles before pruning Claude Code, Codex, and Antigravity local records and caches.
+- **Agent account/plan sync & reasoning effort switching**: Displays account and subscription plan details across Claude Code, Codex, and Antigravity, adds `shellax-cli agy-telemetry` / `install agy` and a Settings toggle for Antigravity telemetry (plus per-session settings injection without mutating global config), and lets users inspect and switch reasoning effort directly in the Model & Quota popovers.
+
 ## 1.5.8
 
 ### 新增与优化
