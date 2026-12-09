@@ -36,7 +36,7 @@ fn home() -> PathBuf {
 }
 
 fn usage() -> ! {
-    eprintln!("usage:\n  shellax-cli status\n  shellax-cli check [--host H] [--principal P] -- <command…>\n  shellax-cli hook <claude|codex|grok> [event]\n  shellax-cli install <claude|codex|grok|all> [--uninstall] [--dry-run] [--home DIR]\n  shellax-cli serve [--bind ADDR]\n  shellax-cli hosts [--json]\n  shellax-cli exec <host> [--timeout S] -- <command…>\n  shellax-cli upload <host> <local> <remote>\n  shellax-cli download <host> <remote> <local>\n  shellax-cli pane <list|split|send|keys|read|close> [args…]\n  shellax-cli agent <start|wait|prompt> [args…]\n  shellax-cli skill\n  shellax-cli play <file.cast> [--speed N] [--idle S]");
+    eprintln!("usage:\n  shellax-cli status\n  shellax-cli check [--host H] [--principal P] -- <command…>\n  shellax-cli hook <claude|codex|grok> [event]\n  shellax-cli agy-telemetry [--chain-hex HEX]\n  shellax-cli install <claude|codex|grok|agy|all> [--uninstall] [--dry-run] [--home DIR]\n  shellax-cli serve [--bind ADDR]\n  shellax-cli hosts [--json]\n  shellax-cli exec <host> [--timeout S] -- <command…>\n  shellax-cli upload <host> <local> <remote>\n  shellax-cli download <host> <remote> <local>\n  shellax-cli pane <list|split|send|keys|read|close> [args…]\n  shellax-cli agent <start|wait|prompt> [args…]\n  shellax-cli skill\n  shellax-cli play <file.cast> [--speed N] [--idle S]");
     std::process::exit(64)
 }
 
@@ -77,6 +77,7 @@ fn main() {
         "status" => status(&settings),
         "check" => check(args, &settings),
         "hook" => hook(args, &settings),
+        "agy-telemetry" => agy_telemetry(args),
         "install" => install(args, &settings),
         #[cfg(unix)]
         "daemon" => {
@@ -303,6 +304,48 @@ fn hook(mut args: Vec<String>, _s: &config::Settings) {
     }
 }
 
+fn agy_telemetry(mut args: Vec<String>) {
+    let chain_hex = opt(&mut args, "--chain-hex");
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    if let Some((cache, fallback_title)) =
+        ssh_term_proto::agent_history::parse_agy_status_payload(&input)
+    {
+        let _ = ssh_term_proto::agent_history::write_agy_telemetry_cache(&data_dir(), &cache);
+        if let Some(orig_cmd) = chain_hex.as_deref().and_then(hooks::hex_decode) {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let mut child_cmd = if cfg!(windows) {
+                let mut c = Command::new("cmd");
+                c.args(["/C", &orig_cmd]);
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.args(["-c", &orig_cmd]);
+                c
+            };
+            if let Ok(mut child) = child_cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(input.as_bytes());
+                }
+                if let Ok(out) = child.wait_with_output() {
+                    let _ = std::io::stdout().write_all(&out.stdout);
+                    std::process::exit(0);
+                }
+            }
+        }
+        if let Some(title) = fallback_title {
+            println!("{title}");
+        }
+    }
+    std::process::exit(0);
+}
+
 fn install(mut args: Vec<String>, s: &config::Settings) {
     let remove = flag(&mut args, "--uninstall");
     let dry = flag(&mut args, "--dry-run");
@@ -310,14 +353,39 @@ fn install(mut args: Vec<String>, s: &config::Settings) {
         .map(PathBuf::from)
         .unwrap_or_else(home);
     let which = args.first().cloned().unwrap_or_else(|| usage());
+    let cli = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "shellax-cli".into());
+    if matches!(which.to_ascii_lowercase().as_str(), "agy" | "antigravity") {
+        match hooks::install_agy_telemetry(&home, &cli, remove, dry) {
+            Ok(r) => {
+                let verb = if remove { "removed from" } else { "installed in" };
+                if dry {
+                    println!("--- {} (dry run, nothing written)\n{}", r.path.display(), r.content);
+                } else if !r.changed {
+                    println!("agy: already up to date ({})", r.path.display());
+                } else {
+                    println!(
+                        "agy: telemetry {verb} {}{}",
+                        r.path.display(),
+                        r.backup
+                            .map(|b| format!(" (backup: {})", b.display()))
+                            .unwrap_or_default()
+                    );
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("agy: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let agents: Vec<Agent> = if which == "all" {
         Agent::ALL.to_vec()
     } else {
         vec![Agent::parse(&which).unwrap_or_else(|| usage())]
     };
-    let cli = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "shellax-cli".into());
     let timeout = s.agents.approval_timeout_secs + 15;
     let mut failed = false;
     for a in agents {

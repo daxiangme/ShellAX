@@ -4003,6 +4003,100 @@ impl SettingsView {
                     ),
             );
         }
+        {
+            let agy_ok = hooks::agy_telemetry_installed(&home);
+            let agy_path = hooks::agy_settings_path(&home);
+            let h2 = home.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(crate::theme::divider())
+                    .child(crate::file_icon::agent_color_icon("agy", ui::IC_SM))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(ui::fs_body()))
+                                    .text_color(c(th.text))
+                                    .child("Antigravity"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(ui::fs_small()))
+                                    .text_color(c(th.overlay1))
+                                    .child(agy_path.display().to_string()),
+                            ),
+                    )
+                    .child(if agy_ok {
+                        ui::tag(t("ui.hook_installed"), c(th.success)).into_any_element()
+                    } else {
+                        ui::tag(t("ui.hook_not_installed"), c(th.overlay1)).into_any_element()
+                    })
+                    .child(
+                        ui::button(
+                            ("hook-install", 3usize),
+                            if agy_ok {
+                                t("ui.uninstall")
+                            } else {
+                                t("ui.install")
+                            },
+                            if agy_ok { 0 } else { 1 },
+                        )
+                        .on_click(cx.listener(move |this, _, _w, cx| {
+                            let cli = hooks::shellax_cli_binary_path()
+                                .unwrap_or_else(|| "shellax-cli".into());
+                            this.notice = Some(
+                                match hooks::install_agy_telemetry(&h2, &cli, agy_ok, false) {
+                                    Ok(r) => {
+                                        let _ = crate::audit_log().append(
+                                            if agy_ok {
+                                                "agy_telemetry.uninstall"
+                                            } else {
+                                                "agy_telemetry.install"
+                                            },
+                                            "user",
+                                            &format!(
+                                                "agy {} backup={:?}",
+                                                r.path.display(),
+                                                r.backup
+                                            ),
+                                        );
+                                        tf(
+                                            if agy_ok {
+                                                "settings.agy_telemetry_removed"
+                                            } else {
+                                                "settings.agy_telemetry_installed"
+                                            },
+                                            &[
+                                                ("path", &r.path.display()),
+                                                (
+                                                    "backup",
+                                                    &r.backup
+                                                        .map(|b| b.display().to_string())
+                                                        .unwrap_or_else(|| "-".into()),
+                                                ),
+                                            ],
+                                        )
+                                    }
+                                    Err(e) => tf(
+                                        "settings.hook_failed",
+                                        &[("agent", &"Antigravity"), ("e", &e)],
+                                    ),
+                                },
+                            );
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
         let ep = crate::data_dir().join("policy-endpoint.json");
         let cfg = config::get();
         let manifests = ssh_term_proto::agent::bundled();

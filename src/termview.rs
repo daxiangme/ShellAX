@@ -1097,6 +1097,8 @@ pub struct TermView {
     pub auto_title: bool,
     pub agent_started_unix: i64,
     pub last_screen_model: Option<String>,
+    pub last_screen_account: Option<String>,
+    screen_account_probed: bool,
     last_agent_sig: Option<(String, AgentState, String, Option<String>, Option<String>)>,
     manifests: Arc<Vec<Manifest>>,
     last_command: Option<String>,
@@ -1619,6 +1621,8 @@ impl TermView {
             auto_title: false,
             agent_started_unix: 0,
             last_screen_model: None,
+            last_screen_account: None,
+            screen_account_probed: false,
             last_agent_sig: None,
             manifests,
             last_command: None,
@@ -2464,6 +2468,8 @@ impl TermView {
                     self.agent_cleared_sids.clear();
                     self.agent_cleared_at = 0;
                     self.last_screen_model = None;
+                    self.last_screen_account = None;
+                    self.screen_account_probed = false;
                     self.last_agent_sig = None;
                     if ns != AgentState::Unknown {
                         cx.emit(TermEvent::Agent(
@@ -2498,6 +2504,8 @@ impl TermView {
                 self.agent_cleared_sids.clear();
                 self.agent_cleared_at = 0;
                 self.last_screen_model = None;
+                self.last_screen_account = None;
+                self.screen_account_probed = false;
                 self.last_agent_sig = None;
             }
             (None, None) => {}
@@ -2520,6 +2528,21 @@ impl TermView {
             let screen_model = screen.as_deref().and_then(agent::screen_model_name);
             if let Some(ref m) = screen_model {
                 self.last_screen_model = Some(m.clone());
+            }
+            if self.last_screen_account.is_none() && self.manifests[ni].id == "agy" {
+                if let Some(acct) = screen
+                    .as_deref()
+                    .and_then(|s| agent::screen_account_email(s, "agy"))
+                {
+                    self.last_screen_account = Some(acct);
+                } else if !self.screen_account_probed {
+                    self.screen_account_probed = true;
+                    if let Some(rec) = self.session.as_ref().map(|s| s.recent_text(60)) {
+                        if let Some(acct) = agent::screen_account_email(&rec, "agy") {
+                            self.last_screen_account = Some(acct);
+                        }
+                    }
+                }
             }
             let model_sig = screen_model.or_else(|| self.last_screen_model.clone());
             (self.manifests[ni].id.clone(), ns, title, ctx_lbl, model_sig)
@@ -2581,6 +2604,8 @@ impl TermView {
         }
         self.agent_transcript_path = None;
         self.last_screen_model = None;
+        self.last_screen_account = None;
+        self.screen_account_probed = false;
         let now = now_unix_secs();
         self.agent_started_unix = now;
         self.agent_cleared_at = now;
@@ -2597,6 +2622,8 @@ impl TermView {
         if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
             if self.agent_session_id.as_deref() != Some(sid.as_str()) {
                 self.last_screen_model = None;
+                self.last_screen_account = None;
+                self.screen_account_probed = false;
             }
             self.agent_cleared_sids.remove(&sid);
             self.agent_cleared_at = 0;

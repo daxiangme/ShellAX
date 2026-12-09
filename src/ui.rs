@@ -810,7 +810,18 @@ pub fn segmented(
     selected: &str,
     on: impl Fn(String, &mut gpui::Window, &mut gpui::App) + 'static + Clone,
 ) -> impl IntoElement {
-    segmented_with(base, options, selected, false, on)
+    segmented_with(base, options, selected, false, false, on)
+}
+
+/// Segmented choice control that supports a disabled (non-interactive) state.
+pub fn segmented_disabled(
+    base: &'static str,
+    options: &[(String, String)],
+    selected: &str,
+    disabled: bool,
+    on: impl Fn(String, &mut gpui::Window, &mut gpui::App) + 'static + Clone,
+) -> impl IntoElement {
+    segmented_with(base, options, selected, false, disabled, on)
 }
 
 /// 占满容器宽度的分段控件：各选项等分、文字居中（卡片内的二选一筛选）。
@@ -820,7 +831,7 @@ pub fn segmented_fill(
     selected: &str,
     on: impl Fn(String, &mut gpui::Window, &mut gpui::App) + 'static + Clone,
 ) -> impl IntoElement {
-    segmented_with(base, options, selected, true, on)
+    segmented_with(base, options, selected, true, false, on)
 }
 
 fn segmented_with(
@@ -828,12 +839,14 @@ fn segmented_with(
     options: &[(String, String)],
     selected: &str,
     fill: bool,
+    disabled: bool,
     on: impl Fn(String, &mut gpui::Window, &mut gpui::App) + 'static + Clone,
 ) -> impl IntoElement {
     let th = cur();
     let mut row = div()
         .when(fill, |d| d.w_full())
         .when(!fill, |d| d.max_w_full().flex_wrap())
+        .when(disabled, |d| d.opacity(0.55))
         .flex()
         .items_center()
         .p(px(2.))
@@ -861,7 +874,8 @@ fn segmented_with(
                 .flex()
                 .items_center()
                 .whitespace_nowrap()
-                .cursor_pointer()
+                .when(!disabled, |d| d.cursor_pointer())
+                .when(disabled, |d| d.cursor_default())
                 .text_size(px(fs_small()))
                 .when(fill, |d| d.flex_1().justify_center())
                 .when(active, |d| {
@@ -870,8 +884,10 @@ fn segmented_with(
                         .font_weight(FontWeight::MEDIUM)
                 })
                 .text_color(if active { c(th.text) } else { c(th.subtext) })
-                .hover(|s| s.text_color(c(cur().text)))
-                .on_click(move |_, w, cx| on(v.clone(), w, cx))
+                .when(!disabled, |d| {
+                    d.hover(|s| s.text_color(c(cur().text)))
+                        .on_click(move |_, w, cx| on(v.clone(), w, cx))
+                })
                 .child(label.clone()),
         );
     }

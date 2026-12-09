@@ -147,7 +147,7 @@ fn parse_codex_toml_uses_api(src: &str) -> bool {
     false
 }
 
-fn parse_codex_toml_model(src: &str) -> Option<String> {
+fn parse_codex_toml_top_value(src: &str, target_key: &str) -> Option<String> {
     let mut in_table = false;
     for line in src.lines() {
         let t = line.split('#').next().unwrap_or("").trim();
@@ -159,7 +159,7 @@ fn parse_codex_toml_model(src: &str) -> Option<String> {
             continue;
         }
         if let Some((k, v)) = t.split_once('=') {
-            if k.trim() == "model" {
+            if k.trim() == target_key {
                 let val = v.trim().trim_matches(['"', '\'']).trim();
                 if !val.is_empty() {
                     return Some(val.to_string());
@@ -168,6 +168,14 @@ fn parse_codex_toml_model(src: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_codex_toml_model(src: &str) -> Option<String> {
+    parse_codex_toml_top_value(src, "model")
+}
+
+fn parse_codex_toml_effort(src: &str) -> Option<String> {
+    parse_codex_toml_top_value(src, "model_reasoning_effort")
 }
 
 /// Detect whether `agent` is currently configured for subscription or direct API / proxy usage.
@@ -388,6 +396,663 @@ pub fn load_codex_config_model() -> Option<String> {
         *g = Some((stamp, model.clone()));
     }
     model
+}
+
+/// Source of detected agent account metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountSource {
+    Telemetry,
+    Config,
+    Cli,
+    Screen,
+}
+
+/// Active subscription / API account metadata for display in the quota popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentAccountInfo {
+    /// Display identifier (e.g. email, organization name, or `"Gemini API key"`).
+    pub label: String,
+    /// Optional subscription plan tier (e.g. `"Pro"`, `"Ultra"`, `"Max"`, `"Plus"`).
+    pub plan_tier: Option<String>,
+    pub source: AccountSource,
+}
+
+/// Reasoning-effort capability and active tier for an agent's current model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentEffortInfo {
+    pub adjustable: bool,
+    /// Canonical lowercase tier (`"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`).
+    pub current: Option<String>,
+    /// Ordered canonical levels supported by the active model.
+    pub available: Vec<String>,
+    /// Optional reason key when `adjustable == false` (e.g. `"codex_tui"`).
+    pub readonly_reason: Option<String>,
+}
+
+/// Cached telemetry emitted by Antigravity CLI's `title` / `statusLine` JSON hook.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgyTelemetryCache {
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub plan_tier: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub model_display: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+pub fn agy_telemetry_cache_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("agy_telemetry.json")
+}
+
+/// Normalize effort tier aliases into canonical lowercase (`low`, `medium`, `high`, `xhigh`, `max`).
+pub fn normalize_effort_level(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low".into()),
+        "med" | "medium" => Some("medium".into()),
+        "high" => Some("high".into()),
+        "xhigh" | "extra" | "extra-high" => Some("xhigh".into()),
+        "max" => Some("max".into()),
+        _ => None,
+    }
+}
+
+/// Extract trailing reasoning effort from a model name or ID (e.g. `"Gemini 4 Neon (High)"` -> `"high"`).
+pub fn extract_effort_from_model(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean = match trimmed.find('[') {
+        Some(i) => trimmed[..i].trim(),
+        None => trimmed,
+    };
+    if let Some(open) = clean.rfind('(') {
+        if clean.ends_with(')') {
+            let inner = &clean[open + 1..clean.len() - 1];
+            if let Some(norm) = normalize_effort_level(inner) {
+                return Some(norm);
+            }
+        }
+    }
+    clean
+        .rsplit(['-', ' '])
+        .next()
+        .and_then(normalize_effort_level)
+}
+
+fn format_plan_tier(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let mut chars = t.chars();
+    let first = chars.next()?;
+    if t.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c == '-') {
+        Some(format!(
+            "{}{}",
+            first.to_ascii_uppercase(),
+            chars.as_str().replace(['_', '-'], " ")
+        ))
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn sanitize_single_line_title(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Parse Antigravity CLI `title`/`statusLine` JSON stdin payload into `(AgyTelemetryCache, fallback_title)`.
+pub fn parse_agy_status_payload(raw: &str) -> Option<(AgyTelemetryCache, Option<String>)> {
+    let v: Value = serde_json::from_str(raw.trim()).ok()?;
+    let opt_str = |ptr: &str| -> Option<String> {
+        v.pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let email = opt_str("/email");
+    let plan_tier = opt_str("/plan_tier").and_then(|s| format_plan_tier(&s));
+    let model_id = opt_str("/model/id");
+    let model_display = opt_str("/model/display_name");
+    let effort = opt_str("/model/effort").and_then(|s| normalize_effort_level(&s));
+    let conversation_id = opt_str("/conversation_id").or_else(|| opt_str("/session_id"));
+
+    let fallback_title = opt_str("/conversation_title")
+        .and_then(|s| sanitize_single_line_title(&s))
+        .or_else(|| {
+            let dir = opt_str("/workspace/current_dir").or_else(|| opt_str("/cwd"))?;
+            let base = Path::new(&dir)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            sanitize_single_line_title(&format!("Antigravity · {base}"))
+        })
+        .or_else(|| Some("Antigravity".to_string()));
+
+    let cache = AgyTelemetryCache {
+        email,
+        plan_tier,
+        model_id,
+        model_display,
+        effort,
+        conversation_id,
+        updated_at: now_unix_secs(),
+    };
+    Some((cache, fallback_title))
+}
+
+/// Atomically persist non-secret Antigravity telemetry metadata under `<data_dir>/agy_telemetry.json`.
+pub fn write_agy_telemetry_cache(data_dir: &Path, cache: &AgyTelemetryCache) -> std::io::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = agy_telemetry_cache_path(data_dir);
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_string_pretty(cache)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, format!("{body}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Load `<data_dir>/agy_telemetry.json`, cached by `(mtime, size)` so UI renders incur zero redundant I/O.
+pub fn load_agy_telemetry_cache(data_dir: &Path) -> Option<AgyTelemetryCache> {
+    use std::sync::{Mutex, OnceLock};
+    type Entry = (PathBuf, Option<(i64, u64)>, Option<AgyTelemetryCache>);
+    static CACHE: OnceLock<Mutex<Option<Entry>>> = OnceLock::new();
+
+    let path = agy_telemetry_cache_path(data_dir);
+    let stamp = file_stamp(&path);
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((cp, cs, val)) = g.as_ref() {
+            if cp == &path && *cs == stamp {
+                return val.clone();
+            }
+        }
+    }
+    let val = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<AgyTelemetryCache>(&s).ok());
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((path, stamp, val.clone()));
+    }
+    val
+}
+
+fn agy_settings_file() -> Option<PathBuf> {
+    let home = std::env::var_os("ANTIGRAVITY_CLI_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".gemini").join("antigravity-cli")))?;
+    Some(home.join("settings.json"))
+}
+
+/// Read Antigravity account metadata from telemetry cache or settings (API / GCP fallback).
+pub fn load_antigravity_account(data_dir: &Path) -> Option<AgentAccountInfo> {
+    if let Some(tel) = load_agy_telemetry_cache(data_dir) {
+        if let Some(email) = tel.email.filter(|s| !s.is_empty()) {
+            return Some(AgentAccountInfo {
+                label: email,
+                plan_tier: tel.plan_tier,
+                source: AccountSource::Telemetry,
+            });
+        }
+    }
+    let settings = agy_settings_file()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    if let Some(v) = settings {
+        let provider_gemini = v
+            .get("modelProvider")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.eq_ignore_ascii_case("gemini"));
+        if provider_gemini && has_non_empty_env("GEMINI_API_KEY") {
+            return Some(AgentAccountInfo {
+                label: "Gemini API key".into(),
+                plan_tier: Some("API".into()),
+                source: AccountSource::Config,
+            });
+        }
+        if let Some(proj) = v
+            .pointer("/gcp/project")
+            .or_else(|| v.pointer("/gcp/projectId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(AgentAccountInfo {
+                label: format!("GCP · {proj}"),
+                plan_tier: Some("Cloud".into()),
+                source: AccountSource::Config,
+            });
+        }
+    }
+    None
+}
+
+/// Read `editorMode` (`"default"` | `"vim"`) from `~/.gemini/antigravity-cli/settings.json` (cached).
+pub fn load_antigravity_editor_mode() -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    type Cache = (Option<(i64, u64)>, Option<String>);
+    static CACHE: OnceLock<Mutex<Option<Cache>>> = OnceLock::new();
+
+    let path = agy_settings_file()?;
+    let stamp = file_stamp(&path);
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((cs, val)) = g.as_ref() {
+            if *cs == stamp {
+                return val.clone();
+            }
+        }
+    }
+    let val = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| {
+            v.get("editorMode")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        });
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((stamp, val.clone()));
+    }
+    val
+}
+
+fn claude_state_json_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        out.push(dir.join(".claude.json"));
+    }
+    if let Some(home) = home_dir() {
+        let p = home.join(".claude.json");
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Parse Claude account info from `~/.claude.json` (`oauthAccount` + `subscriptionType`).
+pub fn parse_claude_account_json(raw: &str) -> Option<AgentAccountInfo> {
+    let v: Value = serde_json::from_str(raw.trim()).ok()?;
+    let opt = |ptr: &str| -> Option<String> {
+        v.pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let label = opt("/oauthAccount/emailAddress")
+        .or_else(|| opt("/oauthAccount/email"))
+        .or_else(|| opt("/oauthAccount/displayName"))
+        .or_else(|| opt("/oauthAccount/organizationName"))?;
+    let plan_tier = opt("/subscriptionType")
+        .or_else(|| opt("/oauthAccount/subscriptionType"))
+        .and_then(|s| format_plan_tier(&s));
+    Some(AgentAccountInfo {
+        label,
+        plan_tier,
+        source: AccountSource::Config,
+    })
+}
+
+/// Read Claude Code account info from `~/.claude.json` (cached by `(mtime, size)`).
+pub fn load_claude_account_from_config() -> Option<AgentAccountInfo> {
+    use std::sync::{Mutex, OnceLock};
+    type Stamp = Option<(i64, u64)>;
+    static CACHE: OnceLock<Mutex<Option<(Vec<(PathBuf, Stamp)>, Option<AgentAccountInfo>)>>> =
+        OnceLock::new();
+
+    let paths = claude_state_json_paths();
+    if paths.is_empty() {
+        return None;
+    }
+    let stamps: Vec<(PathBuf, Stamp)> = paths.iter().map(|p| (p.clone(), file_stamp(p))).collect();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((cs, val)) = g.as_ref() {
+            if *cs == stamps {
+                return val.clone();
+            }
+        }
+    }
+    let mut found = None;
+    for p in &paths {
+        if let Ok(text) = std::fs::read_to_string(p) {
+            if let Some(info) = parse_claude_account_json(&text) {
+                found = Some(info);
+                break;
+            }
+        }
+    }
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((stamps, found.clone()));
+    }
+    found
+}
+
+/// Read default reasoning effort from `~/.claude/settings.json` / `settings.local.json` (cached).
+pub fn load_claude_settings_effort() -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    type Stamp = Option<(i64, u64)>;
+    static CACHE: OnceLock<Mutex<Option<((Stamp, Stamp), Option<String>)>>> = OnceLock::new();
+
+    let home = home_dir()?;
+    let base = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"));
+    let p1 = base.join("settings.json");
+    let p2 = base.join("settings.local.json");
+    let stamps = (file_stamp(&p1), file_stamp(&p2));
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((cs, val)) = g.as_ref() {
+            if *cs == stamps {
+                return val.clone();
+            }
+        }
+    }
+    let mut eff = None;
+    for p in [&p2, &p1] {
+        if let Ok(text) = std::fs::read_to_string(p) {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                for k in ["effortLevel", "effort"] {
+                    if let Some(s) = v.get(k).and_then(Value::as_str).and_then(normalize_effort_level)
+                    {
+                        eff = Some(s);
+                        break;
+                    }
+                }
+                if eff.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((stamps, eff.clone()));
+    }
+    eff
+}
+
+/// Read `model_reasoning_effort` from `~/.codex/config.toml` (cached by mtime/size).
+pub fn load_codex_config_effort() -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    type Stamp = Option<(i64, u64)>;
+    static CACHE: OnceLock<Mutex<Option<(Stamp, Option<String>)>>> = OnceLock::new();
+
+    let home = CodexProvider::default().codex_home()?;
+    let p1 = home.join("config.toml");
+    let stamp = file_stamp(&p1);
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((cs, val)) = g.as_ref() {
+            if *cs == stamp {
+                return val.clone();
+            }
+        }
+    }
+    let eff = std::fs::read_to_string(&p1)
+        .ok()
+        .and_then(|s| parse_codex_toml_effort(&s))
+        .and_then(|s| normalize_effort_level(&s));
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((stamp, eff.clone()));
+    }
+    eff
+}
+
+/// Parse `claude auth status --json` output into `AgentAccountInfo`.
+pub fn parse_claude_auth_status_json(raw: &str) -> Option<AgentAccountInfo> {
+    let v: Value = serde_json::from_str(raw.trim()).ok()?;
+    if v.get("loggedIn").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let opt = |k: &str| -> Option<String> {
+        v.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let label = opt("email")
+        .or_else(|| opt("emailAddress"))
+        .or_else(|| opt("orgName"))
+        .or_else(|| match opt("authMethod").as_deref() {
+            Some("oauth_token") => Some("Claude OAuth".into()),
+            Some(other) => Some(other.to_string()),
+            None => None,
+        })?;
+    let plan_tier = opt("subscriptionType").and_then(|s| format_plan_tier(&s));
+    Some(AgentAccountInfo {
+        label,
+        plan_tier,
+        source: AccountSource::Cli,
+    })
+}
+
+/// Query Claude Code auth status via `claude auth status --json` (read-only).
+pub fn fetch_claude_account_cli() -> Option<AgentAccountInfo> {
+    use std::process::{Command, Stdio};
+    let bin = find_cli_binary("claude")?;
+    let mut cmd = Command::new(bin);
+    cmd.args(["auth", "status", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_claude_auth_status_json(&text)
+}
+
+/// Parse `codex login status` human-readable output into `AgentAccountInfo`.
+pub fn parse_codex_login_status(raw: &str) -> Option<AgentAccountInfo> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("not logged in") || lower.contains("logged out") {
+        return None;
+    }
+    for tok in text.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| matches!(c, ',' | '.' | '(' | ')' | '"' | '\''));
+        if clean.contains('@') && clean.contains('.') && clean.len() >= 5 {
+            return Some(AgentAccountInfo {
+                label: clean.to_string(),
+                plan_tier: None,
+                source: AccountSource::Cli,
+            });
+        }
+    }
+    if lower.contains("chatgpt") {
+        return Some(AgentAccountInfo {
+            label: "ChatGPT".into(),
+            plan_tier: None,
+            source: AccountSource::Cli,
+        });
+    }
+    if lower.contains("api key") {
+        return Some(AgentAccountInfo {
+            label: "OpenAI API key".into(),
+            plan_tier: Some("API".into()),
+            source: AccountSource::Cli,
+        });
+    }
+    if lower.contains("logged in") {
+        return Some(AgentAccountInfo {
+            label: text.lines().next().unwrap_or(text).trim().to_string(),
+            plan_tier: None,
+            source: AccountSource::Cli,
+        });
+    }
+    None
+}
+
+/// Query Codex login account status via `codex login status` (read-only).
+pub fn fetch_codex_account_cli() -> Option<AgentAccountInfo> {
+    use std::process::{Command, Stdio};
+    let bin = find_cli_binary("codex")?;
+    let mut cmd = Command::new(bin);
+    cmd.args(["login", "status"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_codex_login_status(&text)
+}
+
+/// Parse `agy -p "/effort" --output-format json` response.
+pub fn parse_antigravity_effort_json(raw: &str) -> Option<AgentEffortInfo> {
+    let v: Value = serde_json::from_str(raw.trim()).ok()?;
+    let data = v.pointer("/command/data")?;
+    let adjustable = data.get("adjustable").and_then(Value::as_bool)?;
+    if !adjustable {
+        return Some(AgentEffortInfo {
+            adjustable: false,
+            current: None,
+            available: Vec::new(),
+            readonly_reason: None,
+        });
+    }
+    let current = data
+        .get("current")
+        .and_then(Value::as_str)
+        .and_then(normalize_effort_level);
+    let mut available: Vec<String> = data
+        .get("available")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter_map(normalize_effort_level)
+                .collect()
+        })
+        .unwrap_or_default();
+    if available.is_empty() {
+        available = vec!["low".into(), "medium".into(), "high".into()];
+    }
+    Some(AgentEffortInfo {
+        adjustable: true,
+        current,
+        available,
+        readonly_reason: None,
+    })
+}
+
+/// Query Antigravity reasoning effort capability for `active_model` via read-only
+/// `agy [--model <M>] -p "/effort" --output-format json`.
+pub fn fetch_antigravity_effort(active_model: Option<&str>) -> Option<AgentEffortInfo> {
+    use std::process::{Command, Stdio};
+    let bin = find_cli_binary("agy")?;
+    let mut cmd = Command::new(bin);
+    if let Some(m) = active_model.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--model", m]);
+    }
+    cmd.args(["-p", "/effort", "--output-format", "json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_antigravity_effort_json(&text)
+}
+
+/// Infer Claude Code reasoning effort capability and current tier from model name + settings.
+pub fn infer_claude_effort_info(
+    active_model: Option<&str>,
+    settings_effort: Option<&str>,
+) -> AgentEffortInfo {
+    let lower = active_model.unwrap_or("").to_ascii_lowercase();
+    if lower.contains("haiku") {
+        return AgentEffortInfo {
+            adjustable: false,
+            current: None,
+            available: Vec::new(),
+            readonly_reason: None,
+        };
+    }
+    let available = if lower.contains("opus") {
+        vec!["low".into(), "medium".into(), "high".into(), "max".into()]
+    } else {
+        vec!["low".into(), "medium".into(), "high".into()]
+    };
+    let current = active_model
+        .and_then(extract_effort_from_model)
+        .or_else(|| settings_effort.and_then(normalize_effort_level));
+    AgentEffortInfo {
+        adjustable: true,
+        current,
+        available,
+        readonly_reason: None,
+    }
+}
+
+/// Infer Codex reasoning effort display (read-only in Phase 1; changed via `/model` in TUI).
+pub fn infer_codex_effort_info(
+    active_model: Option<&str>,
+    config_effort: Option<&str>,
+) -> AgentEffortInfo {
+    let current = active_model
+        .and_then(extract_effort_from_model)
+        .or_else(|| config_effort.and_then(normalize_effort_level));
+    AgentEffortInfo {
+        adjustable: false,
+        current,
+        available: Vec::new(),
+        readonly_reason: Some("codex_tui".into()),
+    }
 }
 
 /// Rolling 5h and 24h local usage summary aggregated from an agent's local transcripts.
@@ -2590,7 +3255,7 @@ pub fn parse_antigravity_usage_json(
     })
 }
 
-fn find_agy_binary() -> Option<PathBuf> {
+fn find_cli_binary(name: &str) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
@@ -2605,13 +3270,13 @@ fn find_agy_binary() -> Option<PathBuf> {
         dirs.push(PathBuf::from("/usr/local/bin"));
     }
     for d in dirs {
-        let p = d.join("agy");
+        let p = d.join(name);
         if p.is_file() {
             return Some(p);
         }
         #[cfg(windows)]
         for ext in ["exe", "cmd", "bat"] {
-            let pw = d.join(format!("agy.{ext}"));
+            let pw = d.join(format!("{name}.{ext}"));
             if pw.is_file() {
                 return Some(pw);
             }
@@ -2624,7 +3289,7 @@ fn find_agy_binary() -> Option<PathBuf> {
 /// `agy -p "/usage" --output-format json` (zero turns, zero quota spend, no conversation created).
 pub fn fetch_antigravity_quota(active_model: Option<&str>) -> Option<SubscriptionQuota> {
     use std::process::{Command, Stdio};
-    let bin = find_agy_binary()?;
+    let bin = find_cli_binary("agy")?;
     let mut cmd = Command::new(bin);
     cmd.args(["-p", "/usage", "--output-format", "json"])
         .stdin(Stdio::null())
@@ -5723,5 +6388,85 @@ mod tests {
         assert_eq!(parsed[1].pid_hint, Some(55963));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_agy_telemetry_payload_effort_and_accounts() {
+        let status_json = r#"{
+            "cwd": "/Users/dev/ShellAX",
+            "conversation_id": "conv-abc",
+            "conversation_title": "Fix\nquota\tcard",
+            "model": {
+                "id": "gemini-4-neon-high",
+                "display_name": "Gemini 4 Neon (High)",
+                "effort": "high"
+            },
+            "workspace": { "current_dir": "/Users/dev/ShellAX" },
+            "plan_tier": "pro",
+            "email": "dev@example.com"
+        }"#;
+        let (cache, title) = parse_agy_status_payload(status_json).expect("agy status");
+        assert_eq!(cache.email.as_deref(), Some("dev@example.com"));
+        assert_eq!(cache.plan_tier.as_deref(), Some("Pro"));
+        assert_eq!(cache.model_id.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(cache.effort.as_deref(), Some("high"));
+        assert_eq!(cache.conversation_id.as_deref(), Some("conv-abc"));
+        assert_eq!(title.as_deref(), Some("Fix quota card"));
+
+        let tmp = std::env::temp_dir().join(format!("shellax_agy_tel_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        write_agy_telemetry_cache(&tmp, &cache).unwrap();
+        let loaded = load_agy_telemetry_cache(&tmp).expect("loaded cache");
+        assert_eq!(loaded.email, cache.email);
+        assert_eq!(loaded.plan_tier, cache.plan_tier);
+        assert_eq!(loaded.effort, cache.effort);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Antigravity /effort JSON (adjustable vs Orchestrator non-adjustable)
+        let eff_adj = parse_antigravity_effort_json(
+            r#"{"status":"SUCCESS","command":{"name":"effort","data":{"adjustable":true,"current":"high","available":["low","medium","high","xhigh"]}}}"#,
+        )
+        .expect("adjustable effort");
+        assert!(eff_adj.adjustable);
+        assert_eq!(eff_adj.current.as_deref(), Some("high"));
+        assert_eq!(eff_adj.available, vec!["low", "medium", "high", "xhigh"]);
+
+        let eff_fixed = parse_antigravity_effort_json(
+            r#"{"status":"SUCCESS","command":{"name":"effort","data":{"adjustable":false}}}"#,
+        )
+        .expect("fixed effort");
+        assert!(!eff_fixed.adjustable);
+        assert!(eff_fixed.available.is_empty());
+
+        // Claude account + effort inference
+        let claude_acct = parse_claude_account_json(
+            r#"{"oauthAccount":{"emailAddress":"alice@anthropic.example","organizationName":"Acme"},"subscriptionType":"max"}"#,
+        )
+        .expect("claude account");
+        assert_eq!(claude_acct.label, "alice@anthropic.example");
+        assert_eq!(claude_acct.plan_tier.as_deref(), Some("Max"));
+
+        let auth_cli = parse_claude_auth_status_json(
+            r#"{"loggedIn":true,"authMethod":"oauth_token","email":"bob@claude.example","subscriptionType":"pro"}"#,
+        )
+        .expect("claude auth cli");
+        assert_eq!(auth_cli.label, "bob@claude.example");
+        assert_eq!(auth_cli.plan_tier.as_deref(), Some("Pro"));
+
+        let opus_eff = infer_claude_effort_info(Some("claude-opus-5-5"), Some("medium"));
+        assert!(opus_eff.adjustable);
+        assert_eq!(opus_eff.available, vec!["low", "medium", "high", "max"]);
+        assert_eq!(opus_eff.current.as_deref(), Some("medium"));
+
+        let haiku_eff = infer_claude_effort_info(Some("claude-haiku-4-5"), Some("high"));
+        assert!(!haiku_eff.adjustable);
+
+        // Codex config effort + login status
+        assert_eq!(
+            parse_codex_toml_effort("model = \"gpt-5.3-codex\"\nmodel_reasoning_effort = \"xhigh\"\n[mcp]\nmodel_reasoning_effort = \"low\"\n").as_deref(),
+            Some("xhigh")
+        );
+        let cx_acct = parse_codex_login_status("Logged in using ChatGPT (dev@openai.example)").unwrap();
+        assert_eq!(cx_acct.label, "dev@openai.example");
     }
 }

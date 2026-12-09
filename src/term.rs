@@ -1093,6 +1093,75 @@ impl Session {
         }
         out
     }
+
+    /// Whether the active cursor row is an empty coding-agent prompt (`>` / `❯` / `›`) with no
+    /// user-entered draft text. Dimmed placeholder text (`Flags::DIM`) and optional box borders
+    /// do not count as user input.
+    pub fn is_agent_prompt_empty(&self) -> bool {
+        let t = self.term.lock().unwrap();
+        let g = t.grid();
+        let cols = g.columns();
+        if cols == 0 {
+            return false;
+        }
+        let cur_line = g.cursor.point.line;
+        let cur_col = g.cursor.point.column.0;
+        if cur_line.0 < -(g.history_size() as i32) || cur_line.0 >= g.screen_lines() as i32 {
+            return false;
+        }
+        let row = &g[cur_line];
+        let mut prompt_col: Option<usize> = None;
+        for col in 0..cols {
+            let cell = &row[Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            if ch.is_whitespace() || matches!(ch, '│' | '┃' | '▎' | '▍') {
+                continue;
+            }
+            if matches!(ch, '>' | '❯' | '›') {
+                prompt_col = Some(col);
+            }
+            break;
+        }
+        let Some(pcol) = prompt_col else {
+            return false;
+        };
+        if cur_col > pcol.saturating_add(2) {
+            return false;
+        }
+        for col in (pcol + 1)..cols {
+            let cell = &row[Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            if ch.is_whitespace() || cell.flags.contains(Flags::DIM) {
+                continue;
+            }
+            // Allow a right-hand box border (e.g. `│` at the edge of a prompt box) if nothing
+            // non-dim follows it.
+            if matches!(ch, '│' | '┃') {
+                let only_trailing_ws = ((col + 1)..cols).all(|rc| {
+                    let c = &row[Column(rc)];
+                    let rch = if c.c == '\0' { ' ' } else { c.c };
+                    rch.is_whitespace()
+                });
+                if only_trailing_ws {
+                    continue;
+                }
+            }
+            return false;
+        }
+        true
+    }
 }
 
 /// Smart case (PRD 3.2): a pattern without upper-case letters matches case-insensitively.
@@ -2250,5 +2319,43 @@ mod tests {
         }
         assert!(sess.cmd_marks.lock().unwrap().is_empty());
         assert!(sess.cmd_started_at.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn agent_prompt_empty_ignores_dim_placeholder_and_rejects_user_draft() {
+        let (sess, out, _rx) = Session::new_with_scrollback(Size { cols: 40, rows: 4 }, 0);
+        let wait_for = |needle: &str| {
+            let t0 = Instant::now();
+            while !sess.screen_text().contains(needle) && t0.elapsed().as_secs() < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        // 1. Bare prompt `> `
+        out.send(b"\x1b[H\x1b[2J> ".to_vec()).unwrap();
+        wait_for(">");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(sess.is_agent_prompt_empty());
+
+        // 2. Prompt with dimmed placeholder (`Flags::DIM`) and cursor right after `❯ `
+        out.send(
+            b"\x1b[H\x1b[2J\xe2\x9d\xaf \x1b[2mType a message...\x1b[22m\x1b[1;3H".to_vec(),
+        )
+        .unwrap();
+        wait_for("Type a message");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(sess.is_agent_prompt_empty());
+
+        // 3. Prompt with real user draft text (not DIM) -> must return false
+        out.send(b"\x1b[H\x1b[2J\xe2\x9d\xaf fix bug".to_vec()).unwrap();
+        wait_for("fix bug");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!sess.is_agent_prompt_empty());
+
+        // 4. Non-prompt line -> must return false
+        out.send(b"\x1b[H\x1b[2JGenerating...".to_vec()).unwrap();
+        wait_for("Generating");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!sess.is_agent_prompt_empty());
     }
 }

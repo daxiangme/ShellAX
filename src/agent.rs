@@ -539,6 +539,74 @@ pub fn prepare_fresh_launch(agent_id: &str, cmd: &str) -> (String, Option<String
     (format!("{trimmed} --session-id {sid}"), Some(sid))
 }
 
+/// Inject `--settings <path>` into an interactive `agy` launch or resume command so Antigravity
+/// CLI sends `title` telemetry JSON (account email, plan tier, model & effort) without mutating
+/// the user's global `~/.gemini/antigravity-cli/settings.json`.
+pub fn inject_agy_session_settings(cmd: &str, settings_path: &std::path::Path) -> String {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return trimmed.to_string();
+    };
+    let stem = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    let stem = stem
+        .strip_suffix(".exe")
+        .or_else(|| stem.strip_suffix(".cmd"))
+        .or_else(|| stem.strip_suffix(".bat"))
+        .unwrap_or(&stem);
+    if stem != "agy" && stem != "antigravity" {
+        return trimmed.to_string();
+    }
+    let tokens: Vec<&str> = parts.collect();
+    let skip = tokens.iter().any(|t| {
+        *t == "--settings"
+            || t.starts_with("--settings=")
+            || matches!(
+                *t,
+                "-p" | "--print"
+                    | "--prompt"
+                    | "-h"
+                    | "--help"
+                    | "usage"
+                    | "models"
+                    | "help"
+                    | "update"
+                    | "mcp"
+                    | "plugin"
+                    | "plugins"
+                    | "conversations"
+                    | "changelog"
+                    | "install"
+                    | "acp"
+                    | "remote-control"
+            )
+    });
+    if skip {
+        return trimmed.to_string();
+    }
+    let raw_p = settings_path.to_string_lossy();
+    if raw_p.chars().any(char::is_control) || raw_p.contains('\'') {
+        return trimmed.to_string();
+    }
+    let quoted = if raw_p
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'\\' | b':'))
+        && !raw_p.is_empty()
+    {
+        raw_p.into_owned()
+    } else {
+        format!("'{raw_p}'")
+    };
+    format!("{trimmed} --settings {quoted}")
+}
+
 /// Known external coding-agent CLIs: `(agent_id, display_label, executable_name)`.
 pub const KNOWN_AGENT_CLIS: &[(&str, &str, &str)] = &[
     ("claude", "Claude Code", "claude"),
@@ -1294,6 +1362,68 @@ pub fn screen_model_name(screen: &str) -> Option<String> {
         (None, Some(c)) => Some(c),
         (None, None) => None,
     }
+}
+
+/// Scrape the signed-in account email (or `"Gemini API key"`) from the Antigravity CLI startup
+/// welcome banner at the top of a terminal screen.
+///
+/// Only inspects the top lines before any prompt input box so emails appearing later in code,
+/// git logs, or agent prose are never misread as the active account.
+pub fn screen_account_email(screen: &str, agent_id: &str) -> Option<String> {
+    if normalize_id(agent_id) != "agy" {
+        return None;
+    }
+    static RE_EMAIL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re_email = RE_EMAIL
+        .get_or_init(|| Regex::new(r"\b([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b").unwrap());
+
+    let top: Vec<&str> = screen
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(15)
+        .collect();
+    if top.is_empty() {
+        return None;
+    }
+    let mut header_end = top.len();
+    for (idx, line) in top.iter().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with('>') || t.starts_with('❯') || t.starts_with('›') {
+            header_end = idx;
+            break;
+        }
+    }
+    if header_end == 0 {
+        return None;
+    }
+    let has_banner_ctx = |idx: usize| -> bool {
+        let lo = idx.saturating_sub(2);
+        let hi = (idx + 2).min(header_end - 1);
+        (lo..=hi).any(|i| {
+            let l = top[i];
+            let lower = l.to_ascii_lowercase();
+            lower.contains("antigravity")
+                || lower.contains("gemini")
+                || lower.contains("google")
+                || l.contains('╭')
+                || l.contains('│')
+                || l.contains('╰')
+                || l.contains('┌')
+                || l.contains('└')
+        })
+    };
+    for (idx, &line) in top[..header_end].iter().enumerate() {
+        if !(idx < 6 || has_banner_ctx(idx)) {
+            continue;
+        }
+        if line.to_ascii_lowercase().contains("gemini api key") {
+            return Some("Gemini API key".to_string());
+        }
+        if let Some(cap) = re_email.captures(line) {
+            return Some(cap[1].to_string());
+        }
+    }
+    None
 }
 
 /// Identify which agent (manifest index) is running. Original shellax logic:
@@ -2533,5 +2663,45 @@ Completed
             "C:\\Users\\Alice\\AppData\\Roaming\\npm;C:\\Users\\Alice\\.bun\\bin;%UNKNOWN%\\bin"
         );
         assert_eq!(expand_win_env_vars("plain\\path", lookup), "plain\\path");
+    }
+
+    #[test]
+    fn agy_session_settings_injection_and_banner_account_scraping() {
+        let p = std::path::Path::new("/Users/test/.local/share/shellax/agy-session-settings.json");
+        assert_eq!(
+            inject_agy_session_settings("agy", p),
+            "agy --settings /Users/test/.local/share/shellax/agy-session-settings.json"
+        );
+        assert_eq!(
+            inject_agy_session_settings("agy --conversation 1234", p),
+            "agy --conversation 1234 --settings /Users/test/.local/share/shellax/agy-session-settings.json"
+        );
+        assert_eq!(
+            inject_agy_session_settings("agy --settings /tmp/custom.json", p),
+            "agy --settings /tmp/custom.json"
+        );
+        assert_eq!(inject_agy_session_settings("agy usage", p), "agy usage");
+        assert_eq!(inject_agy_session_settings("claude", p), "claude");
+
+        let with_spaces = std::path::Path::new("/Users/Alice Smith/data/agy.json");
+        assert_eq!(
+            inject_agy_session_settings("agy", with_spaces),
+            "agy --settings '/Users/Alice Smith/data/agy.json'"
+        );
+
+        let banner = "╭─── Antigravity CLI ────────────────────╮\n│ alice@example.com · Gemini 4 Neon      │\n╰────────────────────────────────────────╯\n> hello\n";
+        assert_eq!(
+            screen_account_email(banner, "agy").as_deref(),
+            Some("alice@example.com")
+        );
+        let api_banner = "Antigravity CLI\nGemini API key\n> hi\n";
+        assert_eq!(
+            screen_account_email(api_banner, "agy").as_deref(),
+            Some("Gemini API key")
+        );
+        // Emails below the prompt box (e.g. git log output) must not be picked up.
+        let body_only = "> git log -1\nAuthor: bob@corp.com\n";
+        assert_eq!(screen_account_email(body_only, "agy"), None);
+        assert_eq!(screen_account_email(banner, "claude"), None);
     }
 }

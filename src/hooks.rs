@@ -228,6 +228,258 @@ pub fn config_path(agent: Agent, home: &Path) -> PathBuf {
 }
 
 pub const MARKER: &str = "shellax-cli hook";
+pub const AGY_TELEMETRY_MARKER: &str = "agy-telemetry";
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn hex_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((val(pair[0])? << 4) | val(pair[1])?);
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Path to Antigravity CLI user settings (`$ANTIGRAVITY_CLI_HOME/settings.json` or
+/// `<home>/.gemini/antigravity-cli/settings.json`).
+pub fn agy_settings_path(home: &Path) -> PathBuf {
+    std::env::var_os("ANTIGRAVITY_CLI_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".gemini/antigravity-cli"))
+        .join("settings.json")
+}
+
+fn is_our_agy_title_cmd(cmd: &str) -> bool {
+    cmd.contains(AGY_TELEMETRY_MARKER)
+        && (cmd.contains("shellax") || cmd.contains("coossh") || cmd.contains("agentshell"))
+}
+
+fn extract_chain_hex(cmd: &str) -> Option<&str> {
+    let idx = cmd.find("--chain-hex ")?;
+    let rest = cmd[idx + "--chain-hex ".len()..].trim_start();
+    let tok = rest.split_whitespace().next()?;
+    if !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(tok)
+    } else {
+        None
+    }
+}
+
+/// Build the Antigravity `title.command` string invoking `shellax-cli agy-telemetry`.
+pub fn agy_telemetry_command(cli: &str, chain: Option<&str>) -> String {
+    let base = format!("{} {AGY_TELEMETRY_MARKER}", shell_quote(cli));
+    match chain.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(orig) => format!("{base} --chain-hex {}", hex_encode(orig.as_bytes())),
+        None => base,
+    }
+}
+
+/// Merge our Antigravity `title` telemetry callback into `settings.json` (idempotent; wraps any
+/// existing user `title.command` with `--chain-hex` so it continues working and restores cleanly).
+pub fn merge_agy_telemetry(existing: Option<&str>, cli: &str) -> Result<String> {
+    let mut doc: Value = match existing {
+        Some(t) if !t.trim().is_empty() => serde_json::from_str(t)
+            .map_err(|e| anyhow!("existing config is not valid JSON: {e}"))?,
+        _ => json!({}),
+    };
+    let obj = doc
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("config root is not an object"))?;
+    let prev_chain: Option<String> = obj
+        .get("title")
+        .and_then(|t| t.get("command"))
+        .and_then(Value::as_str)
+        .and_then(|c| {
+            if is_our_agy_title_cmd(c) {
+                extract_chain_hex(c).and_then(hex_decode)
+            } else {
+                let t = c.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+        });
+    let cmd = agy_telemetry_command(cli, prev_chain.as_deref());
+    obj.insert(
+        "title".into(),
+        json!({
+            "type": "command",
+            "command": cmd,
+            "enabled": true
+        }),
+    );
+    Ok(serde_json::to_string_pretty(&doc)? + "\n")
+}
+
+/// Remove our Antigravity `title` telemetry callback (restoring any wrapped user `title.command`).
+pub fn unmerge_agy_telemetry(existing: &str) -> Result<String> {
+    let mut doc: Value = serde_json::from_str(existing)?;
+    let Some(obj) = doc.as_object_mut() else {
+        return Ok(serde_json::to_string_pretty(&doc)? + "\n");
+    };
+    let our_cmd = obj
+        .get("title")
+        .and_then(|t| t.get("command"))
+        .and_then(Value::as_str)
+        .filter(|c| is_our_agy_title_cmd(c))
+        .map(str::to_string);
+    if let Some(cmd) = our_cmd {
+        if let Some(orig) = extract_chain_hex(&cmd).and_then(hex_decode) {
+            if let Some(title_obj) = obj.get_mut("title").and_then(Value::as_object_mut) {
+                title_obj.insert("command".into(), Value::String(orig));
+            }
+        } else {
+            obj.remove("title");
+        }
+    }
+    Ok(serde_json::to_string_pretty(&doc)? + "\n")
+}
+
+/// Install (or with `remove`, uninstall) the Antigravity `title` telemetry integration in
+/// `~/.gemini/antigravity-cli/settings.json`.
+pub fn install_agy_telemetry(
+    home: &Path,
+    cli: &str,
+    remove: bool,
+    dry_run: bool,
+) -> Result<InstallReport> {
+    let path = agy_settings_path(home);
+    let old = std::fs::read_to_string(&path).ok();
+    let content = if remove {
+        match &old {
+            Some(o) => unmerge_agy_telemetry(o)?,
+            None => {
+                return Ok(InstallReport {
+                    path,
+                    backup: None,
+                    content: String::new(),
+                    changed: false,
+                })
+            }
+        }
+    } else {
+        merge_agy_telemetry(old.as_deref(), cli)?
+    };
+    let changed = old.as_deref() != Some(content.as_str());
+    if dry_run || !changed {
+        return Ok(InstallReport {
+            path,
+            backup: None,
+            content,
+            changed,
+        });
+    }
+    let mut backup = None;
+    if let Some(o) = &old {
+        let b = path.with_file_name(format!(
+            "{}.shellax-bak-{}",
+            path.file_name().unwrap().to_string_lossy(),
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        ));
+        std::fs::write(&b, o)?;
+        backup = Some(b);
+    }
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = path.with_extension("shellax-tmp");
+    std::fs::write(&tmp, &content)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(InstallReport {
+        path,
+        backup,
+        content,
+        changed,
+    })
+}
+
+/// Whether our Antigravity `title` telemetry callback is currently active in `settings.json`.
+pub fn agy_telemetry_installed(home: &Path) -> bool {
+    std::fs::read_to_string(agy_settings_path(home))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("title").cloned())
+        .is_some_and(|t| {
+            let enabled = t.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            enabled
+                && t.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_our_agy_title_cmd)
+        })
+}
+
+/// Write a session-only Antigravity `--settings` JSON file under `data_dir` that injects our
+/// `title` telemetry callback (chaining any existing user `title` command from `settings.json`)
+/// without modifying `~/.gemini/antigravity-cli/settings.json`.
+pub fn ensure_agy_session_settings_file(
+    data_dir: &Path,
+    home: &Path,
+    cli: &str,
+) -> Option<PathBuf> {
+    if agy_telemetry_installed(home) {
+        return None;
+    }
+    let existing_chain: Option<String> = std::fs::read_to_string(agy_settings_path(home))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| {
+            let title = v.get("title")?;
+            if title.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            let cmd = title.get("command").and_then(Value::as_str)?.trim();
+            if cmd.is_empty() || is_our_agy_title_cmd(cmd) {
+                None
+            } else {
+                Some(cmd.to_string())
+            }
+        });
+    let cmd = agy_telemetry_command(cli, existing_chain.as_deref());
+    let doc = json!({
+        "title": {
+            "type": "command",
+            "command": cmd,
+            "enabled": true
+        }
+    });
+    let content = serde_json::to_string_pretty(&doc).ok()? + "\n";
+    let _ = std::fs::create_dir_all(data_dir);
+    let path = data_dir.join("agy-session-settings.json");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &content).ok()?;
+        std::fs::rename(&tmp, &path).ok()?;
+    }
+    Some(path)
+}
+
+/// Locate the sibling `shellax-cli` binary next to the running GUI executable, if present.
+pub fn shellax_cli_binary_path() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let cli = exe
+        .parent()?
+        .join(format!("shellax-cli{}", std::env::consts::EXE_SUFFIX));
+    cli.is_file().then(|| cli.display().to_string())
+}
 
 fn handler(agent: Agent, cli: &str, event: &str, timeout: u64) -> Value {
     let cmd = format!("{} hook {} {}", shell_quote(cli), agent.id(), event);
@@ -529,5 +781,82 @@ mod tests {
         install(Agent::Grok, &home, "", 0, true, false).unwrap();
         assert!(!home.join(".grok/hooks/shellax.json").exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn agy_telemetry_hex_and_merge_roundtrip() {
+        let sample = r#"~/.gemini/antigravity-cli/title.sh --flag "quoted value" 中文"#;
+        let enc = hex_encode(sample.as_bytes());
+        assert_eq!(hex_decode(&enc).as_deref(), Some(sample));
+        assert_eq!(hex_decode("abc"), None);
+        assert_eq!(hex_decode("zz"), None);
+
+        // Fresh settings
+        let fresh = merge_agy_telemetry(None, "/opt/shellax-cli").unwrap();
+        let v_fresh: Value = serde_json::from_str(&fresh).unwrap();
+        assert_eq!(
+            v_fresh["title"]["command"],
+            "/opt/shellax-cli agy-telemetry"
+        );
+        assert_eq!(
+            merge_agy_telemetry(Some(&fresh), "/opt/shellax-cli").unwrap(),
+            fresh
+        );
+        let un_fresh: Value = serde_json::from_str(&unmerge_agy_telemetry(&fresh).unwrap()).unwrap();
+        assert!(un_fresh.get("title").is_none());
+
+        // Existing custom title command is chained via --chain-hex and cleanly restored on uninstall
+        let user = r#"{"model":"Orchestrator (Neon)","title":{"type":"command","command":"~/my title.sh","enabled":true}}"#;
+        let merged = merge_agy_telemetry(Some(user), "/Applications/ShellAX.app/shellax-cli").unwrap();
+        assert_eq!(
+            merge_agy_telemetry(Some(&merged), "/Applications/ShellAX.app/shellax-cli").unwrap(),
+            merged
+        );
+        let vm: Value = serde_json::from_str(&merged).unwrap();
+        let cmd_str = vm["title"]["command"].as_str().unwrap();
+        assert!(cmd_str.contains("agy-telemetry --chain-hex "));
+        let restored: Value = serde_json::from_str(&unmerge_agy_telemetry(&merged).unwrap()).unwrap();
+        assert_eq!(restored["title"]["command"], "~/my title.sh");
+        assert_eq!(restored["model"], "Orchestrator (Neon)");
+    }
+
+    #[test]
+    fn agy_telemetry_install_and_session_settings_file() {
+        let base = std::env::temp_dir().join(format!("as-agy-tel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let data = base.join("data");
+        std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        std::fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"model":"Gemini 4 Neon (High)","title":{"type":"command","command":"echo custom","enabled":true}}"#,
+        )
+        .unwrap();
+
+        // Session settings file preserves custom title and does not touch settings.json
+        let sess_p = ensure_agy_session_settings_file(&data, &home, "/opt/shellax-cli")
+            .expect("session settings created");
+        let sess_json: Value = serde_json::from_str(&std::fs::read_to_string(&sess_p).unwrap()).unwrap();
+        assert!(sess_json["title"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--chain-hex "));
+        assert!(!agy_telemetry_installed(&home));
+
+        // Installing global telemetry backs up, installs, and makes session settings unnecessary
+        let r = install_agy_telemetry(&home, "/opt/shellax-cli", false, false).unwrap();
+        assert!(r.changed && r.backup.as_ref().unwrap().exists());
+        assert!(agy_telemetry_installed(&home));
+        assert!(ensure_agy_session_settings_file(&data, &home, "/opt/shellax-cli").is_none());
+
+        // Uninstall restores user's original title.command
+        let ur = install_agy_telemetry(&home, "/opt/shellax-cli", true, false).unwrap();
+        assert!(ur.changed && !agy_telemetry_installed(&home));
+        let final_doc: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".gemini/antigravity-cli/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(final_doc["title"]["command"], "echo custom");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

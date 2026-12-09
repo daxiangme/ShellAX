@@ -16,10 +16,11 @@ use gpui_component::switch::Switch;
 use gpui_component::{Disableable, Sizable};
 use ssh_term_proto::agent::{self, AgentState};
 use ssh_term_proto::agent_history::{
-    self, BillingMode, ContextBreakdown, ContextCategoryKind, LocalUsageSummary, QuotaWindow,
-    SessionMeta, SubscriptionQuota,
+    self, AccountSource, AgentAccountInfo, AgentEffortInfo, BillingMode, ContextBreakdown,
+    ContextCategoryKind, LocalUsageSummary, QuotaWindow, SessionMeta, SubscriptionQuota,
 };
 use ssh_term_proto::agent_resume::{self, AgentSessionRef};
+use ssh_term_proto::hooks;
 use ssh_term_proto::i18n::{t, tf};
 use ssh_term_proto::layout::{Dir, Node};
 use ssh_term_proto::policy_server::Answer;
@@ -101,6 +102,10 @@ pub(crate) struct QuotaPopover {
     pub pos: Point<Pixels>,
     pub agent: String,
     pub model: Option<String>,
+    pub model_raw: Option<String>,
+    pub account: Option<AgentAccountInfo>,
+    pub effort: Option<AgentEffortInfo>,
+    pub effort_loading: bool,
     pub quota: Option<SubscriptionQuota>,
     pub resets_hint: Option<String>,
     pub local_usage: Option<LocalUsageSummary>,
@@ -115,6 +120,8 @@ pub(crate) struct ModelPopover {
     pub state: Option<AgentState>,
     pub model_short: String,
     pub model_raw: Option<String>,
+    pub effort: Option<AgentEffortInfo>,
+    pub effort_loading: bool,
     pub window_tokens: Option<u64>,
     pub working_secs: Option<u64>,
     pub speed_tps: Option<f32>,
@@ -308,6 +315,12 @@ pub(crate) struct AgentHub {
     pub live_quota: HashMap<String, SubscriptionQuota>,
     pub live_quota_at: HashMap<String, std::time::Instant>,
     pub live_quota_fetching: HashSet<String>,
+    pub live_account: HashMap<String, AgentAccountInfo>,
+    pub live_account_at: HashMap<String, std::time::Instant>,
+    pub live_account_fetching: HashSet<String>,
+    pub effort_caps: HashMap<String, AgentEffortInfo>,
+    pub effort_fetching: HashSet<String>,
+    pub effort_pending: Option<(String, String, std::time::Instant)>,
     pub last_auto_scan: Option<std::time::Instant>,
     pub follow_up_scan_scheduled: bool,
     pub active_file_stamps: HashMap<PathBuf, (i64, u64)>,
@@ -402,6 +415,12 @@ impl Default for AgentHub {
             live_quota: HashMap::new(),
             live_quota_at: HashMap::new(),
             live_quota_fetching: HashSet::new(),
+            live_account: HashMap::new(),
+            live_account_at: HashMap::new(),
+            live_account_fetching: HashSet::new(),
+            effort_caps: HashMap::new(),
+            effort_fetching: HashSet::new(),
+            effort_pending: None,
             last_auto_scan: None,
             follow_up_scan_scheduled: false,
             active_file_stamps: HashMap::new(),
@@ -838,6 +857,52 @@ fn default_model_for_agent(aid: &str) -> Option<String> {
 /// so switching models via `/model` reflects immediately before the next transcript turn lands.
 /// When a narrow terminal truncates the effort suffix (e.g. `Gemini 4 Hydrogen · hi`), enriches
 /// it from the agent's settings or bound transcript metadata when the base model matches.
+fn maybe_inject_agy_settings(agent_id: &str, cmd: String) -> String {
+    if agent::normalize_id(agent_id) != "agy" {
+        return cmd;
+    }
+    let Some(cli) = hooks::shellax_cli_binary_path() else {
+        return cmd;
+    };
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    if home.as_os_str().is_empty() {
+        return cmd;
+    }
+    let Some(settings_path) =
+        hooks::ensure_agy_session_settings_file(&data_dir(), &home, &cli)
+    else {
+        return cmd;
+    };
+    agent::inject_agy_session_settings(&cmd, &settings_path)
+}
+
+fn format_effort_short_label(level: &str) -> String {
+    match level {
+        "low" => "Low".into(),
+        "medium" => "Med".into(),
+        "high" => "High".into(),
+        "xhigh" => "XHigh".into(),
+        "max" => "Max".into(),
+        other => other.to_string(),
+    }
+}
+
+fn agy_screen_in_vim_non_insert(screen_txt: &str) -> bool {
+    screen_txt
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(4)
+        .any(|line| {
+            line.split_whitespace().any(|tok| {
+                let clean = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                matches!(clean, "NORMAL" | "VISUAL")
+            })
+        })
+}
+
 fn resolve_live_model(
     bound_meta: Option<&SessionMeta>,
     screen_model: Option<&str>,
@@ -2094,6 +2159,396 @@ impl Root {
         .detach();
     }
 
+    fn effort_cache_key(aid: &str, model_raw: Option<&str>) -> Option<String> {
+        let m = model_raw.map(str::trim).filter(|s| !s.is_empty())?;
+        let base = agent::model_base_key(m);
+        let key = if base.is_empty() {
+            m.to_ascii_lowercase()
+        } else {
+            base
+        };
+        Some(format!("{aid}:{key}"))
+    }
+
+    fn resolve_account_sync(
+        &self,
+        aid: &str,
+        v: &TermView,
+        bound_meta: Option<&SessionMeta>,
+    ) -> Option<AgentAccountInfo> {
+        match aid {
+            "agy" => agent_history::load_antigravity_account(&data_dir()).or_else(|| {
+                v.last_screen_account.as_ref().map(|lbl| AgentAccountInfo {
+                    label: lbl.clone(),
+                    plan_tier: None,
+                    source: AccountSource::Screen,
+                })
+            }),
+            "claude" => agent_history::load_claude_account_from_config()
+                .or_else(|| self.agent_hub.live_account.get("claude").cloned()),
+            "codex" => {
+                let mut acct = self.agent_hub.live_account.get("codex").cloned();
+                let plan = bound_meta
+                    .and_then(|m| m.quota.as_ref())
+                    .and_then(|q| q.plan.clone());
+                if let Some(ref mut a) = acct {
+                    if a.plan_tier.is_none() {
+                        a.plan_tier = plan;
+                    }
+                } else if let Some(p) = plan {
+                    acct = Some(AgentAccountInfo {
+                        label: "ChatGPT".into(),
+                        plan_tier: Some(p),
+                        source: AccountSource::Config,
+                    });
+                }
+                acct
+            }
+            _ => None,
+        }
+    }
+
+    fn maybe_refresh_account(&mut self, aid: &str, force: bool, cx: &mut Context<Self>) {
+        if aid != "claude" && aid != "codex" {
+            return;
+        }
+        if aid == "claude" && agent_history::load_claude_account_from_config().is_some() && !force {
+            return;
+        }
+        if self.agent_hub.live_account_fetching.contains(aid) {
+            return;
+        }
+        if !force {
+            if let Some(at) = self.agent_hub.live_account_at.get(aid) {
+                if at.elapsed() < Duration::from_secs(300) {
+                    return;
+                }
+            }
+        }
+        let aid_owned = aid.to_string();
+        self.agent_hub.live_account_fetching.insert(aid_owned.clone());
+        self.agent_hub
+            .live_account_at
+            .insert(aid_owned.clone(), std::time::Instant::now());
+        cx.spawn(async move |this, cx| {
+            let aid_bg = aid_owned.clone();
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    match aid_bg.as_str() {
+                        "claude" => agent_history::fetch_claude_account_cli(),
+                        "codex" => agent_history::fetch_codex_account_cli(),
+                        _ => None,
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.agent_hub.live_account_fetching.remove(&aid_owned);
+                if let Some(acct) = fetched {
+                    r.agent_hub.live_account.insert(aid_owned.clone(), acct.clone());
+                    if let Some(ref mut qp) = r.agent_hub.quota_popover {
+                        if qp.agent == aid_owned {
+                            qp.account = Some(acct);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn active_pending_effort(&self, aid: &str) -> Option<String> {
+        self.agent_hub
+            .effort_pending
+            .as_ref()
+            .filter(|(a, _, at)| a == aid && at.elapsed() < Duration::from_secs(3))
+            .map(|(_, lvl, _)| lvl.clone())
+    }
+
+    fn resolve_effort_info(
+        &self,
+        aid: &str,
+        model_raw: Option<&str>,
+    ) -> Option<AgentEffortInfo> {
+        let pending = self.active_pending_effort(aid);
+        match aid {
+            "agy" => {
+                let is_orchestrator = model_raw
+                    .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"));
+                if is_orchestrator {
+                    return Some(AgentEffortInfo {
+                        adjustable: false,
+                        current: None,
+                        available: Vec::new(),
+                        readonly_reason: None,
+                    });
+                }
+                let key = Self::effort_cache_key(aid, model_raw)?;
+                let mut info = self.agent_hub.effort_caps.get(&key)?.clone();
+                if info.adjustable {
+                    let tel_eff = agent_history::load_agy_telemetry_cache(&data_dir()).and_then(
+                        |tel| {
+                            let tel_model = tel.model_display.as_deref().or(tel.model_id.as_deref());
+                            let same = match (model_raw, tel_model) {
+                                (Some(m), Some(tm)) => agent::same_model_base(m, tm),
+                                _ => true,
+                            };
+                            same.then_some(tel.effort).flatten()
+                        },
+                    );
+                    let resolved_cur = pending
+                        .or(tel_eff)
+                        .or_else(|| model_raw.and_then(agent_history::extract_effort_from_model))
+                        .or(info.current);
+                    info.current = resolved_cur;
+                }
+                Some(info)
+            }
+            "claude" => {
+                let mut info = agent_history::infer_claude_effort_info(
+                    model_raw,
+                    agent_history::load_claude_settings_effort().as_deref(),
+                );
+                if info.adjustable {
+                    if let Some(p) = pending {
+                        info.current = Some(p);
+                    }
+                }
+                Some(info)
+            }
+            "codex" => Some(agent_history::infer_codex_effort_info(
+                model_raw,
+                agent_history::load_codex_config_effort().as_deref(),
+            )),
+            _ => None,
+        }
+    }
+
+    fn maybe_refresh_effort(
+        &mut self,
+        aid: &str,
+        model_raw: Option<String>,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if aid != "agy" {
+            return;
+        }
+        let Some(key) = Self::effort_cache_key(aid, model_raw.as_deref()) else {
+            return;
+        };
+        if !force && self.agent_hub.effort_caps.contains_key(&key) {
+            return;
+        }
+        if model_raw
+            .as_deref()
+            .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"))
+        {
+            return;
+        }
+        if self.agent_hub.effort_fetching.contains(&key) {
+            return;
+        }
+        self.agent_hub.effort_fetching.insert(key.clone());
+        if let Some(ref mut qp) = self.agent_hub.quota_popover {
+            if qp.agent == aid && qp.effort.is_none() {
+                qp.effort_loading = true;
+            }
+        }
+        if let Some(ref mut mp) = self.agent_hub.model_popover {
+            if mp.agent == aid && mp.effort.is_none() {
+                mp.effort_loading = true;
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            let m_bg = model_raw.clone();
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { agent_history::fetch_antigravity_effort(m_bg.as_deref()) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.agent_hub.effort_fetching.remove(&key);
+                if let Some(info) = fetched {
+                    r.agent_hub.effort_caps.insert(key.clone(), info.clone());
+                }
+                if let Some(m) = r
+                    .agent_hub
+                    .quota_popover
+                    .as_ref()
+                    .filter(|qp| qp.agent == "agy")
+                    .map(|qp| qp.model_raw.clone())
+                {
+                    let eff = r.resolve_effort_info("agy", m.as_deref());
+                    if let Some(ref mut qp) = r.agent_hub.quota_popover {
+                        qp.effort = eff;
+                        qp.effort_loading = false;
+                    }
+                }
+                if let Some(m) = r
+                    .agent_hub
+                    .model_popover
+                    .as_ref()
+                    .filter(|mp| mp.agent == "agy")
+                    .map(|mp| mp.model_raw.clone())
+                {
+                    let eff = r.resolve_effort_info("agy", m.as_deref());
+                    if let Some(ref mut mp) = r.agent_hub.model_popover {
+                        mp.effort = eff;
+                        mp.effort_loading = false;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn effort_switch_block_reason(&self, aid: &str, cx: &App) -> Option<&'static str> {
+        if aid != "agy" && aid != "claude" {
+            return Some("ag.effort_codex_readonly");
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return Some("ag.effort_need_idle");
+        };
+        let v = tab.focused.read(cx);
+        let pane_aid = v
+            .resolved_agent_id()
+            .map(|a| agent::normalize_id(&a));
+        if pane_aid.as_deref() != Some(aid) {
+            return Some("ag.effort_need_idle");
+        }
+        let state = v.agent_label().map(|(_, st)| st);
+        if state != Some(AgentState::Idle) {
+            return Some("ag.effort_need_idle");
+        }
+        let Some(ref sess) = v.session else {
+            return Some("ag.effort_need_idle");
+        };
+        if !sess.is_agent_prompt_empty() {
+            return Some("ag.effort_need_empty_input");
+        }
+        if aid == "agy"
+            && agent_history::load_antigravity_editor_mode().as_deref() == Some("vim")
+            && agy_screen_in_vim_non_insert(&sess.screen_text())
+        {
+            return Some("ag.effort_need_insert_mode");
+        }
+        None
+    }
+
+    fn sync_open_popovers_after_effort(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let pane = tab.focused.clone();
+        let screen_txt = pane
+            .read(cx)
+            .session
+            .as_ref()
+            .map(|s| s.screen_text())
+            .unwrap_or_default();
+        if let Some(screen_m) = agent::screen_model_name(&screen_txt) {
+            pane.update(cx, |v, _| {
+                v.last_screen_model = Some(screen_m);
+            });
+        }
+        let v = pane.read(cx);
+        let sid = v.agent_session_id.clone();
+        let bound_meta = sid
+            .as_deref()
+            .and_then(|id| self.agent_hub.sessions.iter().find(|m| m.id == id))
+            .cloned();
+        let aid = bound_meta
+            .as_ref()
+            .map(|m| m.agent.clone())
+            .or_else(|| v.resolved_agent_id().map(|a| agent::normalize_id(&a)))
+            .unwrap_or_else(|| "agy".into());
+        let model_raw = resolve_pane_model_raw(Some(&aid), bound_meta.as_ref(), v, &screen_txt);
+        let model = model_raw.as_deref().map(agent_history::format_model_short);
+        let effort = self.resolve_effort_info(&aid, model_raw.as_deref());
+        if let Some(ref mut qp) = self.agent_hub.quota_popover {
+            if qp.agent == aid {
+                qp.model = model;
+                qp.model_raw = model_raw.clone();
+                qp.effort = effort.clone();
+            }
+        }
+        if let Some(ref mut mp) = self.agent_hub.model_popover {
+            if mp.agent == aid {
+                mp.model_raw = model_raw;
+                mp.effort = effort;
+            }
+        }
+        cx.notify();
+    }
+
+    fn switch_active_agent_effort(&mut self, aid: &str, level: &str, cx: &mut Context<Self>) {
+        let Some(norm_lvl) = agent_history::normalize_effort_level(level) else {
+            return;
+        };
+        if let Some(reason_key) = self.effort_switch_block_reason(aid, cx) {
+            self.toast_kind(ToastKind::Warn, t(reason_key), cx);
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        {
+            let v = tab.focused.read(cx);
+            let Some(ref sess) = v.session else {
+                return;
+            };
+            sess.write(format!("/effort {norm_lvl}\r").into_bytes());
+        }
+        self.agent_hub.effort_pending =
+            Some((aid.to_string(), norm_lvl.clone(), std::time::Instant::now()));
+        if let Some(ref mut qp) = self.agent_hub.quota_popover {
+            if qp.agent == aid {
+                if let Some(ref mut eff) = qp.effort {
+                    eff.current = Some(norm_lvl.clone());
+                }
+            }
+        }
+        if let Some(ref mut mp) = self.agent_hub.model_popover {
+            if mp.agent == aid {
+                if let Some(ref mut eff) = mp.effort {
+                    eff.current = Some(norm_lvl.clone());
+                }
+            }
+        }
+        cx.notify();
+
+        let aid_owned = aid.to_string();
+        cx.spawn(async move |this, cx| {
+            for delay_ms in [250_u64, 650_u64] {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay_ms))
+                    .await;
+                let keep_going = this
+                    .update(cx, |r, cx| {
+                        r.sync_open_popovers_after_effort(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |r, cx| {
+                if r.agent_hub
+                    .effort_pending
+                    .as_ref()
+                    .is_some_and(|(a, _, _)| a == &aid_owned)
+                {
+                    r.agent_hub.effort_pending = None;
+                    r.sync_open_popovers_after_effort(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn toggle_quota_popover_from_bar(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         if self.agent_hub.quota_popover.is_some() {
             self.agent_hub.quota_popover = None;
@@ -2155,6 +2610,9 @@ impl Root {
         };
         let cached_local = self.agent_hub.local_usage.get(&aid).cloned();
         let need_fetch = matches!(aid.as_str(), "agy" | "claude" | "codex");
+        let account = self.resolve_account_sync(&aid, v, bound_meta.as_ref());
+        let effort = self.resolve_effort_info(&aid, model_raw.as_deref());
+        let effort_loading = aid == "agy" && effort.is_none() && model_raw.is_some();
 
         self.agent_hub.menu = None;
         self.agent_hub.agent_menu = false;
@@ -2166,6 +2624,10 @@ impl Root {
             pos: gpui::point(pos.x, pos.y - px(12.)),
             agent: aid.clone(),
             model,
+            model_raw: model_raw.clone(),
+            account,
+            effort,
+            effort_loading,
             quota: quota.clone(),
             resets_hint,
             local_usage: cached_local.clone(),
@@ -2175,6 +2637,9 @@ impl Root {
 
         if aid == "agy" {
             self.maybe_refresh_live_quota(quota.is_none(), cx);
+            self.maybe_refresh_effort(&aid, model_raw, false, cx);
+        } else {
+            self.maybe_refresh_account(&aid, false, cx);
         }
         if need_fetch {
             let now_secs = std::time::SystemTime::now()
@@ -2242,6 +2707,9 @@ impl Root {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| agent::display_name(&aid).to_string());
 
+        let effort = self.resolve_effort_info(&aid, model_raw.as_deref());
+        let effort_loading = aid == "agy" && effort.is_none() && model_raw.is_some();
+
         Some(ModelPopover {
             pos,
             agent: aid,
@@ -2249,6 +2717,8 @@ impl Root {
             state,
             model_short,
             model_raw,
+            effort,
+            effort_loading,
             window_tokens: ctx_info.and_then(|c| c.window_tokens),
             working_secs: working.then(|| v.agent_state_since.elapsed().as_secs()),
             speed_tps: bound_meta.and_then(|m| m.speed_tps()),
@@ -2266,6 +2736,8 @@ impl Root {
         let Some(pop) = self.build_model_popover(gpui::point(pos.x, pos.y - px(12.)), cx) else {
             return;
         };
+        let aid_pop = pop.agent.clone();
+        let model_raw_pop = pop.model_raw.clone();
 
         self.agent_hub.menu = None;
         self.agent_hub.agent_menu = false;
@@ -2275,6 +2747,10 @@ impl Root {
         self.agent_hub.tasks_popover = None;
         self.agent_hub.model_popover = Some(pop);
         cx.notify();
+
+        if aid_pop == "agy" {
+            self.maybe_refresh_effort(&aid_pop, model_raw_pop, false, cx);
+        }
     }
 
     fn toggle_git_popover_from_bar(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
@@ -3013,6 +3489,7 @@ impl Root {
                             }
                             if followed_chain {
                                 v.last_screen_model = None;
+                                v.last_screen_account = None;
                             }
                         });
                         if followed_chain {
@@ -3189,6 +3666,7 @@ impl Root {
                 v.agent_cleared_sids.insert(old_sid);
                 v.agent_session_id = Some(new_sid);
                 v.last_screen_model = None;
+                v.last_screen_account = None;
                 if let Some(tp) = matched_path {
                     v.agent_transcript_path = Some(tp);
                 }
@@ -3251,6 +3729,7 @@ impl Root {
             pane.update(cx, |v, _| {
                 v.agent_session_id = Some(pending.session_id.clone());
                 v.last_screen_model = None;
+                v.last_screen_account = None;
                 if let Some(tp) = transcript {
                     v.agent_transcript_path = Some(tp);
                 }
@@ -3321,6 +3800,7 @@ impl Root {
                     if needs_relaunch {
                         if let Some(cmd_line) =
                             agent_resume::build_validated_resume_line(&meta.agent, &meta.id)
+                                .map(|c| maybe_inject_agy_settings(&meta.agent, c))
                         {
                             let tp = meta.path.display().to_string();
                             let agent_name = meta.agent.clone();
@@ -3345,7 +3825,9 @@ impl Root {
         let Some(plan) = agent_resume::plan(&meta.agent, &sref) else {
             return;
         };
-        let Some(cmd_line) = agent_resume::shell_line(&plan.argv) else {
+        let Some(cmd_line) = agent_resume::shell_line(&plan.argv)
+            .map(|c| maybe_inject_agy_settings(&meta.agent, c))
+        else {
             return;
         };
 
@@ -3506,7 +3988,9 @@ impl Root {
         let Some(plan) = agent_resume::plan(&meta.agent, &sref) else {
             return;
         };
-        let Some(cmd_line) = agent_resume::shell_line(&plan.argv) else {
+        let Some(cmd_line) = agent_resume::shell_line(&plan.argv)
+            .map(|c| maybe_inject_agy_settings(&meta.agent, c))
+        else {
             return;
         };
 
@@ -3570,6 +4054,7 @@ impl Root {
             remember_recent_project(d);
         }
         let (launch_cmd, pre_sid) = agent::prepare_fresh_launch(agent_id, cmd);
+        let launch_cmd = maybe_inject_agy_settings(agent_id, launch_cmd);
         let pane = self.open_pane_with(
             Spec::Local,
             PaneInit {
@@ -3805,6 +4290,7 @@ impl Root {
                 .map(|(_, _, c)| c.clone())
                 .unwrap_or_else(|| agent::default_cli_command(aid).to_string());
             let (cmd, pre_sid) = agent::prepare_fresh_launch(aid, &raw_cmd);
+            let cmd = maybe_inject_agy_settings(aid, cmd);
 
             let (pane_cwd, wt_opt, br_opt) = if use_wt {
                 if let Some(ref repo) = repo_top {
@@ -7265,6 +7751,7 @@ fn render_running_row_el(
         };
 
         let count_str = pop.tasks.len().to_string();
+
         let card = div()
             .id("ag-tasks-pop-card")
             .w(px(card_w))
@@ -7728,6 +8215,18 @@ fn render_running_row_el(
 
         let glyph: AnyElement = crate::file_icon::agent_color_icon(&pop.agent, ui::IC_SM);
 
+        let effort_row = {
+            let eff_block = self.effort_switch_block_reason(&pop.agent, cx);
+            self.render_effort_row(
+                "ag-model-effort",
+                &pop.agent,
+                pop.effort.as_ref(),
+                pop.effort_loading,
+                eff_block,
+                cx,
+            )
+        };
+
         let card = div()
             .id("ag-model-pop-card")
             .w(px(card_w))
@@ -7928,6 +8427,16 @@ fn render_running_row_el(
                         ))
                     }),
             )
+            .when_some(effort_row, |d, row| {
+                d.child(
+                    div()
+                        .w_full()
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(crate::theme::divider())
+                        .child(row),
+                )
+            })
             .child(
                 div()
                     .w_full()
@@ -8017,9 +8526,141 @@ fn render_running_row_el(
             .into_any_element()
     }
 
+    fn render_effort_row(
+        &self,
+        base_id: &'static str,
+        aid: &str,
+        effort: Option<&AgentEffortInfo>,
+        loading: bool,
+        block_reason: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let th = cur();
+        let right: AnyElement = if let Some(info) = effort {
+            if info.adjustable && !info.available.is_empty() {
+                let opts: Vec<(String, String)> = info
+                    .available
+                    .iter()
+                    .map(|lvl| (lvl.clone(), format_effort_short_label(lvl)))
+                    .collect();
+                let selected = info.current.as_deref().unwrap_or("");
+                let root_weak = cx.entity().downgrade();
+                let aid_owned = aid.to_string();
+                let disabled = block_reason.is_some();
+                let seg = ui::segmented_disabled(
+                    base_id,
+                    &opts,
+                    selected,
+                    disabled,
+                    move |val, _w, cx| {
+                        let aid_click = aid_owned.clone();
+                        let _ = root_weak.update(cx, |this, cx| {
+                            this.switch_active_agent_effort(&aid_click, &val, cx);
+                        });
+                    },
+                );
+                let mut wrap = div().id((base_id, 999usize)).flex_shrink_0().child(seg);
+                if let Some(reason_key) = block_reason {
+                    wrap = wrap.tooltip(ui::tip(t(reason_key)));
+                }
+                wrap.into_any_element()
+            } else {
+                let txt = if info.readonly_reason.as_deref() == Some("codex_tui") {
+                    match info.current.as_deref() {
+                        Some(cur_lvl) => format!(
+                            "{} · {}",
+                            format_effort_short_label(cur_lvl),
+                            t("ag.effort_codex_readonly")
+                        ),
+                        None => t("ag.effort_codex_readonly").to_string(),
+                    }
+                } else {
+                    t("ag.effort_not_adjustable").to_string()
+                };
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(ui::R_SM))
+                    .bg(crate::theme::sub_bg())
+                    .border_1()
+                    .border_color(crate::theme::divider())
+                    .text_size(px(ui::fs_caption()))
+                    .text_color(c(th.overlay1))
+                    .child(txt)
+                    .into_any_element()
+            }
+        } else if loading {
+            div()
+                .text_size(px(ui::fs_caption()))
+                .text_color(c(th.overlay0))
+                .child(t("ui.loading"))
+                .into_any_element()
+        } else {
+            return None;
+        };
+
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(ui::SP_2))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(ui::fs_caption()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(th.overlay1))
+                        .child(icon(IconName::SlidersHorizontal, ui::IC_XS, c(th.overlay0)))
+                        .child(t("ag.effort_label")),
+                )
+                .child(right)
+                .into_any_element(),
+        )
+    }
+
     fn render_quota_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let th = cur();
-        let pop = self.agent_hub.quota_popover.clone().unwrap();
+        let mut pop = self.agent_hub.quota_popover.clone().unwrap();
+        if let Some(tab) = self.tabs.get(self.active) {
+            let v = tab.focused.read(cx);
+            let sid = v.agent_session_id.clone();
+            let bound_meta = sid
+                .as_deref()
+                .and_then(|id| self.agent_hub.sessions.iter().find(|m| m.id == id));
+            let pane_aid = bound_meta
+                .map(|m| m.agent.as_str())
+                .or_else(|| v.resolved_agent_id().map(|_| ""))
+                .and_then(|s| if s.is_empty() { None } else { Some(s) });
+            let resolved_aid = pane_aid
+                .map(agent::normalize_id)
+                .or_else(|| v.resolved_agent_id().map(|a| agent::normalize_id(&a)));
+            if resolved_aid.as_deref() == Some(pop.agent.as_str()) {
+                let screen_txt = v
+                    .session
+                    .as_ref()
+                    .map(|s| s.screen_text())
+                    .unwrap_or_default();
+                let model_raw =
+                    resolve_pane_model_raw(Some(&pop.agent), bound_meta, v, &screen_txt);
+                if model_raw.is_some() {
+                    pop.model = model_raw.as_deref().map(agent_history::format_model_short);
+                    pop.model_raw = model_raw;
+                }
+                if let Some(acct) = self.resolve_account_sync(&pop.agent, v, bound_meta) {
+                    pop.account = Some(acct);
+                }
+                if let Some(eff) = self.resolve_effort_info(&pop.agent, pop.model_raw.as_deref()) {
+                    pop.effort = Some(eff);
+                    pop.effort_loading = false;
+                }
+            }
+        }
         let ui_scale = (crate::theme::ui_size() / 13.0).clamp(1.0, 1.35);
         let card_w = (360.0 * ui_scale).min(ui::POPOVER_MAX_W);
         let bar_w = card_w - 28.0;
@@ -8027,6 +8668,22 @@ fn render_running_row_el(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let show_agy_setup = pop.agent == "agy"
+            && pop.account.is_none()
+            && !home.as_os_str().is_empty()
+            && !hooks::agy_telemetry_installed(&home);
+        let eff_block = self.effort_switch_block_reason(&pop.agent, cx);
+        let effort_row = self.render_effort_row(
+            "ag-quota-effort",
+            &pop.agent,
+            pop.effort.as_ref(),
+            pop.effort_loading,
+            eff_block,
+            cx,
+        );
 
         let badge_lbl = match pop.quota.as_ref().and_then(|q| q.plan.as_deref()) {
             Some(plan) => format!("{} · {plan}", agent::display_name(&pop.agent)),
@@ -8276,8 +8933,18 @@ fn render_running_row_el(
                                                 ui::IconBtn::Sm,
                                                 t("ag.quota_refresh"),
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.maybe_refresh_live_quota(true, cx);
+                                            .on_click(cx.listener({
+                                                let ref_aid = pop.agent.clone();
+                                                let ref_model = pop.model_raw.clone();
+                                                move |this, _, _, cx| {
+                                                    this.maybe_refresh_live_quota(true, cx);
+                                                    this.maybe_refresh_effort(
+                                                        &ref_aid,
+                                                        ref_model.clone(),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }
                                             })),
                                         )
                                     })
@@ -8295,6 +8962,80 @@ fn render_running_row_el(
                                     ),
                             ),
                     )
+                    .when_some(pop.account.clone(), |d, acct| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(icon(IconName::KeyRound, ui::IC_XS, c(th.overlay0)))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .text_size(px(ui::fs_caption()))
+                                        .text_color(c(th.subtext))
+                                        .child(acct.label),
+                                )
+                                .when_some(acct.plan_tier, |el, tier| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(ui::R_SM))
+                                            .bg(c(th.accent).opacity(0.14))
+                                            .text_size(px(ui::fs_caption()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(th.accent))
+                                            .child(tier),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(show_agy_setup, |d| {
+                        let h_setup = home.clone();
+                        d.child(
+                            div()
+                                .id("ag-quota-agy-setup")
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .cursor_pointer()
+                                .text_size(px(ui::fs_caption()))
+                                .text_color(c(th.accent))
+                                .hover(|s| s.text_color(c(th.text)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let cli = hooks::shellax_cli_binary_path()
+                                        .unwrap_or_else(|| "shellax-cli".into());
+                                    match hooks::install_agy_telemetry(&h_setup, &cli, false, false) {
+                                        Ok(_) => {
+                                            this.toast_kind(
+                                                ToastKind::Success,
+                                                t("ag.account_setup_done"),
+                                                cx,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            this.toast_kind(
+                                                ToastKind::Error,
+                                                tf("ag.account_setup_failed", &[("e", &e)]),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(icon(IconName::KeyRound, ui::IC_XS, c(th.accent)))
+                                .child(t("ag.account_setup_hint")),
+                        )
+                    })
                     .when_some(pop.model.clone(), |d, m| {
                         d.child(
                             div()
@@ -8304,6 +9045,9 @@ fn render_running_row_el(
                                 .text_color(c(th.overlay1))
                                 .child(tf("ag.model_tip", &[("m", &m)])),
                         )
+                    })
+                    .when_some(effort_row, |d, row| {
+                        d.child(div().w_full().pt(px(4.)).child(row))
                     }),
             )
             .when(!quota_rows.is_empty(), |d| {
