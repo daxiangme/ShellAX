@@ -6,6 +6,23 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.6.0
+
+### 新增与优化
+
+- **P2P 远程互联与自建 Docker 中继服务端**：新增去中心化设备互联体系与 `shellax-server` 自建中继服务端（支持多架构 Docker 镜像与一键部署说明），打通跨网段设备的安全终端、SFTP 文件访问与远程 Agent 协同；支持 `shellax://` 连接串导入、TLS 证书 SPKI 指纹固定、设备信任（TOFU）与密码鉴权。
+- **远程互联代理与中继配置管理**：为信令与 443 中继连接新增直连、系统代理与手动 HTTP/SOCKS5 代理模式，自动过滤 Clash Fake-IP 与虚拟网卡干扰，并在「远程」页支持随时修改中继服务配置与重新导入连接串。
+
+### 问题修复
+
+- **终端向上滚动误触发翻看历史命令**：为持久化 SSH `tmux` 会话默认启用会话级鼠标滚动支持，补齐遗留 DEC 备用屏幕私有模式（`47` / `1047` / `1048`）退出处理，在 SSH 断线自动重连时安全复位残留的备用屏幕与输入模式，并修正按住 `Shift` 或关闭鼠标上报时的滚轮回退逻辑，避免查看 `kubectl` 等长输出向上滚动时变成翻看历史命令 `#7`。
+
+### English
+
+- **P2P Remote Connect & self-hosted Docker relay server**: Introduced peer-to-peer remote device connectivity and the self-hosted `shellax-server` signaling/encrypted relay server (with multi-arch Docker image and deployment guide) for cross-network terminal, SFTP, and remote Agent workflows, featuring `shellax://` URI import, TLS SPKI certificate pinning, TOFU device trust, and password authentication.
+- **Remote proxy support & relay server configuration**: Added Direct, System, and manual HTTP/SOCKS5 proxy modes for signaling and 443 relay traffic, filtered Clash Fake-IP and virtual NIC addresses during discovery, and added in-place relay configuration editing and URI re-import in the Remote Hub.
+- **Fixed scrolling up in terminal cycling command history**: Enabled session-scoped mouse scrolling in persistent SSH `tmux` sessions, added handling for legacy DEC alternate-screen private modes (`47` / `1047` / `1048`), reset stale alternate-screen and input modes on SSH auto-reconnect while preserving primary scrollback, and fixed scroll-wheel fallback when holding `Shift` or with mouse reporting disabled so scrolling up through long `kubectl` YAML output no longer sends Up Arrow history keys `#7`.
+
 ## 1.5.10
 
 ### 问题修复
