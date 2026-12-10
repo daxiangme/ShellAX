@@ -14,7 +14,9 @@ use gpui_component::input::InputState;
 use rand::RngCore;
 use shellax_host::agent_rpc::{
     rpc_client_from_bi, AgentRpcClient, DefaultWorkbenchProvider, HostWorkbenchProvider,
-    RemoteCapabilitiesReply, RemoteHistoryEntry, ResumeAgentParams,
+    RemoteCapabilitiesReply, RemoteDbSummary, RemoteDockerSummary, RemoteGroupSummary,
+    RemoteHistoryEntry, RemoteHostSummary, RemotePlaceSummary, RemoteRedisSummary,
+    RemoteWorkspaceSnapshot, ResumeAgentParams,
 };
 use shellax_host::guard::ActiveGuest;
 use shellax_host::session_mgr::SessionMeta;
@@ -62,6 +64,7 @@ pub struct RemoteSessionCtx {
     pub history_sessions: Vec<RemoteHistoryEntry>,
     pub pending_approvals: Vec<ApprovalPush>,
     pub capabilities: Option<RemoteCapabilitiesReply>,
+    pub workspace: RemoteWorkspaceSnapshot,
 }
 
 impl RemoteSessionCtx {
@@ -81,6 +84,12 @@ impl RemoteSessionCtx {
 
     pub fn ssh_target(&self) -> SshTarget {
         self.ssh_target_for_session(None)
+    }
+
+    pub fn ssh_target_for_shell(&self, shell: Option<String>) -> SshTarget {
+        let mut t = self.ssh_target();
+        t.shell = shell;
+        t
     }
 
     pub fn ssh_target_for_session(&self, p2p_session_id: Option<String>) -> SshTarget {
@@ -156,6 +165,7 @@ pub enum RemoteUiEvent {
         pending_approvals: Vec<ApprovalPush>,
         rtt_ms: Option<u32>,
         path_kind: String,
+        workspace: Option<RemoteWorkspaceSnapshot>,
     },
     RemoteAgentLaunched {
         peer_id: String,
@@ -304,6 +314,107 @@ impl HostWorkbenchProvider for ShellaxWorkbenchProvider {
 
     fn resolve_approval(&self, approval_id: u64, decision: ApprovalDecisionWire) -> Result<()> {
         self.fallback.resolve_approval(approval_id, decision)
+    }
+
+    fn allowed_dirs(&self) -> Vec<String> {
+        crate::config::get().remote.allowed_dirs.clone()
+    }
+
+    fn workspace_snapshot(&self) -> Result<RemoteWorkspaceSnapshot> {
+        Ok(build_workspace_snapshot(&crate::config::get()))
+    }
+}
+
+pub fn build_workspace_snapshot(s: &config::Settings) -> RemoteWorkspaceSnapshot {
+    RemoteWorkspaceSnapshot {
+        hosts: s
+            .hosts
+            .iter()
+            .map(|h| RemoteHostSummary {
+                name: h.name.clone(),
+                host: h.host.clone(),
+                port: h.port.unwrap_or(22),
+                user: h.user.clone().unwrap_or_default(),
+                group: h.group.clone(),
+                os: h.os.map(|o| format!("{o:?}").to_ascii_lowercase()),
+                tags: h.tags.clone(),
+                icon: h.icon.clone(),
+                icon_color: h.icon_color.clone(),
+            })
+            .collect(),
+        groups: s
+            .groups
+            .iter()
+            .map(|g| RemoteGroupSummary {
+                path: g.path.clone(),
+                icon: g.icon.clone(),
+                icon_color: g.icon_color.clone(),
+            })
+            .collect(),
+        places: s
+            .places
+            .iter()
+            .map(|p| RemotePlaceSummary {
+                name: p.name.clone(),
+                path: p.path.clone(),
+                host: p.host.clone(),
+                group: p.group.clone(),
+                icon: p.icon.clone(),
+                icon_color: p.icon_color.clone(),
+            })
+            .collect(),
+        db: s
+            .db
+            .iter()
+            .map(|d| RemoteDbSummary {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                kind: d.kind.id().to_string(),
+                host: d.host.clone(),
+                port: d.effective_port(),
+                database: d.database.clone(),
+                user: d.user.clone(),
+                file_path: d.file.clone(),
+                ssh_via: d.ssh_via.clone(),
+                group: d.group.clone(),
+                tags: d.tags.clone(),
+            })
+            .collect(),
+        redis: s
+            .redis
+            .iter()
+            .map(|r| RemoteRedisSummary {
+                id: r.id.clone(),
+                name: r.name.clone(),
+                host: r.host.clone(),
+                port: r.effective_port(),
+                db: r.db,
+                mode: if r.mode.is_empty() {
+                    "standalone".into()
+                } else {
+                    r.mode.clone()
+                },
+                ssh_via: r.ssh_via.clone(),
+                group: r.group.clone(),
+                tags: r.tags.clone(),
+            })
+            .collect(),
+        docker: s
+            .docker
+            .iter()
+            .map(|d| RemoteDockerSummary {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                socket: if d.socket.is_empty() {
+                    "/var/run/docker.sock".into()
+                } else {
+                    d.socket.clone()
+                },
+                ssh_host: d.ssh_host.clone(),
+                group: d.group.clone(),
+                tags: d.tags.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -651,6 +762,7 @@ impl RemoteRuntime {
             let mut running_agents = Vec::new();
             let mut history_sessions = Vec::new();
             let mut pending_approvals = Vec::new();
+            let mut workspace = RemoteWorkspaceSnapshot::default();
             if let Ok(rpc_stream) = conn.open_stream(StreamKind::AgentRpc, "{}").await {
                 let rpc = rpc_client_from_bi(rpc_stream);
                 capabilities = rpc.capabilities().await.ok();
@@ -663,6 +775,7 @@ impl RemoteRuntime {
                 if let Ok(ap) = rpc.pending_approvals().await {
                     pending_approvals = ap;
                 }
+                workspace = rpc.workspace_snapshot().await.unwrap_or_default();
                 me.rpc_clients.lock().await.insert(peer.peer_id, rpc);
             }
 
@@ -680,6 +793,7 @@ impl RemoteRuntime {
                 history_sessions,
                 pending_approvals,
                 capabilities,
+                workspace,
             };
             let _ = me.event_tx.try_send(RemoteUiEvent::EnteredPeer {
                 ctx,
@@ -710,6 +824,7 @@ impl RemoteRuntime {
                 if let Ok((_, sessions)) = client.list_running_sessions().await {
                     let history_sessions = client.scan_history().await.unwrap_or_default();
                     let pending_approvals = client.pending_approvals().await.unwrap_or_default();
+                    let workspace = client.workspace_snapshot().await.ok();
                     let _ = me.event_tx.try_send(RemoteUiEvent::RemoteSessionsUpdated {
                         peer_id: peer_hex,
                         running_agents: sessions,
@@ -717,6 +832,7 @@ impl RemoteRuntime {
                         pending_approvals,
                         rtt_ms,
                         path_kind,
+                        workspace,
                     });
                 }
             }
@@ -1080,6 +1196,7 @@ impl Root {
                 pending_approvals,
                 rtt_ms,
                 path_kind,
+                workspace,
             } => {
                 if let TargetContext::Remote(cur_ctx) = &mut self.active_context {
                     if cur_ctx.peer_id == peer_id {
@@ -1088,6 +1205,9 @@ impl Root {
                         cur_ctx.pending_approvals = pending_approvals;
                         cur_ctx.rtt_ms = rtt_ms;
                         cur_ctx.path_kind = path_kind;
+                        if let Some(ws) = workspace {
+                            cur_ctx.workspace = ws;
+                        }
                     }
                 }
             }
@@ -1096,8 +1216,23 @@ impl Root {
                     if cur_ctx.peer_id == peer_id {
                         cur_ctx.running_agents.insert(0, session.clone());
                         let tg = cur_ctx.ssh_target_for_session(Some(session.session_id.clone()));
-                        self.select_tool(Tool::Hosts, window, cx);
+                        let is_agent = session.agent_kind.is_some();
+                        if is_agent {
+                            self.tool = Tool::Agents;
+                            self.agent_session_open = true;
+                            if !self.sidebar_visible {
+                                self.toggle_sidebar(cx);
+                            }
+                            self.leave_settings();
+                        } else {
+                            self.select_tool(Tool::Hosts, window, cx);
+                        }
                         self.new_tab(crate::Spec::Ssh(tg), window, cx);
+                        if is_agent {
+                            if let Some(tab) = self.tabs.get(self.active) {
+                                tab.focused.update(cx, |v, _| v.ws = Some(Tool::Agents));
+                            }
+                        }
                     }
                 }
             }
@@ -1127,7 +1262,276 @@ impl Root {
         cx.notify();
     }
 
-    /// Top-left titlebar remote context badge shown when operating on a remote computer.
+    fn render_remote_context_popover(
+        &self,
+        ctx: &RemoteSessionCtx,
+        id_prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let th = cur();
+        let peers = self.remote_state.peers.clone();
+        let local_id = self.remote_rt.as_ref().map(|r| r.local_peer_id);
+        let path_lbl = if ctx.path_kind == "direct" {
+            t("remote.path_direct")
+        } else {
+            t("remote.path_relay")
+        };
+        let rtt_lbl = ctx
+            .rtt_ms
+            .map(|ms| format!(" {ms}ms"))
+            .unwrap_or_default();
+        let peer_id_refresh = ctx.peer_id.clone();
+        let other_peers: Vec<_> = peers
+            .into_iter()
+            .filter(|p| Some(p.peer_id) != local_id && p.host_enabled)
+            .collect();
+
+        gpui::deferred(
+            gpui::anchored()
+                .snap_to_window_with_margin(px(ui::EDGE_MARGIN))
+                .child(
+                    ui::popover()
+                        .w(px(272.))
+                        .p(px(ui::SP_2))
+                        .gap(px(ui::SP_1))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation()
+                        })
+                        .child(
+                            div()
+                                .px(px(ui::SP_2))
+                                .py(px(ui::SP_1))
+                                .rounded(px(ui::R_MD))
+                                .bg(crate::theme::sub_bg())
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(ui::SP_2))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .text_size(px(ui::fs_small()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c(th.text))
+                                                .child(ctx.alias.clone()),
+                                        )
+                                        .child(ui::tag(
+                                            format!("{path_lbl}{rtt_lbl}"),
+                                            if ctx.path_kind == "direct" {
+                                                c(th.success)
+                                            } else {
+                                                c(th.warning)
+                                            },
+                                        )),
+                                )
+                                .child(ui::small(format!(
+                                    "{} · {} · {}",
+                                    ctx.os, ctx.arch, ctx.short_id
+                                ))),
+                        )
+                        .child(
+                            ui::button_sm(
+                                gpui::SharedString::from(format!("{id_prefix}-menu-local")),
+                                t("remote.back_to_local"),
+                                0,
+                            )
+                            .w_full()
+                            .justify_start()
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.remote_state.context_menu_open = false;
+                                this.switch_context(TargetContext::Local, w, cx);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(ui::SP_1))
+                                .child(
+                                    ui::button_sm(
+                                        gpui::SharedString::from(format!("{id_prefix}-menu-hub")),
+                                        t("remote.open_hub"),
+                                        0,
+                                    )
+                                    .flex_1()
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.remote_state.context_menu_open = false;
+                                        this.select_tool(Tool::Remote, w, cx);
+                                    })),
+                                )
+                                .child(
+                                    ui::button_sm(
+                                        gpui::SharedString::from(format!("{id_prefix}-menu-refresh")),
+                                        t("remote.refresh_data"),
+                                        0,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remote_state.context_menu_open = false;
+                                        if let Some(rt) = &this.remote_rt {
+                                            rt.refresh_remote_context(peer_id_refresh.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                        .when(!other_peers.is_empty(), |menu| {
+                            menu.child(
+                                div()
+                                    .pt(px(ui::SP_1))
+                                    .px(px(ui::SP_1))
+                                    .text_size(px(ui::fs_caption()))
+                                    .text_color(c(th.overlay1))
+                                    .child(t("remote.switch_device")),
+                            )
+                            .children(other_peers.into_iter().enumerate().map(|(idx, p)| {
+                                let active = p.peer_id.to_hex() == ctx.peer_id;
+                                let alias = p.alias.clone();
+                                let peer_c = p.clone();
+                                ui::list_row(
+                                    (gpui::SharedString::from(format!("{id_prefix}-sw-item")), idx),
+                                    0,
+                                    active,
+                                )
+                                .child(ui::row_title(alias).flex_1())
+                                .child(ui::row_meta(p.short_id.to_string()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remote_state.context_menu_open = false;
+                                    if !active {
+                                        this.begin_enter_peer(peer_c.clone(), cx);
+                                    }
+                                    cx.notify();
+                                }))
+                            }))
+                        }),
+                ),
+        )
+        .with_priority(10)
+        .into_any_element()
+    }
+
+    /// Top-left logo-slot remote switcher shown inside the sidebar titlebar header when expanded.
+    pub(crate) fn render_remote_logo_switcher(
+        &mut self,
+        mac: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let ctx = self.active_context.remote()?.clone();
+        let th = cur();
+        let dot_color = if ctx.path_kind == "direct" {
+            c(th.success)
+        } else {
+            c(th.warning)
+        };
+        let rtt_lbl = ctx.rtt_ms.map(|ms| format!("{ms}ms"));
+        let switcher_open = self.remote_state.context_menu_open;
+        let show_back_text = !mac && self.sb_width >= 240.;
+
+        let pill = div()
+            .id("remote-logo-pill")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h(px(ui::H_COMPACT))
+            .px(px(ui::SP_2))
+            .rounded(px(ui::R_MD))
+            .bg(selected_bg())
+            .border_1()
+            .border_color(c(th.accent).opacity(0.35))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .cursor_pointer()
+            .hover(|s| s.bg(hover_bg()))
+            .tooltip(ui::tip(tf("remote.pill_label", &[("alias", &ctx.alias)])))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.remote_state.context_menu_open = !this.remote_state.context_menu_open;
+                cx.notify();
+            }))
+            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color))
+            .child(icon(IconName::Globe, ui::IC_XS, c(th.accent)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(px(ui::fs_small()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(th.text))
+                    .child(ctx.alias.clone()),
+            )
+            .when_some(rtt_lbl, |d, rtt| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(ui::fs_caption()))
+                        .text_color(c(th.subtext))
+                        .whitespace_nowrap()
+                        .child(rtt),
+                )
+            })
+            .child(icon(IconName::ChevronDown, ui::IC_XS, c(th.overlay1)))
+            .when(switcher_open, |d| {
+                d.child(self.render_remote_context_popover(&ctx, "remote-logo", cx))
+            });
+
+        let back_btn = if show_back_text {
+            ui::button_sm("remote-logo-back-local", t("remote.back_short"), 0)
+                .flex_shrink_0()
+                .tooltip(ui::tip(t("remote.back_to_local")))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.remote_state.context_menu_open = false;
+                    this.switch_context(TargetContext::Local, w, cx);
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            ui::icon_button(
+                "remote-logo-back-local",
+                IconName::Undo2,
+                ui::IconBtn::Sm,
+                t("remote.back_to_local"),
+            )
+            .flex_shrink_0()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.remote_state.context_menu_open = false;
+                this.switch_context(TargetContext::Local, w, cx);
+                cx.notify();
+            }))
+            .into_any_element()
+        };
+
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pl(px(ui::SP_2))
+                .pr(px(ui::SP_1))
+                .flex()
+                .items_center()
+                .gap(px(ui::SP_1))
+                .child(pill)
+                .child(back_btn)
+                .into_any_element(),
+        )
+    }
+
+    /// Fallback compact titlebar remote context badge shown in tabbar when sidebar header is hidden.
     pub(crate) fn render_remote_context_pill(
         &mut self,
         _window: &mut Window,
@@ -1150,8 +1554,6 @@ impl Root {
             c(th.warning)
         };
         let switcher_open = self.remote_state.context_menu_open;
-        let peers = self.remote_state.peers.clone();
-        let local_id = self.remote_rt.as_ref().map(|r| r.local_peer_id);
 
         let pill = div()
             .id("remote-ctx-pill")
@@ -1192,71 +1594,7 @@ impl Root {
             )
             .child(icon(IconName::ChevronDown, ui::IC_XS, c(th.overlay1)))
             .when(switcher_open, |d| {
-                let other_peers: Vec<_> = peers
-                    .into_iter()
-                    .filter(|p| Some(p.peer_id) != local_id && p.host_enabled)
-                    .collect();
-                d.child(
-                    gpui::deferred(
-                        gpui::anchored()
-                            .snap_to_window_with_margin(px(ui::EDGE_MARGIN))
-                            .child(
-                                ui::popover()
-                                    .w(px(260.))
-                                    .p(px(ui::SP_2))
-                                    .gap(px(ui::SP_1))
-                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .child(
-                                        ui::button_sm(
-                                            "remote-menu-local",
-                                            t("remote.back_to_local"),
-                                            0,
-                                        )
-                                        .w_full()
-                                        .justify_start()
-                                        .on_click(cx.listener(|this, _, w, cx| {
-                                            this.remote_state.context_menu_open = false;
-                                            this.switch_context(TargetContext::Local, w, cx);
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .when(!other_peers.is_empty(), |menu| {
-                                        menu.child(
-                                            div()
-                                                .pt(px(ui::SP_1))
-                                                .px(px(ui::SP_1))
-                                                .text_size(px(ui::fs_caption()))
-                                                .text_color(c(th.overlay1))
-                                                .child(t("remote.switch_device")),
-                                        )
-                                        .children(other_peers.into_iter().enumerate().map(
-                                            |(idx, p)| {
-                                                let active = p.peer_id.to_hex() == ctx.peer_id;
-                                                let alias = p.alias.clone();
-                                                let peer_c = p.clone();
-                                                ui::list_row(
-                                                    ("remote-sw-item", idx),
-                                                    0,
-                                                    active,
-                                                )
-                                                .child(ui::row_title(alias).flex_1())
-                                                .child(ui::row_meta(p.short_id.to_string()))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.remote_state.context_menu_open = false;
-                                                    if !active {
-                                                        this.begin_enter_peer(peer_c.clone(), cx);
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                            },
-                                        ))
-                                    }),
-                            ),
-                    )
-                    .with_priority(10),
-                )
+                d.child(self.render_remote_context_popover(&ctx, "remote-pill", cx))
             });
 
         let back_btn = ui::button_sm("remote-ctx-back-local", t("remote.back_to_local"), 0)
@@ -1543,4 +1881,69 @@ impl Root {
 #[allow(dead_code)]
 fn _duration_zero() -> Duration {
     Duration::from_secs(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ssh_term_proto::assets::{DbConn, DbKind, DockerEndpoint, RedisConn};
+    use ssh_term_proto::hosts::HostEntry;
+
+    #[test]
+    fn build_workspace_snapshot_preserves_metadata_without_secrets() {
+        let mut s = config::Settings::default();
+        s.hosts.push(HostEntry {
+            name: "app-srv".into(),
+            host: "192.168.1.50".into(),
+            user: Some("ubuntu".into()),
+            port: Some(22),
+            identity_file: Some("~/.ssh/id_secret".into()),
+            credential_id: Some("cred-123".into()),
+            ..Default::default()
+        });
+        s.places.push(config::Place {
+            name: "api".into(),
+            path: "/srv/api".into(),
+            host: String::new(),
+            group: String::new(),
+            icon: None,
+            icon_color: None,
+        });
+        s.db.push(DbConn {
+            id: "db-1".into(),
+            name: "Main PG".into(),
+            kind: DbKind::Postgres,
+            host: "127.0.0.1".into(),
+            port: Some(5432),
+            user: "postgres".into(),
+            database: "app".into(),
+            ..Default::default()
+        });
+        s.redis.push(RedisConn {
+            id: "rd-1".into(),
+            name: "Cache".into(),
+            host: "127.0.0.1".into(),
+            port: Some(6379),
+            db: 2,
+            ..Default::default()
+        });
+        s.docker.push(DockerEndpoint {
+            id: "dk-1".into(),
+            name: "Local Docker".into(),
+            ..Default::default()
+        });
+
+        let snap = build_workspace_snapshot(&s);
+        assert_eq!(snap.hosts.len(), 1);
+        assert_eq!(snap.hosts[0].name, "app-srv");
+        assert_eq!(snap.places.len(), 1);
+        assert_eq!(snap.db.len(), 1);
+        assert_eq!(snap.db[0].kind, "postgres");
+        assert_eq!(snap.redis.len(), 1);
+        assert_eq!(snap.redis[0].db, 2);
+        assert_eq!(snap.docker.len(), 1);
+        let serialized = serde_json::to_string(&snap).unwrap();
+        assert!(!serialized.contains("id_secret"));
+        assert!(!serialized.contains("cred-123"));
+    }
 }

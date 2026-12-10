@@ -1675,6 +1675,16 @@ async fn run_shell(
     if let Some(sid) = target.p2p_session_id.as_ref().filter(|s| !s.is_empty()) {
         let _ = ch.set_env(false, "SHELLAX_SESSION", sid.clone()).await;
     }
+    if target.p2p.is_some() {
+        if let Some(sh) = target
+            .shell
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
+            let _ = ch.set_env(false, "SHELLAX_SHELL", sh.to_string()).await;
+        }
+    }
     let sz = s.size();
     ch.request_pty(
         false,

@@ -49,16 +49,34 @@ impl Root {
         cx.notify();
     }
     fn close_others(&mut self, keep: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kept) = self.tabs.get(keep) else {
+            return;
+        };
+        let keep_key = Self::tab_key(kept);
+        let peer = kept.context_peer.clone();
+        let module = Self::tab_module(kept, cx);
         for i in (0..self.tabs.len()).rev() {
-            if i != keep {
+            if i != keep
+                && self.tabs[i].context_peer == peer
+                && Self::tab_module(&self.tabs[i], cx) == module
+            {
                 self.close_tab(i, window, cx);
             }
         }
-        self.active = 0;
+        if let Some(new_idx) = self.tabs.iter().position(|t| Self::tab_key(t) == keep_key) {
+            self.active = new_idx;
+        }
     }
     fn close_right(&mut self, of: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(anchor) = self.tabs.get(of) else {
+            return;
+        };
+        let peer = anchor.context_peer.clone();
+        let module = Self::tab_module(anchor, cx);
         for i in (of + 1..self.tabs.len()).rev() {
-            self.close_tab(i, window, cx);
+            if self.tabs[i].context_peer == peer && Self::tab_module(&self.tabs[i], cx) == module {
+                self.close_tab(i, window, cx);
+            }
         }
     }
     pub(crate) fn reopen_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {

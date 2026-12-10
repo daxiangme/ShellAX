@@ -675,18 +675,22 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let pv = self.port_view(window, cx);
+        let ctx_peer = self.active_context.peer_id().map(String::from);
+        let ctx_tg = self.active_context.remote().map(|rc| rc.ssh_target());
         pv.update(cx, |v, cx| {
-            if v.target.is_none() || tg.is_some() {
+            v.set_context_target(ctx_peer, ctx_tg, cx);
+            if v.context_peer.is_none() && (v.target.is_none() || tg.is_some()) {
                 v.target = tg;
             }
             v.ensure_default_target();
             cx.notify();
         });
         if let Some(i) = self.tabs.iter().position(|t| {
-            matches!(
-                &t.layout.leaves()[0].read(cx).embed,
-                Some(crate::termview::Embed::Port(_))
-            )
+            self.tab_in_active_context(t)
+                && matches!(
+                    &t.layout.leaves()[0].read(cx).embed,
+                    Some(crate::termview::Embed::Port(_))
+                )
         }) {
             self.active = i;
             self.tool = Tool::Ports;
@@ -705,9 +709,12 @@ impl Root {
     fn ports_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let th = cur();
         let pv = self.port_view(window, cx);
+        let ctx_peer = self.active_context.peer_id().map(String::from);
+        let ctx_tg = self.active_context.remote().map(|rc| rc.ssh_target());
+        pv.update(cx, |v, cx| v.set_context_target(ctx_peer, ctx_tg, cx));
         let (items, active_n, host_filter) = {
             let v = pv.read(cx);
-            (v.items.clone(), v.active_count(), v.host_filter.clone())
+            (v.context_items(), v.active_count(), v.host_filter.clone())
         };
         let total_n = items.len();
         let summary = tf(

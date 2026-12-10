@@ -833,6 +833,9 @@ impl Root {
             .gap(px(ui::SP_1));
         let mut n = 0usize;
         for (ti, tab) in self.tabs.iter().enumerate() {
+            if !self.tab_in_active_context(tab) {
+                continue;
+            }
             for p in tab.layout.leaves() {
                 let v = p.read(cx);
                 if let Some((name, st)) = v.agent_label() {

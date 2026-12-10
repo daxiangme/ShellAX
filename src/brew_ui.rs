@@ -56,6 +56,11 @@ pub struct BrewHub {
     running: bool,
     started: bool,
     exec: activity::ExecLog,
+    remote: Option<(
+        ssh_term_proto::ssh::SshTarget,
+        ssh_term_proto::ssh::Prompts,
+        tokio::runtime::Handle,
+    )>,
 }
 
 pub(crate) struct ListSnap {
@@ -84,7 +89,19 @@ impl BrewHub {
             running: false,
             started: false,
             exec,
+            remote: None,
         }
+    }
+
+    pub(crate) fn new_remote(
+        tg: ssh_term_proto::ssh::SshTarget,
+        prompts: ssh_term_proto::ssh::Prompts,
+        rt: tokio::runtime::Handle,
+        exec: activity::ExecLog,
+    ) -> Self {
+        let mut s = Self::new(exec);
+        s.remote = Some((tg, prompts, rt));
+        s
     }
 
     pub(crate) fn start(&mut self, cx: &mut Context<Self>) {
@@ -145,6 +162,10 @@ impl BrewHub {
     }
 
     fn ensure_brew(&mut self) -> bool {
+        if self.remote.is_some() {
+            self.brew = Some(PathBuf::from("brew"));
+            return true;
+        }
         if self.brew.as_ref().is_some_and(|p| p.is_file()) {
             return true;
         }
@@ -161,6 +182,17 @@ impl BrewHub {
             self.current = None;
             return;
         };
+        if let Some((tg, prompts, rt)) = self.remote.clone() {
+            self.running = true;
+            self.current = Some(op.clone());
+            let (tx, rx) = flume::unbounded();
+            rt.spawn(async move {
+                let outcome = run_op_remote(&tg, &prompts, &op, &tx).await;
+                let _ = tx.send(Evt::Done(outcome));
+            });
+            self.spawn_rx_pump(rx, cx);
+            return;
+        }
         let Some(bin) = self.brew.clone() else {
             self.queue.push_front(op);
             return;
@@ -172,6 +204,10 @@ impl BrewHub {
             let outcome = run_op(&bin, &op, &tx);
             let _ = tx.send(Evt::Done(outcome));
         });
+        self.spawn_rx_pump(rx, cx);
+    }
+
+    fn spawn_rx_pump(&self, rx: flume::Receiver<Evt>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             let first = match rx.recv_async().await {
                 Ok(ev) => ev,
@@ -443,8 +479,122 @@ fn hit(text: &str, q: &str) -> bool {
     q.is_empty() || text.to_lowercase().contains(q)
 }
 
+pub(crate) fn shell_quote_posix(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+pub(crate) fn remote_brew_cmdline(cmd: &brew::Cmd) -> String {
+    let mut parts = vec![r#"PATH="/opt/homebrew/bin:/usr/local/bin:$PATH""#.to_string()];
+    for (k, v) in brew::ENV {
+        parts.push(format!("{k}={v}"));
+    }
+    parts.push("brew".to_string());
+    for a in &cmd.args {
+        parts.push(shell_quote_posix(a));
+    }
+    parts.join(" ")
+}
+
+async fn run_op_remote(
+    tg: &ssh_term_proto::ssh::SshTarget,
+    prompts: &ssh_term_proto::ssh::Prompts,
+    op: &Op,
+    tx: &flume::Sender<Evt>,
+) -> Outcome {
+    let _ = tx.send(Evt::Line(format!("$ {}", op.shell())));
+    let conn = match ssh_term_proto::ssh::connect_shared(tg, prompts).await {
+        Ok((c, _)) => c,
+        Err(e) => {
+            let _ = tx.send(Evt::Line(format!("{e:#}")));
+            return Outcome {
+                code: 1,
+                installed: None,
+                services: None,
+                search: None,
+            };
+        }
+    };
+    let mut code = 0;
+    let mut installed = None;
+    let mut services = None;
+    let mut search = None;
+    for (i, cmd) in op.commands().into_iter().enumerate() {
+        let cmdline = remote_brew_cmdline(&cmd);
+        match conn.exec(&cmdline, std::time::Duration::from_secs(120)).await {
+            Ok((exit_opt, raw)) => {
+                let c = exit_opt.map(|n| n as i32).unwrap_or(0);
+                let stdout = String::from_utf8_lossy(&raw).into_owned();
+                if !cmd.capture {
+                    for line in stdout.lines() {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            let _ = tx.send(Evt::Line(t.to_string()));
+                        }
+                    }
+                }
+                if matches!(op, Op::Refresh) && i == 0 {
+                    installed = Some(stdout);
+                    if c != 0 {
+                        code = c;
+                        break;
+                    }
+                } else if matches!(op, Op::Refresh) && i == 1 {
+                    services = Some(stdout);
+                    if c != 0 {
+                        let _ = tx.send(Evt::Line(format!("brew services exited {c}")));
+                    }
+                } else if matches!(op, Op::Search { .. }) {
+                    search = Some(stdout);
+                    if c != 0 {
+                        code = c;
+                        break;
+                    }
+                } else if c != 0 {
+                    code = c;
+                    break;
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Evt::Line(format!("{e:#}")));
+                code = 1;
+                break;
+            }
+        }
+    }
+    Outcome {
+        code,
+        installed,
+        services,
+        search,
+    }
+}
+
 impl Root {
     pub(crate) fn brew_hub(&mut self, cx: &mut Context<Self>) -> Entity<BrewHub> {
+        if let Some(rc) = self.active_context.remote().cloned() {
+            if let Some(h) = self.remote_brews.get(&rc.peer_id) {
+                return h.clone();
+            }
+            let exec = self.exec_log.clone();
+            let tg = rc.ssh_target();
+            let prompts = self.prompts.clone();
+            let rt = self.rt.handle().clone();
+            let h = cx.new(|_| BrewHub::new_remote(tg, prompts, rt, exec));
+            self._subs.push(cx.observe(&h, |_, _, cx| cx.notify()));
+            h.update(cx, |h, cx| h.start(cx));
+            self.remote_brews.insert(rc.peer_id, h.clone());
+            return h;
+        }
         if let Some(h) = &self.brew {
             return h.clone();
         }
@@ -481,7 +631,8 @@ impl Root {
     ) {
         let _ = self.brew_hub(cx);
         if let Some(i) = self.tabs.iter().position(|t| {
-            matches!(&t.layout.leaves()[0].read(cx).embed, Some(Embed::Brew(v)) if v.read(cx).same(install, page, id.as_deref()))
+            self.tab_in_active_context(t)
+                && matches!(&t.layout.leaves()[0].read(cx).embed, Some(Embed::Brew(v)) if v.read(cx).same(install, page, id.as_deref()))
         }) {
             self.activate_brew(i, window, cx);
             return;
@@ -526,7 +677,7 @@ impl Root {
     }
 
     pub(crate) fn brew_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if !cfg!(target_os = "macos") {
+        if !self.active_context.is_macos() {
             return div()
                 .flex_1()
                 .min_h_0()
@@ -842,5 +993,25 @@ fn svc_color(status: &str) -> gpui::Hsla {
         "started" => c(th.success),
         "error" | "exited" => c(th.error),
         _ => c(th.overlay0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_brew_cmdline_quotes_special_args_safely() {
+        let cmd = brew::Cmd {
+            args: vec![
+                "search".into(),
+                "foo; rm -rf /".into(),
+                "it's-a-pkg".into(),
+            ],
+            capture: true,
+        };
+        let line = remote_brew_cmdline(&cmd);
+        assert!(line.contains("HOMEBREW_NO_AUTO_UPDATE=1"));
+        assert!(line.contains("brew 'search' 'foo; rm -rf /' 'it'\\''s-a-pkg'"));
     }
 }

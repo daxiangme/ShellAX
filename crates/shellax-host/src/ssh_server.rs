@@ -93,7 +93,13 @@ impl EmbeddedSshHandler {
 fn is_allowed_env_name(name: &str) -> bool {
     matches!(
         name,
-        "TERM" | "COLORTERM" | "LANG" | "SHELLAX_SESSION" | "SHELLAX_PANE" | "SHELLAX_CWD"
+        "TERM"
+            | "COLORTERM"
+            | "LANG"
+            | "SHELLAX_SESSION"
+            | "SHELLAX_PANE"
+            | "SHELLAX_CWD"
+            | "SHELLAX_SHELL"
     ) || name.starts_with("LC_")
 }
 
@@ -215,13 +221,24 @@ impl Handler for EmbeddedSshHandler {
         };
         let requested_sid = st.env.get("SHELLAX_SESSION").cloned();
         let cwd = st.env.get("SHELLAX_CWD").map(PathBuf::from);
+        let requested_shell = st
+            .env
+            .get("SHELLAX_SHELL")
+            .and_then(|id| {
+                crate::shell_env::available_shells()
+                    .into_iter()
+                    .find(|s| s.id.eq_ignore_ascii_case(id) || s.label.eq_ignore_ascii_case(id))
+            });
         let mut extra_env = st.env.clone();
         if let Some(term) = &st.term {
             extra_env.insert("TERM".into(), term.clone());
         }
         let opts = CreateSessionOpts {
             session_id: requested_sid.clone(),
+            title: requested_shell.as_ref().map(|s| s.label.clone()),
             cwd,
+            program: requested_shell.as_ref().map(|s| s.program.clone()),
+            args: requested_shell.map(|s| s.args).unwrap_or_default(),
             env: extra_env,
             cols: st.cols,
             rows: st.rows,

@@ -73,6 +73,10 @@ impl Root {
         })
     }
 
+    pub(crate) fn tab_in_active_context(&self, tab: &Tab) -> bool {
+        tab.context_peer.as_deref() == self.active_context.peer_id()
+    }
+
     /// Switches the entire ShellAX workbench between `TargetContext::Local` and `TargetContext::Remote`.
     pub(crate) fn switch_context(
         &mut self,
@@ -85,6 +89,8 @@ impl Root {
         }
         self.active_context = next;
         self.ws_seen = None;
+        self.agent_session_open = false;
+        self.dir_pick = None;
         if !self.tool.is_enabled_for_os(self.active_context.is_macos())
             || self.tool == Tool::Remote
         {
@@ -106,6 +112,13 @@ impl Root {
         } else {
             self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
         }
+        if let Some(pv) = &self.port_view {
+            let ctx_peer = self.active_context.peer_id().map(String::from);
+            let ctx_tg = self.active_context.remote().map(|rc| rc.ssh_target());
+            pv.update(cx, |v, cx| v.set_context_target(ctx_peer, ctx_tg, cx));
+        }
+        *self.dir_feed.borrow_mut() = self.dir_feed_now(cx);
+        self.refresh_host_dock_for_context(window, cx);
         cx.notify();
     }
 
@@ -465,122 +478,306 @@ impl Root {
         let mut buttons = div().flex().gap_2();
         match tool {
             Tool::Sftp => {
-                for (i, h) in s
-                    .hosts
-                    .iter()
-                    .filter(|h| !hidden.iter().any(|k| k == &format!("sftp:{}", h.name)))
-                    .take(12)
-                    .enumerate()
-                {
-                    let name = h.name.clone();
-                    let hide = format!("sftp:{name}");
-                    list = list.child(
-                        row(
-                            format!("ws-h-{i}").into(),
-                            IconName::Server,
-                            h.name.clone(),
-                            h.host.clone(),
-                            hide,
-                            cx,
+                if let Some(rc) = self.active_context.remote().cloned() {
+                    let mut dirs: Vec<(String, String)> = Vec::new();
+                    if let Some(home) = rc
+                        .capabilities
+                        .as_ref()
+                        .and_then(|c| c.home_dir.as_ref())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        dirs.push((t("remote.home_dir").to_string(), home.clone()));
+                    }
+                    if let Some(caps) = &rc.capabilities {
+                        for d in &caps.allowed_dirs {
+                            if !d.trim().is_empty() && !dirs.iter().any(|(_, p)| p == d) {
+                                dirs.push((d.clone(), d.clone()));
+                            }
+                        }
+                    }
+                    for p in &rc.workspace.places {
+                        if p.host.is_empty() && !p.path.trim().is_empty() {
+                            dirs.push((p.name.clone(), p.path.clone()));
+                        }
+                    }
+                    for (i, (label, path)) in dirs.into_iter().take(10).enumerate() {
+                        let rc_c = rc.clone();
+                        let path_c = path.clone();
+                        list = list.child(
+                            ui::list_row(("ws-rsftp", i), 0, false)
+                                .mx_0()
+                                .w_full()
+                                .h(px(ui::H_LARGE + 6.))
+                                .pl(px(ui::SP_2 + 2.))
+                                .pr(px(ui::SP_2))
+                                .rounded(px(ui::R_MD))
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .size(px(22.))
+                                        .flex_shrink_0()
+                                        .rounded(px(ui::R_SM))
+                                        .bg(crate::theme::sub_bg())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(IconName::FolderOpen, ui::IC_SM, c(th.accent))),
+                                )
+                                .child(ui::row_title(label).flex_1())
+                                .child(ui::row_meta(path).flex_shrink_0())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.open_sftp_tab(
+                                        Some(rc_c.ssh_target()),
+                                        Some(path_c.clone()),
+                                        None,
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        );
+                    }
+                    let rc_btn = rc.clone();
+                    buttons = buttons.child(
+                        ui::button(
+                            "ws-sftp-remote-open",
+                            tf("remote.sftp_open_device", &[("alias", &rc.alias)]),
+                            1,
                         )
                         .on_click(cx.listener(move |this, _, w, cx| {
-                            let tg = this.target_for(&name);
-                            this.open_sftp_tab(tg, None, None, w, cx);
+                            this.open_sftp_tab(Some(rc_btn.ssh_target()), None, None, w, cx);
                         })),
                     );
-                }
-                buttons = buttons.child(ui::button("ws-sftp-new", t("ws.sftp_open"), 1).on_click(
-                    cx.listener(|this, _, w, cx| this.open_sftp_tab(None, None, None, w, cx)),
-                ));
-            }
-            Tool::Database => {
-                for (i, d) in
-                    s.db.iter()
-                        .filter(|d| !hidden.iter().any(|k| k == &format!("db:{}", d.id)))
+                } else {
+                    for (i, h) in s
+                        .hosts
+                        .iter()
+                        .filter(|h| !hidden.iter().any(|k| k == &format!("sftp:{}", h.name)))
                         .take(12)
                         .enumerate()
-                {
-                    let id = d.id.clone();
-                    let hide = format!("db:{id}");
-                    list = list.child(
-                        row(
-                            format!("ws-d-{i}").into(),
-                            IconName::Database,
-                            d.name.clone(),
-                            d.kind.ui_name().to_string(),
-                            hide,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.db_new_query(Some(id.clone()), w, cx)
-                        })),
-                    );
-                }
-                buttons =
-                    buttons.child(ui::button("ws-db-new", t("db.new_connection"), 1).on_click(
-                        cx.listener(|this, _, w, cx| this.run(Action::NewDbConnection, w, cx)),
+                    {
+                        let name = h.name.clone();
+                        let hide = format!("sftp:{name}");
+                        list = list.child(
+                            row(
+                                format!("ws-h-{i}").into(),
+                                IconName::Server,
+                                h.name.clone(),
+                                h.host.clone(),
+                                hide,
+                                cx,
+                            )
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                let tg = this.target_for(&name);
+                                this.open_sftp_tab(tg, None, None, w, cx);
+                            })),
+                        );
+                    }
+                    buttons = buttons.child(ui::button("ws-sftp-new", t("ws.sftp_open"), 1).on_click(
+                        cx.listener(|this, _, w, cx| this.open_sftp_tab(None, None, None, w, cx)),
                     ));
+                }
+            }
+            Tool::Database => {
+                if let Some(rc) = self.active_context.remote().cloned() {
+                    for (i, d) in rc.workspace.db.iter().take(12).enumerate() {
+                        let rc_c = rc.clone();
+                        let d_c = d.clone();
+                        list = list.child(
+                            ui::list_row(("ws-rdb", i), 0, false)
+                                .mx_0()
+                                .w_full()
+                                .h(px(ui::H_LARGE + 6.))
+                                .pl(px(ui::SP_2 + 2.))
+                                .pr(px(ui::SP_2))
+                                .rounded(px(ui::R_MD))
+                                .gap(px(10.))
+                                .child(icon(IconName::Database, ui::IC_SM, c(th.accent)))
+                                .child(ui::row_title(d.name.clone()).flex_1())
+                                .child(ui::row_meta(d.kind.clone()).flex_shrink_0())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.open_remote_db_query(&rc_c, &d_c, w, cx);
+                                })),
+                        );
+                    }
+                    if rc.workspace.db.is_empty() {
+                        buttons = buttons.child(ui::small(t("remote.db_empty")));
+                    }
+                } else {
+                    for (i, d) in
+                        s.db.iter()
+                            .filter(|d| !hidden.iter().any(|k| k == &format!("db:{}", d.id)))
+                            .take(12)
+                            .enumerate()
+                    {
+                        let id = d.id.clone();
+                        let hide = format!("db:{id}");
+                        list = list.child(
+                            row(
+                                format!("ws-d-{i}").into(),
+                                IconName::Database,
+                                d.name.clone(),
+                                d.kind.ui_name().to_string(),
+                                hide,
+                                cx,
+                            )
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.db_new_query(Some(id.clone()), w, cx)
+                            })),
+                        );
+                    }
+                    buttons =
+                        buttons.child(ui::button("ws-db-new", t("db.new_connection"), 1).on_click(
+                            cx.listener(|this, _, w, cx| this.run(Action::NewDbConnection, w, cx)),
+                        ));
+                }
             }
             Tool::Redis => {
-                for (i, r) in s
-                    .redis
-                    .iter()
-                    .filter(|r| !hidden.iter().any(|k| k == &format!("redis:{}", r.id)))
-                    .take(12)
-                    .enumerate()
-                {
-                    let id = r.id.clone();
-                    let hide = format!("redis:{id}");
-                    list = list.child(
-                        row(
-                            format!("ws-r-{i}").into(),
-                            IconName::Layers,
-                            r.name.clone(),
-                            String::new(),
-                            hide,
-                            cx,
-                        )
-                        .on_click(
-                            cx.listener(move |this, _, w, cx| this.open_redis_tab(&id, w, cx)),
-                        ),
-                    );
-                }
-                buttons = buttons.child(ui::button("ws-redis-new", t("ws.redis_new"), 1).on_click(
-                    cx.listener(|this, _, w, cx| {
-                        this.open_asset_dialog(crate::kv_ui::AssetKind::Redis, None, w, cx)
-                    }),
-                ));
-            }
-            Tool::Docker => {
-                for (i, e) in s
-                    .docker
-                    .iter()
-                    .filter(|e| !hidden.iter().any(|k| k == &format!("docker:{}", e.id)))
-                    .take(12)
-                    .enumerate()
-                {
-                    let id = e.id.clone();
-                    let hide = format!("docker:{id}");
-                    list = list.child(
-                        row(
-                            format!("ws-k-{i}").into(),
-                            IconName::Container,
-                            e.name.clone(),
-                            String::new(),
-                            hide,
-                            cx,
-                        )
-                        .on_click(
-                            cx.listener(move |this, _, w, cx| this.open_docker_tab(&id, w, cx)),
-                        ),
-                    );
-                }
-                buttons =
-                    buttons.child(ui::button("ws-docker-new", t("ws.docker_new"), 1).on_click(
+                if let Some(rc) = self.active_context.remote().cloned() {
+                    for (i, r) in rc.workspace.redis.iter().take(12).enumerate() {
+                        let rc_c = rc.clone();
+                        let r_c = r.clone();
+                        list = list.child(
+                            ui::list_row(("ws-rkv", i), 0, false)
+                                .mx_0()
+                                .w_full()
+                                .h(px(ui::H_LARGE + 6.))
+                                .pl(px(ui::SP_2 + 2.))
+                                .pr(px(ui::SP_2))
+                                .rounded(px(ui::R_MD))
+                                .gap(px(10.))
+                                .child(icon(IconName::Layers, ui::IC_SM, c(th.accent)))
+                                .child(ui::row_title(r.name.clone()).flex_1())
+                                .child(
+                                    ui::row_meta(format!("{}:{}", r.host, r.port)).flex_shrink_0(),
+                                )
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.open_remote_redis_tab(&rc_c, &r_c, w, cx);
+                                })),
+                        );
+                    }
+                    if rc.workspace.redis.is_empty() {
+                        buttons = buttons.child(ui::small(t("remote.redis_empty")));
+                    }
+                } else {
+                    for (i, r) in s
+                        .redis
+                        .iter()
+                        .filter(|r| !hidden.iter().any(|k| k == &format!("redis:{}", r.id)))
+                        .take(12)
+                        .enumerate()
+                    {
+                        let id = r.id.clone();
+                        let hide = format!("redis:{id}");
+                        list = list.child(
+                            row(
+                                format!("ws-r-{i}").into(),
+                                IconName::Layers,
+                                r.name.clone(),
+                                String::new(),
+                                hide,
+                                cx,
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.open_redis_tab(&id, w, cx)),
+                            ),
+                        );
+                    }
+                    buttons = buttons.child(ui::button("ws-redis-new", t("ws.redis_new"), 1).on_click(
                         cx.listener(|this, _, w, cx| {
-                            this.open_asset_dialog(crate::kv_ui::AssetKind::Docker, None, w, cx)
+                            this.open_asset_dialog(crate::kv_ui::AssetKind::Redis, None, w, cx)
                         }),
                     ));
+                }
+            }
+            Tool::Docker => {
+                if let Some(rc) = self.active_context.remote().cloned() {
+                    let has_dock = rc.capabilities.as_ref().is_some_and(|c| c.has_docker);
+                    if has_dock {
+                        let rc_c = rc.clone();
+                        let dname = tf("remote.docker_local_name", &[("alias", &rc.alias)]);
+                        let dname_c = dname.clone();
+                        buttons = buttons.child(
+                            ui::button("ws-rdock-open", dname, 1).on_click(cx.listener(
+                                move |this, _, w, cx| {
+                                    this.open_remote_docker_tab(
+                                        &rc_c,
+                                        dname_c.clone(),
+                                        "/var/run/docker.sock".into(),
+                                        w,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        );
+                    }
+                    for (i, d) in rc
+                        .workspace
+                        .docker
+                        .iter()
+                        .filter(|d| d.ssh_host.is_empty())
+                        .take(10)
+                        .enumerate()
+                    {
+                        let rc_c = rc.clone();
+                        let dname = d.name.clone();
+                        let sock = d.socket.clone();
+                        list = list.child(
+                            ui::list_row(("ws-rdock", i), 0, false)
+                                .mx_0()
+                                .w_full()
+                                .h(px(ui::H_LARGE + 6.))
+                                .pl(px(ui::SP_2 + 2.))
+                                .pr(px(ui::SP_2))
+                                .rounded(px(ui::R_MD))
+                                .gap(px(10.))
+                                .child(icon(IconName::Container, ui::IC_SM, c(th.accent)))
+                                .child(ui::row_title(d.name.clone()).flex_1())
+                                .child(ui::row_meta(d.socket.clone()).flex_shrink_0())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.open_remote_docker_tab(
+                                        &rc_c,
+                                        dname.clone(),
+                                        sock.clone(),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        );
+                    }
+                    if !has_dock && rc.workspace.docker.iter().all(|d| !d.ssh_host.is_empty()) {
+                        buttons = buttons.child(ui::small(t("remote.docker_unavailable")));
+                    }
+                } else {
+                    for (i, e) in s
+                        .docker
+                        .iter()
+                        .filter(|e| !hidden.iter().any(|k| k == &format!("docker:{}", e.id)))
+                        .take(12)
+                        .enumerate()
+                    {
+                        let id = e.id.clone();
+                        let hide = format!("docker:{id}");
+                        list = list.child(
+                            row(
+                                format!("ws-k-{i}").into(),
+                                IconName::Container,
+                                e.name.clone(),
+                                String::new(),
+                                hide,
+                                cx,
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.open_docker_tab(&id, w, cx)),
+                            ),
+                        );
+                    }
+                    buttons =
+                        buttons.child(ui::button("ws-docker-new", t("ws.docker_new"), 1).on_click(
+                            cx.listener(|this, _, w, cx| {
+                                this.open_asset_dialog(crate::kv_ui::AssetKind::Docker, None, w, cx)
+                            }),
+                        ));
+                }
             }
             Tool::Brew => {
                 buttons = buttons.child(

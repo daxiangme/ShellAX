@@ -189,6 +189,9 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(rc) = self.active_context.remote().cloned() {
+            return self.render_remote_agent_history_dock(rc, window, cx);
+        }
         self.ensure_agent_hub_started(cx);
         let th = cur();
 
@@ -647,6 +650,200 @@ impl Root {
             sub,
             IconName::Clock,
             vec![batch_btn, refresh_btn],
+            body,
+            cx,
+        )
+    }
+
+    fn render_remote_agent_history_dock(
+        &mut self,
+        rc: crate::remote_ctx::RemoteSessionCtx,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.agent_hub.hist_search.is_none() {
+            let inp = cx.new(|cx| InputState::new(window, cx).placeholder(t("ag.history_search")));
+            self._subs.push(cx.subscribe_in(
+                &inp,
+                window,
+                |this, _, ev: &InputEvent, _w, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.agent_hub.hist_selected_idx = 0;
+                        cx.notify();
+                    }
+                },
+            ));
+            self.agent_hub.hist_search = Some(inp);
+        }
+        let search_inp = self.agent_hub.hist_search.clone().unwrap();
+        let query = search_inp.read(cx).value().trim().to_ascii_lowercase();
+        let agent_filter = self.agent_hub.hist_agent_filter.clone();
+
+        let mut agent_counts: HashMap<String, usize> = HashMap::new();
+        for h in &rc.history_sessions {
+            *agent_counts.entry(h.agent_id.clone()).or_insert(0) += 1;
+        }
+        let mut agents_sorted: Vec<(String, usize)> = agent_counts.into_iter().collect();
+        agents_sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let filtered: Vec<_> = rc
+            .history_sessions
+            .iter()
+            .filter(|h| {
+                (agent_filter == "all" || h.agent_id == agent_filter)
+                    && (query.is_empty()
+                        || h.title.to_ascii_lowercase().contains(&query)
+                        || h.agent_id.to_ascii_lowercase().contains(&query)
+                        || h.cwd.to_ascii_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect();
+
+        let visible_total = filtered.len();
+        let now_secs = agent_history::now_unix_secs();
+
+        let mut controls = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(ui::SP_2))
+            .pb(px(ui::SP_2))
+            .border_b_1()
+            .border_color(crate::theme::divider())
+            .child(ui::field_row().child(ui::search_field(&search_inp, false)));
+
+        if agents_sorted.len() > 1 || agent_filter != "all" {
+            let mut pills = div()
+                .px(px(ui::LIST_INSET))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(ui::SP_1))
+                .child(
+                    ui::chip("rag-hd-f-all", t("ag.filter_all"), agent_filter == "all").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.agent_hub.hist_agent_filter = "all".into();
+                            cx.notify();
+                        }),
+                    ),
+                );
+            for (aid, cnt) in &agents_sorted {
+                let on = agent_filter == *aid;
+                let aid_c = aid.clone();
+                pills = pills.child(
+                    ui::chip(
+                        SharedString::from(format!("rag-hd-f-{aid}")),
+                        format!("{} ({cnt})", agent::display_name(aid)),
+                        on,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.agent_hub.hist_agent_filter = aid_c.clone();
+                        cx.notify();
+                    })),
+                );
+            }
+            controls = controls.child(pills);
+        }
+
+        let mut list = div()
+            .id("rag-hist-dock-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py(px(ui::SP_1))
+            .flex()
+            .flex_col()
+            .gap(px(2.));
+
+        if filtered.is_empty() {
+            list = list.child(ui::empty_state(
+                IconName::Clock,
+                t("remote.no_running_agents").to_string(),
+                Some(tf("remote.agents_ws_sub", &[("os", &rc.os), ("id", &rc.short_id)]).into()),
+                vec![],
+                true,
+            ));
+        } else {
+            for (idx, h) in filtered.into_iter().enumerate() {
+                let p_hex = rc.peer_id.clone();
+                let aid = h.agent_id.clone();
+                let sid = h.session_id.clone();
+                let cwd = (!h.cwd.is_empty()).then_some(h.cwd.clone());
+                let age = agent_history::relative_time_short(h.updated_at_unix, now_secs);
+                let title = if h.title.trim().is_empty() {
+                    agent::display_name(&h.agent_id).to_string()
+                } else {
+                    h.title.clone()
+                };
+                let sub = if h.cwd.is_empty() {
+                    agent::display_name(&h.agent_id).to_string()
+                } else {
+                    h.cwd.clone()
+                };
+                list = list.child(
+                    ui::list_row(("rag-hd-row", idx), 0, false)
+                        .min_h(px(ui::row2_h()))
+                        .tooltip(ui::tip(format!("{title}\n{sub}")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(rt) = &this.remote_rt {
+                                rt.resume_remote_session(
+                                    p_hex.clone(),
+                                    aid.clone(),
+                                    sid.clone(),
+                                    cwd.clone(),
+                                );
+                            }
+                            cx.notify();
+                        }))
+                        .child(crate::file_icon::agent_color_icon(&h.agent_id, ui::IC_SM))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(ui::row_title(title))
+                                .child(ui::row_meta(sub)),
+                        )
+                        .child(ui::row_meta(age).flex_shrink_0()),
+                );
+            }
+        }
+
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(controls)
+            .child(list)
+            .into_any_element();
+
+        let peer_refresh = rc.peer_id.clone();
+        let refresh_btn = ui::icon_button(
+            "rag-hist-refresh",
+            IconName::RefreshCw,
+            ui::IconBtn::Md,
+            t("remote.refresh_data"),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(rt) = &this.remote_rt {
+                rt.refresh_remote_context(peer_refresh.clone());
+            }
+            cx.notify();
+        }))
+        .into_any_element();
+
+        let sub = (visible_total > 0)
+            .then(|| SharedString::from(format!("{} · {visible_total}", rc.alias)))
+            .or_else(|| Some(SharedString::from(rc.alias)));
+        self.dock_frame(
+            "agent-hist-dock",
+            t("ag.history_dock_title").into(),
+            sub,
+            IconName::Clock,
+            vec![refresh_btn],
             body,
             cx,
         )

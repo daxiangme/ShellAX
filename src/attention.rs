@@ -45,25 +45,41 @@ pub(crate) struct AttentionItem {
 pub(crate) fn collect(root: &Root, cx: &App) -> Vec<AttentionItem> {
     let mut items = Vec::new();
 
-    for ap in &root.approvals {
-        let elapsed = ap
-            .deadline
-            .checked_duration_since(std::time::Instant::now())
-            .map(|rem| {
-                config::approval_total_secs().saturating_sub(rem.as_secs())
-            })
-            .unwrap_or(0);
-        items.push(AttentionItem {
-            kind: AttentionKind::Approval(ap.id),
-            pane: None,
-            agent: ap.principal.clone(),
-            title: ap.req.command.chars().take(100).collect(),
-            subtitle: t("ag.needs_approval").to_string(),
-            wait_secs: elapsed,
-        });
+    if let Some(rc) = root.active_context.remote() {
+        for ap in &rc.pending_approvals {
+            items.push(AttentionItem {
+                kind: AttentionKind::Approval(ap.approval_id),
+                pane: None,
+                agent: ap.principal.clone(),
+                title: ap.command.chars().take(100).collect(),
+                subtitle: t("ag.needs_approval").to_string(),
+                wait_secs: 0,
+            });
+        }
+    } else {
+        for ap in &root.approvals {
+            let elapsed = ap
+                .deadline
+                .checked_duration_since(std::time::Instant::now())
+                .map(|rem| {
+                    config::approval_total_secs().saturating_sub(rem.as_secs())
+                })
+                .unwrap_or(0);
+            items.push(AttentionItem {
+                kind: AttentionKind::Approval(ap.id),
+                pane: None,
+                agent: ap.principal.clone(),
+                title: ap.req.command.chars().take(100).collect(),
+                subtitle: t("ag.needs_approval").to_string(),
+                wait_secs: elapsed,
+            });
+        }
     }
 
     for tab in &root.tabs {
+        if !root.tab_in_active_context(tab) {
+            continue;
+        }
         for pane in tab.layout.leaves() {
             let v = pane.read(cx);
             let Some((agent_name, st)) = v.agent_label() else {

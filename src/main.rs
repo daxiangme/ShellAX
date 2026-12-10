@@ -542,6 +542,7 @@ pub(crate) struct Root {
     kvp: kv_tree::KvPanel,
     toolsp: tools_ui::ToolsPanel,
     brew: Option<Entity<brew_ui::BrewHub>>,
+    remote_brews: HashMap<String, Entity<brew_ui::BrewHub>>,
     brewp: brew_ui::BrewPanel,
     /// 生成类工具的会话级历史（按工具 id；不写盘，关闭标签后仍保留）。
     tool_hist:
@@ -1221,7 +1222,8 @@ impl Root {
             .and_then(|p| match &p.read(cx).spec {
                 Spec::Ssh(t) => Some(t.clone()),
                 _ => None,
-            });
+            })
+            .or_else(|| self.active_context.remote().map(|rc| rc.ssh_target()));
         let (rt, pr) = (self.rt.handle().clone(), self.prompts.clone());
         let v = cx.new(|cx| host_tools_view::HostToolsView::new(tg, rt, pr, cx));
         self._subs.push(cx.subscribe_in(
@@ -1238,6 +1240,36 @@ impl Root {
         self.dock_host = Some(v);
         self.open_dock_exclusive("host-dock");
         cx.notify();
+    }
+    pub(crate) fn refresh_host_dock_for_context(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dock_host.is_none() {
+            return;
+        }
+        let tg = self
+            .focused_pane(window, cx)
+            .and_then(|p| match &p.read(cx).spec {
+                Spec::Ssh(t) => Some(t.clone()),
+                _ => None,
+            })
+            .or_else(|| self.active_context.remote().map(|rc| rc.ssh_target()));
+        let (rt, pr) = (self.rt.handle().clone(), self.prompts.clone());
+        let v = cx.new(|cx| host_tools_view::HostToolsView::new(tg, rt, pr, cx));
+        self._subs.push(cx.subscribe_in(
+            &v,
+            window,
+            |this, _, ev: &host_tools_view::HostToolsEvent, w, cx| match ev {
+                host_tools_view::HostToolsEvent::Close => this.close_dock("host-dock", w, cx),
+                host_tools_view::HostToolsEvent::OpenExtensionsSettings => {
+                    this.close_dock("host-dock", w, cx);
+                    this.open_settings(Cat::Extensions, w, cx);
+                }
+            },
+        ));
+        self.dock_host = Some(v);
     }
     /// 为指定主机打开主机工具卡片（支持 WinRM / SSH 远程主机运维）。
     pub(crate) fn open_host_tools_for(
@@ -1315,6 +1347,9 @@ impl Root {
     pub(crate) fn dir_feed_now(&self, cx: &App) -> dir_view::DirFeed {
         let mut snaps = Vec::new();
         for tab in &self.tabs {
+            if !self.tab_in_active_context(tab) {
+                continue;
+            }
             let leaves = tab.layout.leaves();
             if leaves.is_empty() {
                 continue;
@@ -1342,7 +1377,15 @@ impl Root {
             let cwd = v
                 .shell_cwd()
                 .filter(|s| !s.is_empty())
-                .or_else(|| (!remote).then(dir_view::local_home));
+                .or_else(|| {
+                    if let Some(rc) = self.active_context.remote() {
+                        rc.capabilities.as_ref().and_then(|c| c.home_dir.clone())
+                    } else if !remote {
+                        Some(dir_view::local_home())
+                    } else {
+                        None
+                    }
+                });
             let label = tab
                 .name
                 .as_deref()
@@ -1356,6 +1399,22 @@ impl Root {
                 ssh,
                 cwd,
             });
+        }
+        if snaps.is_empty() {
+            if let Some(rc) = self.active_context.remote() {
+                let cwd = rc
+                    .capabilities
+                    .as_ref()
+                    .and_then(|c| c.home_dir.clone())
+                    .or_else(|| Some("/".into()));
+                snaps.push(dir_view::DirSnap {
+                    key: 1,
+                    label: rc.alias.clone(),
+                    remote: true,
+                    ssh: Some(rc.ssh_target()),
+                    cwd,
+                });
+            }
         }
         dir_view::build_feed(&snaps, self.dir_pick, self.active_dir_key(cx))
     }
@@ -1440,7 +1499,8 @@ impl Root {
                         .and_then(|p| match &p.read(cx).spec {
                             Spec::Ssh(t) => Some(t.clone()),
                             _ => None,
-                        });
+                        })
+                        .or_else(|| self.active_context.remote().map(|rc| rc.ssh_target()));
                     let (rt, pr) = (self.rt.handle().clone(), self.prompts.clone());
                     let v = cx.new(|cx| host_tools_view::HostToolsView::new(tg, rt, pr, cx));
                     self._subs.push(cx.subscribe_in(
@@ -5835,6 +5895,7 @@ impl Render for Root {
             (chrome::LIGHTS_W - activity::STRIP_W - CARD_GAP).max(4.)
         };
         let sb_open = self.sidebar_visible && self.tool != activity::Tool::Remote;
+        let remote_in_logo = show_left_col && sb_open && self.active_context.is_remote();
         row = if mac && !chrome::NATIVE_LIGHTS && (!show_left_col || !sb_open) {
             row.child(self.lights(window, cx))
         } else if mac && chrome::NATIVE_LIGHTS {
@@ -5870,6 +5931,9 @@ impl Render for Root {
                 cx.notify();
             }));
         row = row
+            .when(self.active_context.is_remote(), |d| {
+                d.border_b_1().border_color(c(th.accent).opacity(0.45))
+            })
             .child(
                 ui::icon_button(
                     "sb-collapse",
@@ -5884,7 +5948,9 @@ impl Render for Root {
                     cx.notify();
                 })),
             )
-            .children(self.render_remote_context_pill(window, cx));
+            .when(!remote_in_logo, |d| {
+                d.children(self.render_remote_context_pill(window, cx))
+            });
         // base titles first, so identical ones can get a " (2)", " (3)" suffix
         let base_titles: Vec<SharedString> = self
             .tabs
@@ -5926,7 +5992,7 @@ impl Render for Root {
         let is_agent_ws = ws_mod == activity::Tool::Agents;
         let mut shown = 0usize;
         for (i, t) in self.tabs.iter().enumerate() {
-            if Self::tab_module(t, cx) != ws_mod {
+            if Self::tab_module(t, cx) != ws_mod || !self.tab_in_active_context(t) {
                 continue;
             }
             shown += 1;
@@ -5937,7 +6003,12 @@ impl Render for Root {
             let tab_key_id = tab_key.as_u64() as usize;
             let nth = base_titles[..i]
                 .iter()
-                .filter(|x| **x == base_titles[i])
+                .enumerate()
+                .filter(|&(j, x)| {
+                    Self::tab_module(&self.tabs[j], cx) == ws_mod
+                        && self.tab_in_active_context(&self.tabs[j])
+                        && *x == base_titles[i]
+                })
                 .count();
             let title: SharedString = if nth > 0 {
                 format!("{} ({})", base_titles[i], nth + 1).into()
@@ -6770,7 +6841,26 @@ impl Render for Root {
                 .flex_shrink_0()
         };
         // 状态栏：极简静默底栏，自身上下各含 EDGE_GAP (4px) 对称留白（与顶部标签栏对称）
+        let remote_sb_ctx = self.active_context.remote().cloned();
         let statusbar = show_statusbar.then(|| {
+            let (sb_ic, sb_ic_col, sb_lbl, sb_tip) = if let Some(rc) = &remote_sb_ctx {
+                (
+                    IconName::Globe,
+                    c(th.accent),
+                    tf("remote.status_term_btn", &[("alias", &rc.alias)]),
+                    tf(
+                        "remote.status_term_tip",
+                        &[("alias", &rc.alias), ("os", &rc.os)],
+                    ),
+                )
+            } else {
+                (
+                    IconName::SquareTerminal,
+                    c(th.overlay1),
+                    t("ui.local_terminal").to_string(),
+                    t("ui.local_terminal").to_string(),
+                )
+            };
             div()
                 .id("statusbar")
                 .group("statusbar")
@@ -6784,11 +6874,27 @@ impl Render for Root {
                 .text_color(theme::muted_text())
                 .child(
                     sb_btn("sb-local")
-                        .tooltip(crate::ui::tip(t("ui.local_terminal")))
+                        .tooltip(crate::ui::tip(sb_tip))
                         .on_click(cx.listener(|this, _, w, cx| this.new_tab(Spec::Local, w, cx)))
-                        .child(icon(IconName::SquareTerminal, ui::IC_XS, c(th.overlay1)))
-                        .child(t("ui.local_terminal")),
+                        .child(icon(sb_ic, ui::IC_XS, sb_ic_col))
+                        .child(sb_lbl),
                 )
+                .when_some(remote_sb_ctx, |d, rc| {
+                    let path_lbl = if rc.path_kind == "direct" {
+                        t("remote.path_direct")
+                    } else {
+                        t("remote.path_relay")
+                    };
+                    let rtt_lbl = rc
+                        .rtt_ms
+                        .map(|ms| format!(" {ms}ms"))
+                        .unwrap_or_default();
+                    d.child(sb_dot()).child(
+                        div()
+                            .text_color(c(th.accent))
+                            .child(format!("{path_lbl}{rtt_lbl}")),
+                    )
+                })
                 .child(sb_dot())
                 .child(
                     div()
@@ -6874,8 +6980,11 @@ impl Render for Root {
                 activity::STRIP_W + w * p
             };
             if left_w > 0.5 || !hide_left_strip {
+                let remote_logo = open
+                    .then(|| self.render_remote_logo_switcher(mac, window, cx))
+                    .flatten();
                 let head_inner = if mac {
-                    // macOS 原生风格：红黄绿按钮旁保持干净留白（Linear / Zed 风格，不堆叠冗余应用名）
+                    // macOS 原生风格：红黄绿按钮旁保持干净留白（Linear / Zed 风格，不堆叠冗余应用名）；远程态在旁渲染远程切换器
                     let lights = if open {
                         self.lights(window, cx)
                     } else {
@@ -6891,6 +7000,15 @@ impl Render for Root {
                         .flex()
                         .items_center()
                         .child(lights)
+                        .when_some(remote_logo, |d, el| d.child(el))
+                } else if let Some(el) = remote_logo {
+                    div()
+                        .h_full()
+                        .w(px(activity::STRIP_W + w))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .child(el)
                 } else {
                     let name = div()
                         .text_size(px(ui::fs_body()))
@@ -6920,6 +7038,9 @@ impl Render for Root {
                     .w_full()
                     .flex_shrink_0()
                     .overflow_hidden()
+                    .when(self.active_context.is_remote(), |d| {
+                        d.border_b_1().border_color(c(th.accent).opacity(0.45))
+                    })
                     .window_control_area(gpui::WindowControlArea::Drag)
                     .child(head_inner);
                 let mut body_row = div()
@@ -8434,6 +8555,7 @@ fn open_main(
                     kvp: Default::default(),
                     toolsp: Default::default(),
                     brew: None,
+                    remote_brews: HashMap::new(),
                     brewp: Default::default(),
                     tool_hist: HashMap::new(),
                     extm: None,

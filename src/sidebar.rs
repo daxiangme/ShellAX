@@ -1092,14 +1092,18 @@ impl Root {
     // --------------------------------------------------------------- sidebar
     pub(crate) fn sidebar(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
+        if let Some(rc) = self.active_context.remote().cloned() {
+            return self.render_remote_sidebar(rc, window, cx);
+        }
         let th = cur();
         let s = config::get();
         let selected = self
             .tabs
             .get(self.active)
+            .filter(|t| self.tab_in_active_context(t))
             .map(|t| match &t.focused.read(cx).spec {
                 Spec::Local => "local".to_string(),
                 Spec::Ssh(t) => t.label(),
@@ -1107,6 +1111,7 @@ impl Root {
         let open: Vec<(String, u8)> = self
             .tabs
             .iter()
+            .filter(|t| self.tab_in_active_context(t))
             .flat_map(|t| t.layout.leaves())
             .map(|p| {
                 let v = p.read(cx);
@@ -1503,6 +1508,533 @@ impl Root {
             )
             .child(host)
             .child(width_handle)
+            .into_any_element()
+    }
+
+    fn render_remote_sidebar(
+        &mut self,
+        rc: crate::remote_ctx::RemoteSessionCtx,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let th = cur();
+        let q = self
+            .host_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let peer_refresh = rc.peer_id.clone();
+        let rc_add = rc.clone();
+        let is_sftp = self.tool == crate::activity::Tool::Sftp;
+        let is_win = rc.os.eq_ignore_ascii_case("windows");
+
+        let header_actions: Vec<AnyElement> = vec![
+            ui::icon_button(
+                "remote-sb-refresh",
+                IconName::RefreshCw,
+                ui::IconBtn::Md,
+                t("remote.refresh_data"),
+            )
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(rt) = &this.remote_rt {
+                    rt.refresh_remote_context(peer_refresh.clone());
+                }
+                cx.notify();
+            }))
+            .into_any_element(),
+            ui::icon_button(
+                "remote-sb-add",
+                IconName::Plus,
+                ui::IconBtn::Md,
+                if is_sftp {
+                    t("remote.sftp_open_device_short")
+                } else {
+                    t("remote.open_remote_terminal")
+                },
+            )
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, w, cx| {
+                if is_sftp {
+                    this.open_sftp_tab(Some(rc_add.ssh_target()), None, None, w, cx);
+                } else {
+                    this.new_tab(Spec::Ssh(rc_add.ssh_target()), w, cx);
+                }
+            }))
+            .into_any_element(),
+        ];
+
+        let mut col = card_layout::island("sidebar-hosts").flex_1().min_h_0();
+        col = col
+            .child(ui::panel_header(
+                self.tool.label(),
+                None,
+                None,
+                header_actions,
+            ))
+            .child(
+                ui::field_row()
+                    .pb(px(ui::SP_2))
+                    .child(ui::search_field(&self.host_search, false)),
+            );
+
+        let mut list = div()
+            .id("remote-host-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .pb(px(ui::SP_2));
+
+        if is_sftp {
+            list = list.child(ui::section_header(
+                "sec-remote-sftp",
+                rc.alias.clone(),
+                None,
+                None,
+            ));
+            let rc_main = rc.clone();
+            list = list.child(
+                ui::list_row("rsftp-root", 0, false)
+                    .min_h(px(ui::row2_h()))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.open_sftp_tab(Some(rc_main.ssh_target()), None, None, w, cx);
+                    }))
+                    .child(Self::entity_icon(
+                        crate::file_icon::server_icon(ui::IC_MD),
+                        2,
+                        usize::MAX,
+                        None,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(ui::row_title(tf(
+                                "remote.sftp_open_device",
+                                &[("alias", &rc.alias)],
+                            )))
+                            .child(ui::row_meta(format!("{} · {}", rc.os, rc.short_id))),
+                    ),
+            );
+
+            let mut dirs: Vec<(String, String)> = Vec::new();
+            if let Some(home) = rc
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.home_dir.as_ref())
+                .filter(|s| !s.trim().is_empty())
+            {
+                dirs.push((t("remote.home_dir").to_string(), home.clone()));
+            }
+            if let Some(caps) = &rc.capabilities {
+                for d in &caps.allowed_dirs {
+                    if !d.trim().is_empty() && !dirs.iter().any(|(_, p)| p == d) {
+                        dirs.push((d.clone(), d.clone()));
+                    }
+                }
+            }
+            for p in &rc.workspace.places {
+                if p.host.is_empty() && !p.path.trim().is_empty() {
+                    dirs.push((p.name.clone(), p.path.clone()));
+                }
+            }
+            dirs.retain(|(label, path)| {
+                q.is_empty()
+                    || label.to_ascii_lowercase().contains(&q)
+                    || path.to_ascii_lowercase().contains(&q)
+            });
+            if !dirs.is_empty() {
+                list = list.child(
+                    ui::section_header(
+                        "sec-remote-sftp-dirs",
+                        t("remote.places_section"),
+                        Some(dirs.len()),
+                        None,
+                    )
+                    .mt(px(ui::SP_2)),
+                );
+                for (i, (label, path)) in dirs.into_iter().enumerate() {
+                    let rc_c = rc.clone();
+                    let path_c = path.clone();
+                    list = list.child(
+                        ui::list_row(("rsftp-dir", i), 0, false)
+                            .min_h(px(ui::row2_h()))
+                            .tooltip(ui::tip(row_tip(&label, &path)))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.open_sftp_tab(
+                                    Some(rc_c.ssh_target()),
+                                    Some(path_c.clone()),
+                                    None,
+                                    w,
+                                    cx,
+                                );
+                            }))
+                            .child(icon(IconName::FolderOpen, ui::IC_SM, c(th.accent)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .child(ui::row_title(label))
+                                    .child(ui::row_meta(path)),
+                            ),
+                    );
+                }
+            }
+        } else {
+            // Section 1: Remote device terminal + available shells
+            let def_shell = rc
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.default_shell.as_deref())
+                .unwrap_or(rc.os.as_str())
+                .to_string();
+            let main_active = self
+                .tabs
+                .get(self.active)
+                .filter(|t| self.tab_in_active_context(t))
+                .is_some_and(|t| match &t.focused.read(cx).spec {
+                    Spec::Ssh(tg) => tg.p2p.is_some() && tg.p2p_session_id.is_none(),
+                    _ => false,
+                });
+            let rc_term = rc.clone();
+            list = list
+                .child(ui::section_header(
+                    "sec-remote-dev",
+                    rc.alias.clone(),
+                    None,
+                    None,
+                ))
+                .child(
+                    ui::list_row("rhost-main", 0, main_active)
+                        .min_h(px(ui::row2_h()))
+                        .tooltip(ui::tip(row_tip(
+                            &tf("remote.device_terminal", &[("alias", &rc.alias)]),
+                            &def_shell,
+                        )))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.new_tab(Spec::Ssh(rc_term.ssh_target()), w, cx);
+                        }))
+                        .child(Self::entity_icon(
+                            crate::file_icon::server_icon(ui::IC_MD),
+                            2,
+                            usize::MAX,
+                            None,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(
+                                    ui::row_title(tf(
+                                        "remote.device_terminal",
+                                        &[("alias", &rc.alias)],
+                                    ))
+                                    .when(main_active, |d| d.font_weight(FontWeight::MEDIUM)),
+                                )
+                                .child(ui::row_meta(format!("{def_shell} · {}", rc.short_id))),
+                        ),
+                );
+
+            let shells: Vec<String> = rc
+                .capabilities
+                .as_ref()
+                .map(|c| c.shells.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|sh| q.is_empty() || sh.to_ascii_lowercase().contains(&q))
+                .collect();
+            if shells.len() > 1 {
+                list = list.child(
+                    ui::section_header(
+                        "sec-remote-shells",
+                        t("remote.shells_section"),
+                        Some(shells.len()),
+                        None,
+                    )
+                    .mt(px(ui::SP_2)),
+                );
+                for (i, sh) in shells.into_iter().enumerate() {
+                    let rc_sh = rc.clone();
+                    let sh_c = sh.clone();
+                    list = list.child(
+                        ui::list_row(("rhost-sh", i), 0, false)
+                            .min_h(px(ui::row_h()))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.new_tab(
+                                    Spec::Ssh(rc_sh.ssh_target_for_shell(Some(sh_c.clone()))),
+                                    w,
+                                    cx,
+                                );
+                            }))
+                            .child(icon(IconName::Terminal, ui::IC_SM, c(th.overlay1)))
+                            .child(ui::row_title(sh).flex_1()),
+                    );
+                }
+            }
+
+            // Section 2: Alive remote managed sessions
+            let alive_sessions: Vec<_> = rc
+                .running_agents
+                .iter()
+                .filter(|s| {
+                    s.alive
+                        && (q.is_empty()
+                            || s.title.to_ascii_lowercase().contains(&q)
+                            || s.agent_kind
+                                .as_deref()
+                                .is_some_and(|k| k.to_ascii_lowercase().contains(&q))
+                            || s.cwd.to_ascii_lowercase().contains(&q))
+                })
+                .cloned()
+                .collect();
+            if !alive_sessions.is_empty() {
+                list = list.child(
+                    ui::section_header(
+                        "sec-remote-sessions",
+                        t("remote.active_sessions_section"),
+                        Some(alive_sessions.len()),
+                        None,
+                    )
+                    .mt(px(ui::SP_2)),
+                );
+                for (i, sess) in alive_sessions.into_iter().enumerate() {
+                    let rc_s = rc.clone();
+                    let sid = sess.session_id.clone();
+                    let sub = if !sess.cwd.trim().is_empty() {
+                        sess.cwd.clone()
+                    } else {
+                        sess.agent_kind
+                            .clone()
+                            .unwrap_or_else(|| t("remote.sess_alive").to_string())
+                    };
+                    list = list.child(
+                        ui::list_row(("rhost-sess", i), 0, false)
+                            .min_h(px(ui::row2_h()))
+                            .tooltip(ui::tip(row_tip(&sess.title, &sub)))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                let existing = this
+                                    .tabs
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, t)| this.tab_in_active_context(t))
+                                    .find_map(|(ti, t)| {
+                                        t.layout.leaves().into_iter().find(|p| {
+                                            matches!(
+                                                &p.read(cx).spec,
+                                                Spec::Ssh(tg)
+                                                    if tg.p2p_session_id.as_deref()
+                                                        == Some(sid.as_str())
+                                            )
+                                        }).map(|p| (ti, p))
+                                    });
+                                if let Some((ti, p)) = existing {
+                                    this.active = ti;
+                                    this.tabs[ti].set_focused(p.clone());
+                                    this.leave_settings();
+                                    let fh = p.read(cx).focus.clone();
+                                    w.focus(&fh, cx);
+                                    cx.notify();
+                                } else {
+                                    this.new_tab(
+                                        Spec::Ssh(rc_s.ssh_target_for_session(Some(sid.clone()))),
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child(icon(IconName::SquareTerminal, ui::IC_SM, c(th.success)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .child(ui::row_title(sess.title))
+                                    .child(ui::row_meta(sub)),
+                            ),
+                    );
+                }
+            }
+
+            // Section 3: Remote saved places
+            let places: Vec<_> = rc
+                .workspace
+                .places
+                .iter()
+                .filter(|p| {
+                    p.host.is_empty()
+                        && (q.is_empty()
+                            || p.name.to_ascii_lowercase().contains(&q)
+                            || p.path.to_ascii_lowercase().contains(&q))
+                })
+                .cloned()
+                .collect();
+            if !places.is_empty() {
+                list = list.child(
+                    ui::section_header(
+                        "sec-remote-places",
+                        t("remote.places_section"),
+                        Some(places.len()),
+                        None,
+                    )
+                    .mt(px(ui::SP_2)),
+                );
+                for (i, p) in places.into_iter().enumerate() {
+                    let rc_p = rc.clone();
+                    let path = p.path.clone();
+                    list = list.child(
+                        ui::list_row(("rhost-place", i), 0, false)
+                            .min_h(px(ui::row2_h()))
+                            .tooltip(ui::tip(row_tip(&p.name, &path)))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                let shell_hint = if is_win { Some("powershell") } else { None };
+                                this.new_tab(Spec::Ssh(rc_p.ssh_target()), w, cx);
+                                if let Some(cmd) = cd_command(&path, shell_hint) {
+                                    if let Some(tab) = this.tabs.get(this.active) {
+                                        tab.focused.update(cx, |v, cx| v.queue_cd(cmd, cx));
+                                    }
+                                }
+                            }))
+                            .child(icon(IconName::Folder, ui::IC_SM, c(th.accent)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .child(ui::row_title(p.name))
+                                    .child(ui::row_meta(p.path)),
+                            ),
+                    );
+                }
+            }
+
+            // Section 4: Sanitized SSH hosts configured on the remote computer
+            let hosts: Vec<_> = rc
+                .workspace
+                .hosts
+                .iter()
+                .filter(|h| {
+                    q.is_empty()
+                        || h.name.to_ascii_lowercase().contains(&q)
+                        || h.host.to_ascii_lowercase().contains(&q)
+                        || h.user.to_ascii_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+            list = list.child(
+                ui::section_header(
+                    "sec-remote-hosts",
+                    t("remote.remote_hosts_section"),
+                    Some(hosts.len()),
+                    None,
+                )
+                .mt(px(ui::SP_2)),
+            );
+            if hosts.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(ui::PANEL_PX))
+                        .py(px(ui::SP_2))
+                        .child(ui::small(t("remote.remote_hosts_empty"))),
+                );
+            } else {
+                for (i, h) in hosts.into_iter().enumerate() {
+                    let rc_h = rc.clone();
+                    let detail = if h.user.is_empty() {
+                        format!("{}:{}", h.host, h.port)
+                    } else {
+                        format!("{}@{}:{}", h.user, h.host, h.port)
+                    };
+                    let host_ok = !h.host.trim().is_empty()
+                        && !h.host.chars().any(|c| c.is_control() || c.is_whitespace())
+                        && !h.user.chars().any(|c| c.is_control() || c.is_whitespace());
+                    let cmd_opt = host_ok.then(|| {
+                        let dest = if h.user.is_empty() {
+                            h.host.clone()
+                        } else {
+                            format!("{}@{}", h.user, h.host)
+                        };
+                        if h.port == 22 || h.port == 0 {
+                            format!("ssh {dest}\n")
+                        } else {
+                            format!("ssh -p {} {dest}\n", h.port)
+                        }
+                    });
+                    list = list.child(
+                        ui::list_row(("rhost-h", i), 0, false)
+                            .min_h(px(ui::row2_h()))
+                            .tooltip(ui::tip(row_tip(&h.name, &detail)))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.new_tab(Spec::Ssh(rc_h.ssh_target()), w, cx);
+                                if let Some(cmd) = cmd_opt.clone() {
+                                    if let Some(tab) = this.tabs.get(this.active) {
+                                        tab.focused.update(cx, |v, cx| v.queue_cd(cmd, cx));
+                                    }
+                                }
+                            }))
+                            .child(Self::entity_icon(
+                                crate::file_icon::server_icon(ui::IC_MD),
+                                0,
+                                i,
+                                None,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .child(ui::row_title(h.name))
+                                    .child(ui::row_meta(detail)),
+                            ),
+                    );
+                }
+            }
+        }
+
+        let host = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(col.child(list));
+        let width_handle = self.sb_resize_handle(cx);
+        div()
+            .relative()
+            .w(px(self.sb_width))
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .on_drag_move(
+                cx.listener(|this, ev: &gpui::DragMoveEvent<SbResize>, _w, cx| {
+                    let w = (f32::from(ev.event.position.x - ev.bounds.left()) + 2.0)
+                        .clamp(180.0, 480.0);
+                    if (w - this.sb_width).abs() >= 1.0 {
+                        this.sb_width = w;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(host)
+            .child(width_handle)
+            .into_any_element()
     }
 
     /// Left tool-window frame: fixed width; the resize handle (`sb_resize_handle`) must be appended as the last child.
@@ -1552,6 +2084,7 @@ impl Root {
         let n_agents = self
             .tabs
             .iter()
+            .filter(|t| self.tab_in_active_context(t))
             .flat_map(|t| t.layout.leaves())
             .filter(|p| p.read(cx).agent.is_some())
             .count();
@@ -2775,13 +3308,18 @@ impl Root {
                     _ => false,
                 }
         };
-        let hit = self.tabs.iter().enumerate().find_map(|(i, t)| {
-            t.layout
-                .leaves()
-                .into_iter()
-                .find(|p| same(p, cx))
-                .map(|p| (i, p))
-        });
+        let hit = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| self.tab_in_active_context(t))
+            .find_map(|(i, t)| {
+                t.layout
+                    .leaves()
+                    .into_iter()
+                    .find(|p| same(p, cx))
+                    .map(|p| (i, p))
+            });
         match hit {
             Some((i, p)) => {
                 self.active = i;

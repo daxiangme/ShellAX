@@ -15,9 +15,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{oneshot, Mutex};
 
 use crate::session_mgr::{CreateSessionOpts, SessionManager, SessionMeta};
-use crate::shell_env::{available_shells, capture_login_env, detect_installed_agent_clis};
+use crate::shell_env::{
+    available_shells, capture_login_env, default_home_dir, default_shell,
+    detect_installed_agent_clis,
+};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RemoteCapabilitiesReply {
     pub os: String,
     pub arch: String,
@@ -27,6 +31,97 @@ pub struct RemoteCapabilitiesReply {
     pub has_docker: bool,
     pub has_brew: bool,
     pub host_caps: HostCapabilities,
+    pub default_shell: Option<String>,
+    pub home_dir: Option<String>,
+    pub hostname: Option<String>,
+    pub allowed_dirs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteHostSummary {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub group: Option<String>,
+    pub os: Option<String>,
+    pub tags: Vec<String>,
+    pub icon: Option<String>,
+    pub icon_color: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteGroupSummary {
+    pub path: String,
+    pub icon: Option<String>,
+    pub icon_color: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemotePlaceSummary {
+    pub name: String,
+    pub path: String,
+    pub host: String,
+    pub group: String,
+    pub icon: Option<String>,
+    pub icon_color: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteDbSummary {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub user: String,
+    pub file_path: String,
+    pub ssh_via: String,
+    pub group: Option<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteRedisSummary {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub db: u32,
+    pub mode: String,
+    pub ssh_via: String,
+    pub group: Option<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteDockerSummary {
+    pub id: String,
+    pub name: String,
+    pub socket: String,
+    pub ssh_host: String,
+    pub group: Option<String>,
+    pub tags: Vec<String>,
+}
+
+/// Sanitized workspace metadata snapshot returned from the controlled machine.
+/// Never carries passwords, private keys, or credential tokens.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteWorkspaceSnapshot {
+    pub hosts: Vec<RemoteHostSummary>,
+    pub groups: Vec<RemoteGroupSummary>,
+    pub places: Vec<RemotePlaceSummary>,
+    pub db: Vec<RemoteDbSummary>,
+    pub redis: Vec<RemoteRedisSummary>,
+    pub docker: Vec<RemoteDockerSummary>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -71,6 +166,12 @@ pub trait HostWorkbenchProvider: Send + Sync {
     fn context_quota(&self, agent_id: &str) -> Result<Value>;
     fn pending_approvals(&self) -> Vec<ApprovalPush>;
     fn resolve_approval(&self, approval_id: u64, decision: ApprovalDecisionWire) -> Result<()>;
+    fn allowed_dirs(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn workspace_snapshot(&self) -> Result<RemoteWorkspaceSnapshot> {
+        Ok(RemoteWorkspaceSnapshot::default())
+    }
 }
 
 /// Validates that a remote session identifier has zero shell metacharacters.
@@ -323,6 +424,12 @@ async fn dispatch_rpc(
                 || env
                     .get("PATH")
                     .is_some_and(|p| std::env::split_paths(p).any(|d| d.join("brew").exists()));
+            let def_shell = default_shell().label;
+            let home_dir = Some(default_home_dir().to_string_lossy().to_string());
+            let hostname = std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("COMPUTERNAME"))
+                .ok()
+                .filter(|s| !s.trim().is_empty());
             let reply = RemoteCapabilitiesReply {
                 os: current_os_name().into(),
                 arch: std::env::consts::ARCH.into(),
@@ -332,9 +439,17 @@ async fn dispatch_rpc(
                 has_docker: host_caps.has_docker,
                 has_brew,
                 host_caps: host_caps.clone(),
+                default_shell: Some(def_shell),
+                home_dir,
+                hostname,
+                allowed_dirs: provider.allowed_dirs(),
             };
             ok_resp(id, serde_json::to_value(reply).unwrap_or(Value::Null))
         }
+        "host.workspace_snapshot" => match provider.workspace_snapshot() {
+            Ok(snap) => ok_resp(id, serde_json::to_value(snap).unwrap_or(Value::Null)),
+            Err(e) => err_resp(id, format!("{e:#}")),
+        },
         "agent.list_running" => {
             let running: Vec<RunningAgentInfo> = sessions.list_running_agents();
             let all_sessions: Vec<SessionMeta> = sessions.list();
@@ -623,6 +738,11 @@ impl AgentRpcClient {
         Ok(serde_json::from_value(v)?)
     }
 
+    pub async fn workspace_snapshot(&self) -> Result<RemoteWorkspaceSnapshot> {
+        let v = self.call("host.workspace_snapshot", Value::Null).await?;
+        Ok(serde_json::from_value(v)?)
+    }
+
     pub async fn list_running_sessions(&self) -> Result<(Vec<RunningAgentInfo>, Vec<SessionMeta>)> {
         let v = self.call("agent.list_running", Value::Null).await?;
         let agents = serde_json::from_value(
@@ -714,4 +834,96 @@ impl AgentRpcClient {
 pub fn rpc_client_from_bi(stream: shellax_p2p::node::QuicBiStream) -> Arc<AgentRpcClient> {
     let (send, recv) = stream.into_split();
     AgentRpcClient::from_split(recv, send)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SnapshotTestProvider;
+
+    impl HostWorkbenchProvider for SnapshotTestProvider {
+        fn scan_history(&self) -> Result<Vec<RemoteHistoryEntry>> {
+            Ok(Vec::new())
+        }
+        fn build_resume_argv(&self, _agent_id: &str, _session_id: &str) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn git_log_snapshot(&self, _cwd: &str, _limit: usize) -> Result<Value> {
+            Ok(Value::Null)
+        }
+        fn create_task_worktree(&self, _repo_dir: &str, _task_name: &str) -> Result<Value> {
+            Ok(Value::Null)
+        }
+        fn finish_task_worktree(&self, _worktree_dir: &str, _remove_branch: bool) -> Result<Value> {
+            Ok(Value::Null)
+        }
+        fn context_quota(&self, _agent_id: &str) -> Result<Value> {
+            Ok(Value::Null)
+        }
+        fn pending_approvals(&self) -> Vec<ApprovalPush> {
+            Vec::new()
+        }
+        fn resolve_approval(&self, _approval_id: u64, _decision: ApprovalDecisionWire) -> Result<()> {
+            Ok(())
+        }
+        fn allowed_dirs(&self) -> Vec<String> {
+            vec!["/srv/work".into()]
+        }
+        fn workspace_snapshot(&self) -> Result<RemoteWorkspaceSnapshot> {
+            Ok(RemoteWorkspaceSnapshot {
+                hosts: vec![RemoteHostSummary {
+                    name: "prod-1".into(),
+                    host: "10.0.0.5".into(),
+                    port: 2222,
+                    user: "deploy".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn remote_capabilities_deserializes_legacy_payload_without_new_fields() {
+        let legacy_json = r#"{
+            "os": "linux",
+            "arch": "x86_64",
+            "alias": "lab-box",
+            "shells": ["bash"],
+            "installed_agents": ["claude"],
+            "has_docker": true,
+            "has_brew": false,
+            "host_caps": {"shells": ["bash"], "has_docker": true, "version": "1.6.0"}
+        }"#;
+        let parsed: RemoteCapabilitiesReply = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.alias, "lab-box");
+        assert!(parsed.default_shell.is_none());
+        assert!(parsed.home_dir.is_none());
+        assert!(parsed.hostname.is_none());
+        assert!(parsed.allowed_dirs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_rpc_workspace_snapshot_roundtrip() {
+        let (s_io, c_io) = tokio::io::duplex(64 * 1024);
+        let sessions = SessionManager::new();
+        let provider: Arc<dyn HostWorkbenchProvider> = Arc::new(SnapshotTestProvider);
+        tokio::spawn(serve_agent_rpc_stream(
+            s_io,
+            sessions,
+            provider,
+            "dev-mac".into(),
+            HostCapabilities::default(),
+        ));
+        let (cr2, cw2) = tokio::io::split(c_io);
+        let client = AgentRpcClient::from_split(cr2, cw2);
+        let caps = client.capabilities().await.unwrap();
+        assert_eq!(caps.alias, "dev-mac");
+        assert_eq!(caps.allowed_dirs, vec!["/srv/work"]);
+        let snap = client.workspace_snapshot().await.unwrap();
+        assert_eq!(snap.hosts.len(), 1);
+        assert_eq!(snap.hosts[0].name, "prod-1");
+        assert_eq!(snap.hosts[0].port, 2222);
+    }
 }
