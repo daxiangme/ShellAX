@@ -747,8 +747,47 @@ impl Session {
                 let mut scroll_state = ScrollTrackState::new(size.rows);
                 let mut next_img = 1u64;
                 let mut pending: Option<Vec<u8>> = None;
+                let apply_tracked_marks = |cleared: bool, evicted: usize| {
+                    if cleared {
+                        s2.cmd_marks.lock().unwrap().clear();
+                        *s2.cmd_started_at.lock().unwrap() = None;
+                    } else if evicted > 0 {
+                        shift_cmd_marks(&mut s2.cmd_marks.lock().unwrap(), evicted);
+                    }
+                };
+                let flush_pending_sync = |parser: &mut Processor, scroll_state: &mut ScrollTrackState| {
+                    let mut t = s2.term.lock().unwrap();
+                    let mut tracked = ScrollTrackingHandler::new(&mut t, scroll_state);
+                    parser.stop_sync(&mut tracked);
+                    let cleared = tracked.cleared;
+                    let evicted = tracked.evicted;
+                    apply_tracked_marks(cleared, evicted);
+                };
                 loop {
-                    let first = match pending.take() { Some(b) => b, None => match out_rx.recv() { Ok(b) => b, Err(_) => break } };
+                    let first = match pending.take() {
+                        Some(b) => b,
+                        None => {
+                            if let Some(deadline) = parser.sync_timeout().sync_timeout() {
+                                match out_rx.recv_deadline(deadline) {
+                                    Ok(b) => b,
+                                    Err(flume::RecvTimeoutError::Timeout) => {
+                                        flush_pending_sync(&mut parser, &mut scroll_state);
+                                        let _ = wake_tx.try_send(());
+                                        continue;
+                                    }
+                                    Err(flume::RecvTimeoutError::Disconnected) => {
+                                        flush_pending_sync(&mut parser, &mut scroll_state);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                match out_rx.recv() {
+                                    Ok(b) => b,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    };
                     let first = s2.side_effects(first, &mut gfx);
                     let mut t = s2.term.lock().unwrap();
                     let advance_tracked = |t: &mut Term<Listener>,
@@ -762,12 +801,7 @@ impl Session {
                         parser.advance(&mut tracked, bytes);
                         let cleared = tracked.cleared;
                         let evicted = tracked.evicted;
-                        if cleared {
-                            s2.cmd_marks.lock().unwrap().clear();
-                            *s2.cmd_started_at.lock().unwrap() = None;
-                        } else if evicted > 0 {
-                            shift_cmd_marks(&mut s2.cmd_marks.lock().unwrap(), evicted);
-                        }
+                        apply_tracked_marks(cleared, evicted);
                     };
                     let feed = |t: &mut Term<Listener>,
                                 parser: &mut Processor,
@@ -929,7 +963,9 @@ impl Session {
                     }
                     drop(t);
                     s2.bytes.fetch_add(n as u64, Ordering::Relaxed);
-                    let _ = wake_tx.try_send(());
+                    if parser.sync_timeout().sync_timeout().is_none() {
+                        let _ = wake_tx.try_send(());
+                    }
                     if let Ok(more) = out_rx.try_recv() { pending = Some(more); }
                 }
                 s2.exited.store(true, Ordering::Release);
@@ -2437,5 +2473,26 @@ mod tests {
             assert_eq!(t.grid().cursor.point.line.0, 2);
             assert_eq!(t.grid().cursor.point.column.0, 6);
         }
+    }
+
+    #[test]
+    fn dec2026_unclosed_sync_update_flushes_after_timeout() {
+        let (sess, out, _rx) = Session::new_with_scrollback(Size { cols: 40, rows: 4 }, 10);
+        out.send(b"\x1b[?2026hHello Sync".to_vec()).unwrap();
+
+        // While the sync timeout (~150ms) has not elapsed, bytes remain buffered inside vte.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!sess.screen_text().contains("Hello Sync"));
+
+        // After the timeout expires, the parser thread must flush the buffered frame without more input.
+        let t0 = Instant::now();
+        while !sess.screen_text().contains("Hello Sync") && t0.elapsed().as_secs() < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            sess.screen_text().contains("Hello Sync"),
+            "screen did not flush after DEC 2026 timeout: {:?}",
+            sess.screen_text()
+        );
     }
 }

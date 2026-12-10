@@ -1611,7 +1611,7 @@ async fn run_shell(
         None | Some(crate::hosts::HostOs::Auto) => conn.is_windows().await,
     };
     // remote history on a separate exec channel (read-only, best effort; POSIX shells only)
-    if !is_windows && s.history_seed.lock().unwrap().is_none() {
+    if !is_windows && target.p2p_session_id.is_none() && s.history_seed.lock().unwrap().is_none() {
         if let Ok((_, body)) = conn.exec(HISTORY_CMD, Duration::from_secs(3)).await {
             *s.history_seed.lock().unwrap() = Some(String::from_utf8_lossy(&body).into_owned());
         }
@@ -1686,6 +1686,7 @@ async fn run_shell(
         }
     }
     let sz = s.size();
+    let mut last_sent_size = (sz.cols as u16, sz.rows as u16);
     ch.request_pty(
         false,
         "xterm-256color",
@@ -1704,7 +1705,11 @@ async fn run_shell(
     s.connected.store(true, Ordering::Release);
     *s.conn_error.lock().unwrap() = None;
     if !reconnect {
-        let _ = out_tx.send(b"\x1b[2K\r".to_vec());
+        if target.p2p_session_id.is_some() {
+            let _ = out_tx.send(b"\x1b[0m\x1b[?1049l\x1b[2J\x1b[3J\x1b[H".to_vec());
+        } else {
+            let _ = out_tx.send(b"\x1b[2K\r".to_vec());
+        }
     }
     let mut decoder = OutputDecoder::new(OutputEncoding::from_target(target));
     let mut exited = false;
@@ -1712,7 +1717,12 @@ async fn run_shell(
         tokio::select! {
             m = from_ui.recv_async() => match m {
                 Ok(BackendMsg::Input(b)) => { if wr.data_bytes(b).await.is_err() { return Ok(ShellEnd::Lost) } }
-                Ok(BackendMsg::Resize { cols, rows }) => { let _ = wr.window_change(cols as u32, rows as u32, 0, 0).await; }
+                Ok(BackendMsg::Resize { cols, rows }) => {
+                    if (cols, rows) != last_sent_size {
+                        last_sent_size = (cols, rows);
+                        let _ = wr.window_change(cols as u32, rows as u32, 0, 0).await;
+                    }
+                }
                 Ok(BackendMsg::Close) | Err(_) => return Ok(ShellEnd::UiGone),
             },
             m = rd.wait() => match m {
