@@ -24,9 +24,10 @@ use shellax_p2p::auth::{
     TrustedPeerRecord, TrustedPeerStore,
 };
 use shellax_p2p::discovery::{
-    spawn_discovery, DiscoveryEvent, DiscoveryHandle, LocalNodeStatus, ServerConnectionState,
+    spawn_discovery_with_proxy, DiscoveryEvent, DiscoveryHandle, LocalNodeStatus,
+    ServerConnectionState,
 };
-use shellax_p2p::network::NetworkRouteMode;
+use shellax_p2p::network::{NetworkRouteMode, ProxyConfig, ProxyMode};
 use shellax_p2p::node::P2pNode;
 use shellax_p2p::pool::P2pPool;
 use shellax_p2p_proto::peer::{PeerId, ShortId};
@@ -437,6 +438,7 @@ impl RemoteRuntime {
             }
         };
         let route_mode = parse_network_mode(&cfg.network_mode);
+        let proxy_cfg = parse_proxy_config(cfg);
         let initial_status = LocalNodeStatus {
             alias: cfg.device_alias.clone(),
             os: current_host_os_kind(),
@@ -460,7 +462,7 @@ impl RemoteRuntime {
         self.rt.spawn(async move {
             me.stop_engine();
             let relay_url = Some(uri.relay_url());
-            let node = match P2pNode::bind(node_secret, Some(&uri), route_mode).await {
+            let node = match P2pNode::bind_with_proxy(node_secret, Some(&uri), route_mode, &proxy_cfg).await {
                 Ok(n) => Arc::new(n),
                 Err(e) => {
                     let _ = me.event_tx.try_send(RemoteUiEvent::ServerState(
@@ -478,13 +480,14 @@ impl RemoteRuntime {
             let accept_task = host_runtime.start_accept_loop(&node);
 
             let (disc_tx, disc_rx) = flume::unbounded();
-            let discovery = spawn_discovery(
+            let discovery = spawn_discovery_with_proxy(
                 uri,
                 me.local_peer_id,
                 initial_status,
                 node.mem_lookup.clone(),
                 node.relay_map.clone(),
                 Some(disc_tx),
+                proxy_cfg,
             );
             let ev_tx = me.event_tx.clone();
             let hr = host_runtime.clone();
@@ -939,6 +942,16 @@ fn parse_network_mode(s: &str) -> NetworkRouteMode {
     } else {
         NetworkRouteMode::Auto
     }
+}
+
+fn parse_proxy_config(cfg: &config::RemoteConfig) -> ProxyConfig {
+    let mode = match cfg.proxy_mode.as_str() {
+        "system" => ProxyMode::System,
+        "manual" => ProxyMode::Manual,
+        _ => ProxyMode::Direct,
+    };
+    let manual_url = (!cfg.proxy_url.trim().is_empty()).then(|| cfg.proxy_url.trim().to_string());
+    ProxyConfig { mode, manual_url }
 }
 
 pub fn parse_access_mode(s: &str) -> RemoteAccessMode {

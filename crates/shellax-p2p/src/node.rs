@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::auth::{
     respond_to_auth_methods, AuthSuccess, HostAuthGate, OutboundAuth, TrustedPeerRecord,
 };
-use crate::network::NetworkRouteMode;
+use crate::network::{NetworkRouteMode, ProxyConfig};
 
 /// Bidirectional QUIC stream implementing `tokio::io::AsyncRead + AsyncWrite + Unpin + Send`.
 pub struct QuicBiStream {
@@ -129,6 +129,7 @@ pub struct P2pNode {
     pub peer_id: PeerId,
     pub mem_lookup: MemoryLookup,
     pub relay_map: RelayMap,
+    pub route_mode: NetworkRouteMode,
 }
 
 impl P2pNode {
@@ -136,6 +137,21 @@ impl P2pNode {
         secret_key_bytes: [u8; 32],
         server_uri: Option<&ServerUri>,
         route_mode: NetworkRouteMode,
+    ) -> Result<Self> {
+        Self::bind_with_proxy(
+            secret_key_bytes,
+            server_uri,
+            route_mode,
+            &ProxyConfig::default(),
+        )
+        .await
+    }
+
+    pub async fn bind_with_proxy(
+        secret_key_bytes: [u8; 32],
+        server_uri: Option<&ServerUri>,
+        route_mode: NetworkRouteMode,
+        proxy: &ProxyConfig,
     ) -> Result<Self> {
         let secret = SecretKey::from_bytes(&secret_key_bytes);
         let peer_id = PeerId::from_bytes(*secret.public().as_bytes());
@@ -172,13 +188,21 @@ impl P2pNode {
             builder = builder.relay_mode(RelayMode::Disabled);
         }
 
-        let _ = route_mode;
+        if let Some(raw_proxy) = proxy.resolve_url() {
+            if let Ok(parsed) = url::Url::parse(&raw_proxy) {
+                if matches!(parsed.scheme(), "http" | "https") {
+                    builder = builder.proxy_url(parsed);
+                }
+            }
+        }
+
         let endpoint = builder.bind().await?;
         Ok(Self {
             endpoint,
             peer_id,
             mem_lookup,
             relay_map,
+            route_mode,
         })
     }
 
@@ -202,8 +226,10 @@ impl P2pNode {
                 addrs.insert(TransportAddr::Relay(parsed));
             }
         }
-        for sa in direct_addrs {
-            addrs.insert(TransportAddr::Ip(*sa));
+        if self.route_mode == NetworkRouteMode::Auto {
+            for sa in direct_addrs {
+                addrs.insert(TransportAddr::Ip(*sa));
+            }
         }
         if !addrs.is_empty() {
             self.mem_lookup

@@ -1150,6 +1150,8 @@ pub struct RemoteConfig {
     pub host_locked: bool,
     pub access_mode: String,
     pub network_mode: String,
+    pub proxy_mode: String,
+    pub proxy_url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_dirs: Vec<String>,
     pub device_alias: String,
@@ -1157,11 +1159,38 @@ pub struct RemoteConfig {
     pub default_password_set: bool,
 }
 
-fn default_device_alias() -> String {
+fn strip_local_suffix(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.len() > 6 && trimmed[trimmed.len() - 6..].eq_ignore_ascii_case(".local") {
+        trimmed[..trimmed.len() - 6].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn default_device_alias() -> String {
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+    {
+        if out.status.success() {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    if let Some(name) = sysinfo::System::host_name()
+        .map(|s| strip_local_suffix(&s))
+        .filter(|s| !s.is_empty())
+    {
+        return name;
+    }
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
-        .map(|s| s.trim().to_string())
+        .map(|s| strip_local_suffix(&s))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "ShellAX".into())
 }
@@ -1178,6 +1207,8 @@ impl Default for RemoteConfig {
             host_locked: false,
             access_mode: "password_and_tofu".into(),
             network_mode: "auto".into(),
+            proxy_mode: "direct".into(),
+            proxy_url: String::new(),
             allowed_dirs: Vec::new(),
             device_alias: default_device_alias(),
             default_password_set: false,
@@ -1351,6 +1382,7 @@ impl Settings {
     pub fn sanitized_for_export(&self) -> Settings {
         let mut copy = self.clone();
         copy.ssh.proxy = sanitize_proxy_url(&copy.ssh.proxy).0;
+        copy.remote.proxy_url = sanitize_proxy_url(&copy.remote.proxy_url).0;
         copy.agents.recent_projects.clear();
         copy.sync.local_dir.clear();
         copy.sync.last_sync_at.clear();
@@ -1522,6 +1554,12 @@ pub fn plan_import_with_options(
                 s.ssh.proxy = current.ssh.proxy.clone();
             }
         }
+        if !current.remote.proxy_url.is_empty() {
+            let (cur_sanitized, cur_pw) = sanitize_proxy_url(&current.remote.proxy_url);
+            if cur_pw.is_some() && cur_sanitized == s.remote.proxy_url {
+                s.remote.proxy_url = current.remote.proxy_url.clone();
+            }
+        }
         s
     } else {
         current.clone()
@@ -1609,7 +1647,7 @@ fn secret_field(v: &toml::Value, path: &str) -> Option<String> {
                 ) {
                     return Some(p);
                 }
-                if p == "ssh.proxy" {
+                if p == "ssh.proxy" || p == "remote.proxy_url" {
                     if let toml::Value::String(raw) = child {
                         if sanitize_proxy_url(raw).1.is_some() {
                             return Some(p);
@@ -2181,6 +2219,9 @@ pub fn install(mut s: Settings) {
     {
         s.font.size = v;
     }
+    if s.remote.device_alias.trim().is_empty() || s.remote.device_alias.trim() == "ShellAX" {
+        s.remote.device_alias = default_device_alias();
+    }
     apply_runtime(&s);
     *CURRENT.write().unwrap() = Some(Arc::new(s));
     GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2227,6 +2268,9 @@ fn apply_runtime(s: &Settings) {
 pub fn preview(f: impl FnOnce(&mut Settings)) {
     let mut s = (*get()).clone();
     f(&mut s);
+    if s.remote.device_alias.trim().is_empty() || s.remote.device_alias.trim() == "ShellAX" {
+        s.remote.device_alias = default_device_alias();
+    }
     apply_runtime(&s);
     *CURRENT.write().unwrap() = Some(Arc::new(s));
     GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2237,6 +2281,9 @@ pub fn update(f: impl FnOnce(&mut Settings)) -> Option<String> {
     let mut s = (*get()).clone();
     f(&mut s);
     let err = s.save().err().map(|e| format!("保存失败：{e}"));
+    if s.remote.device_alias.trim().is_empty() || s.remote.device_alias.trim() == "ShellAX" {
+        s.remote.device_alias = default_device_alias();
+    }
     apply_runtime(&s);
     *CURRENT.write().unwrap() = Some(Arc::new(s));
     GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

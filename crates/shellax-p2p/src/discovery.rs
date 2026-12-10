@@ -17,7 +17,9 @@ use shellax_p2p_proto::uri::{ServerUri, TlsMode};
 use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async_tls_with_config, Connector};
+use tokio_tungstenite::{client_async_tls_with_config, Connector};
+
+use crate::network::{dial_tcp_with_proxy, ProxyConfig};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerConnectionState {
@@ -157,6 +159,26 @@ pub fn spawn_discovery(
     relay_map: RelayMap,
     event_tx: Option<flume::Sender<DiscoveryEvent>>,
 ) -> DiscoveryHandle {
+    spawn_discovery_with_proxy(
+        uri,
+        local_peer,
+        initial_status,
+        mem_lookup,
+        relay_map,
+        event_tx,
+        ProxyConfig::default(),
+    )
+}
+
+pub fn spawn_discovery_with_proxy(
+    uri: ServerUri,
+    local_peer: PeerId,
+    initial_status: LocalNodeStatus,
+    mem_lookup: MemoryLookup,
+    relay_map: RelayMap,
+    event_tx: Option<flume::Sender<DiscoveryEvent>>,
+    proxy: ProxyConfig,
+) -> DiscoveryHandle {
     let state = Arc::new(Mutex::new(ServerConnectionState::Connecting));
     let peers = Arc::new(Mutex::new(HashMap::new()));
     let local_status = Arc::new(Mutex::new(initial_status));
@@ -177,6 +199,7 @@ pub fn spawn_discovery(
             match run_once(
                 &uri,
                 local_peer,
+                &proxy,
                 &state_bg,
                 &peers_bg,
                 &status_bg,
@@ -235,6 +258,7 @@ fn set_state(
 async fn run_once(
     uri: &ServerUri,
     local_peer: PeerId,
+    proxy: &ProxyConfig,
     state: &Mutex<ServerConnectionState>,
     peers: &Mutex<HashMap<PeerId, PeerSummary>>,
     local_status: &Mutex<LocalNodeStatus>,
@@ -254,9 +278,12 @@ async fn run_once(
     req.headers_mut().insert(HDR_SIG, sig.parse()?);
 
     let connector = build_tls_connector(uri)?;
-    let (ws, _) =
-        tokio::time::timeout(Duration::from_secs(10), connect_async_tls_with_config(req, None, false, Some(connector)))
-            .await??;
+    let (ws, _) = tokio::time::timeout(Duration::from_secs(10), async {
+        let stream = dial_tcp_with_proxy(&uri.host, uri.port, proxy).await?;
+        let res = client_async_tls_with_config(req, stream, None, Some(connector)).await?;
+        anyhow::Ok(res)
+    })
+    .await??;
 
     let (mut ws_tx, mut ws_rx) = ws.split();
     let reg = {

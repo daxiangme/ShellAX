@@ -49,6 +49,7 @@ pub struct RemoteHubState {
     pub context_menu_open: bool,
 
     pub deploy_tab_compose: bool,
+    pub deploy_guide_expanded: bool,
     pub copied_seq: u64,
     pub copied_kind: &'static str,
     pub manual_expanded: bool,
@@ -60,6 +61,7 @@ pub struct RemoteHubState {
     pub udp_port_input: Entity<InputState>,
     pub server_key_input: Entity<InputState>,
     pub cert_pin_input: Entity<InputState>,
+    pub proxy_url_input: Entity<InputState>,
     pub search_input: Entity<InputState>,
     pub alias_input: Entity<InputState>,
     pub host_pw_input: Entity<InputState>,
@@ -101,6 +103,13 @@ impl RemoteHubState {
             }
             st
         });
+        let proxy_url_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder(t("remote.proxy_url_placeholder"));
+            if !cfg.proxy_url.is_empty() {
+                st.set_value(&cfg.proxy_url, window, cx);
+            }
+            st
+        });
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t("remote.search_devices")));
         let alias_input = cx.new(|cx| {
@@ -132,6 +141,7 @@ impl RemoteHubState {
             last_error: None,
             context_menu_open: false,
             deploy_tab_compose: false,
+            deploy_guide_expanded: false,
             copied_seq: 0,
             copied_kind: "",
             manual_expanded: false,
@@ -142,6 +152,7 @@ impl RemoteHubState {
             udp_port_input,
             server_key_input,
             cert_pin_input,
+            proxy_url_input,
             search_input,
             alias_input,
             host_pw_input,
@@ -366,7 +377,9 @@ impl Root {
         let copied_docker = self.remote_state.copied_kind == "docker";
         let copied_logs = self.remote_state.copied_kind == "logs";
         let manual_open = self.remote_state.manual_expanded || editing;
+        let deploy_open = self.remote_state.deploy_guide_expanded;
         let me = cx.entity().downgrade();
+        let me_deploy = me.clone();
 
         let card_box = |id: &'static str| {
             div()
@@ -461,397 +474,513 @@ impl Root {
             ("compose".to_string(), "Docker Compose".to_string()),
         ];
 
-        div()
+        let docker_body = |cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(ui::SP_3))
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(ui::R_SUB))
+                        .bg(crate::theme::input_bg())
+                        .border_1()
+                        .border_color(crate::theme::control_border())
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h(px(32.))
+                                .px(px(ui::SP_3))
+                                .bg(crate::theme::sub_bg())
+                                .border_b_1()
+                                .border_color(crate::theme::divider())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(icon(
+                                            if compose {
+                                                IconName::Container
+                                            } else {
+                                                IconName::Terminal
+                                            },
+                                            ui::IC_XS,
+                                            c(th.overlay1),
+                                        ))
+                                        .child(
+                                            div()
+                                                .font_family(ui::mono_family())
+                                                .text_size(px(ui::fs_caption()))
+                                                .text_color(c(th.subtext))
+                                                .child(if compose {
+                                                    "docker-compose.yml"
+                                                } else {
+                                                    "docker run"
+                                                }),
+                                        ),
+                                )
+                                .child(copy_btn(
+                                    "remote-copy-docker",
+                                    copied_docker,
+                                    "docker",
+                                    snippet,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .px(px(ui::SP_3))
+                                .py(px(10.))
+                                .font_family(ui::mono_family())
+                                .text_size(px(ui::fs_mono()))
+                                .line_height(px(ui::lh(ui::fs_mono()) + 2.))
+                                .text_color(c(th.text))
+                                .child(snippet),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(ui::SP_3))
+                        .py(px(7.))
+                        .rounded(px(ui::R_MD))
+                        .bg(crate::theme::sub_bg())
+                        .border_1()
+                        .border_color(crate::theme::divider())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(ui::SP_2))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(ui::SP_2))
+                                .child(ui::small(t("remote.step1_logs_label")))
+                                .child(
+                                    div()
+                                        .font_family(ui::mono_family())
+                                        .text_size(px(ui::fs_mono()))
+                                        .text_color(c(th.text))
+                                        .child(DOCKER_LOGS_SNIPPET),
+                                ),
+                        )
+                        .child(copy_btn(
+                            "remote-copy-logs",
+                            copied_logs,
+                            "logs",
+                            DOCKER_LOGS_SNIPPET,
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(icon(IconName::Lock, ui::IC_XS, c(th.overlay1)))
+                        .child(ui::small(t("remote.step1_security_note"))),
+                )
+        };
+
+        let header = div()
             .flex()
             .flex_col()
-            .gap(px(ui::SP_4))
-            // Hero Header + highlight pills
+            .gap(px(ui::SP_3))
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .justify_between()
                     .gap(px(ui::SP_3))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
                             .gap(px(ui::SP_3))
                             .child(
                                 div()
+                                    .size(px(if editing { 36. } else { 44. }))
+                                    .rounded(px(if editing { ui::R_LG } else { ui::R_XL }))
+                                    .bg(selected_bg())
+                                    .border_1()
+                                    .border_color(c(th.accent).opacity(0.24))
                                     .flex()
                                     .items_center()
-                                    .gap(px(ui::SP_3))
-                                    .child(
-                                        div()
-                                            .size(px(44.))
-                                            .rounded(px(ui::R_XL))
-                                            .bg(selected_bg())
-                                            .border_1()
-                                            .border_color(c(th.accent).opacity(0.24))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icon(
-                                                IconName::Globe,
-                                                ui::IC_LG,
-                                                c(th.accent),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(3.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(ui::fs_title() + 2.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(c(th.text))
-                                                    .child(t("remote.onboarding_title")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(ui::fs_small()))
-                                                    .text_color(c(th.subtext))
-                                                    .child(t("remote.onboarding_subtitle")),
-                                            ),
-                                    ),
-                            )
-                            .when(editing, |d| {
-                                d.child(
-                                    ui::button("remote-edit-back", t("ui.cancel"), 0).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.remote_state.edit_server_open = false;
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(ui::SP_2))
-                            .child(highlight_pill(
-                                IconName::Zap,
-                                t("remote.pill_p2p").to_string(),
-                            ))
-                            .child(highlight_pill(
-                                IconName::ShieldCheck,
-                                t("remote.pill_e2e").to_string(),
-                            ))
-                            .child(highlight_pill(
-                                IconName::Bot,
-                                t("remote.pill_agent").to_string(),
-                            )),
-                    ),
-            )
-            // Step 1: Docker quick start
-            .child(
-                card_box("remote-step-1")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(ui::SP_2))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(ui::SP_2))
-                                    .child(step_badge("1"))
-                                    .child(
-                                        div()
-                                            .text_size(px(ui::fs_body()))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(t("remote.step1_title")),
-                                    ),
-                            )
-                            .child(ui::segmented(
-                                "remote-deploy-tab",
-                                &deploy_tabs,
-                                if compose { "compose" } else { "run" },
-                                move |val, _, cx| {
-                                    let _ = me.update(cx, |this, cx| {
-                                        this.remote_state.deploy_tab_compose = val == "compose";
-                                        cx.notify();
-                                    });
-                                },
-                            )),
-                    )
-                    .child(ui::small(t("remote.step1_desc")))
-                    .child(
-                        div()
-                            .w_full()
-                            .rounded(px(ui::R_SUB))
-                            .bg(crate::theme::input_bg())
-                            .border_1()
-                            .border_color(crate::theme::control_border())
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h(px(32.))
-                                    .px(px(ui::SP_3))
-                                    .bg(crate::theme::sub_bg())
-                                    .border_b_1()
-                                    .border_color(crate::theme::divider())
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(icon(
-                                                if compose {
-                                                    IconName::Container
-                                                } else {
-                                                    IconName::Terminal
-                                                },
-                                                ui::IC_XS,
-                                                c(th.overlay1),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .font_family(ui::mono_family())
-                                                    .text_size(px(ui::fs_caption()))
-                                                    .text_color(c(th.subtext))
-                                                    .child(if compose {
-                                                        "docker-compose.yml"
-                                                    } else {
-                                                        "docker run"
-                                                    }),
-                                            ),
-                                    )
-                                    .child(copy_btn(
-                                        "remote-copy-docker",
-                                        copied_docker,
-                                        "docker",
-                                        snippet,
-                                        cx,
+                                    .justify_center()
+                                    .child(icon(
+                                        if editing {
+                                            IconName::Server
+                                        } else {
+                                            IconName::Globe
+                                        },
+                                        if editing { ui::IC_MD } else { ui::IC_LG },
+                                        c(th.accent),
                                     )),
                             )
                             .child(
                                 div()
-                                    .px(px(ui::SP_3))
-                                    .py(px(10.))
-                                    .font_family(ui::mono_family())
-                                    .text_size(px(ui::fs_mono()))
-                                    .line_height(px(ui::lh(ui::fs_mono()) + 2.))
-                                    .text_color(c(th.text))
-                                    .child(snippet),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .text_size(px(if editing {
+                                                ui::fs_title()
+                                            } else {
+                                                ui::fs_title() + 2.
+                                            }))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(th.text))
+                                            .child(if editing {
+                                                t("remote.edit_server_title")
+                                            } else {
+                                                t("remote.onboarding_title")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(ui::fs_small()))
+                                            .text_color(c(th.subtext))
+                                            .child(if editing {
+                                                t("remote.edit_server_subtitle")
+                                            } else {
+                                                t("remote.onboarding_subtitle")
+                                            }),
+                                    ),
                             ),
                     )
+                    .when(editing, |d| {
+                        d.child(
+                            ui::button("remote-edit-back", t("ui.cancel"), 0).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.remote_state.edit_server_open = false;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    }),
+            )
+            .when(!editing, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(ui::SP_2))
+                        .child(highlight_pill(
+                            IconName::Zap,
+                            t("remote.pill_p2p").to_string(),
+                        ))
+                        .child(highlight_pill(
+                            IconName::ShieldCheck,
+                            t("remote.pill_e2e").to_string(),
+                        ))
+                        .child(highlight_pill(
+                            IconName::Bot,
+                            t("remote.pill_agent").to_string(),
+                        )),
+                )
+            });
+
+        let disable_btn = cfg.enabled && !cfg.server_url.is_empty();
+        let config_card = card_box("remote-step-2")
+            .when(!editing, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(ui::SP_2))
+                        .child(step_badge("2"))
+                        .child(
+                            div()
+                                .text_size(px(ui::fs_body()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(t("remote.step2_title")),
+                        ),
+                )
+                .child(ui::small(t("remote.step2_desc")))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(ui::SP_2))
+                    .child(div().flex_1().child(ui::text_field(
+                        &self.remote_state.uri_input,
+                        !editing,
+                    )))
                     .child(
+                        ui::button(
+                            "remote-uri-connect",
+                            if editing {
+                                t("remote.reimport_connect")
+                            } else {
+                                t("remote.parse_connect")
+                            },
+                            1,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            let raw = this.remote_state.uri_input.read(cx).value().to_string();
+                            this.import_shellax_uri(&raw, w, cx);
+                        })),
+                    ),
+            )
+            .when(!editing, |d| {
+                d.child(
+                    div()
+                        .id("remote-manual-toggle")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .text_size(px(ui::fs_small()))
+                        .text_color(c(th.accent))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.remote_state.manual_expanded =
+                                !this.remote_state.manual_expanded;
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            if manual_open {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            },
+                            ui::IC_XS,
+                            c(th.accent),
+                        ))
+                        .child(t("remote.manual_config_toggle")),
+                )
+            })
+            .when(manual_open, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(ui::SP_2))
+                        .pt(px(ui::SP_3))
+                        .border_t_1()
+                        .border_color(crate::theme::divider())
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(ui::SP_2))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(ui::small(t("remote.field_server_url")))
+                                        .child(ui::text_field(
+                                            &self.remote_state.server_url_input,
+                                            false,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(120.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(ui::small(t("remote.field_udp_port")))
+                                        .child(ui::text_field(
+                                            &self.remote_state.udp_port_input,
+                                            false,
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(ui::small(t("remote.field_server_key")))
+                                .child(ui::text_field(
+                                    &self.remote_state.server_key_input,
+                                    false,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(ui::small(t("remote.field_cert_pin")))
+                                .child(ui::text_field(
+                                    &self.remote_state.cert_pin_input,
+                                    false,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(ui::SP_1))
+                                .child(if disable_btn {
+                                    ui::button(
+                                        "remote-disconnect-server",
+                                        t("remote.disable_service"),
+                                        2,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let mut next = config::get().remote.clone();
+                                        next.enabled = false;
+                                        let next_c = next.clone();
+                                        this.report(config::update(|s| s.remote = next), cx);
+                                        this.remote_state.edit_server_open = false;
+                                        if let Some(rt) = &this.remote_rt {
+                                            rt.sync_from_config(&next_c);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                })
+                                .child(
+                                    ui::button(
+                                        "remote-save-manual",
+                                        t("remote.save_and_connect"),
+                                        1,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_manual_server_config(cx);
+                                    })),
+                                ),
+                        ),
+                )
+            });
+
+        if editing {
+            let deploy_collapse = card_box("remote-deploy-collapse")
+                .child(
+                    div()
+                        .id("remote-deploy-toggle")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(ui::SP_2))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.remote_state.deploy_guide_expanded =
+                                !this.remote_state.deploy_guide_expanded;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(ui::SP_2))
+                                .child(icon(IconName::Container, ui::IC_SM, c(th.subtext)))
+                                .child(
+                                    div()
+                                        .text_size(px(ui::fs_small()))
+                                        .text_color(c(th.subtext))
+                                        .child(t("remote.deploy_guide_toggle")),
+                                ),
+                        )
+                        .child(icon(
+                            if deploy_open {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            },
+                            ui::IC_XS,
+                            c(th.subtext),
+                        )),
+                )
+                .when(deploy_open, |d| {
+                    d.child(
                         div()
-                            .w_full()
-                            .px(px(ui::SP_3))
-                            .py(px(7.))
-                            .rounded(px(ui::R_MD))
-                            .bg(crate::theme::sub_bg())
-                            .border_1()
-                            .border_color(crate::theme::divider())
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(ui::SP_2))
+                            .flex_col()
+                            .gap(px(ui::SP_3))
+                            .pt(px(ui::SP_3))
+                            .border_t_1()
+                            .border_color(crate::theme::divider())
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
+                                    .justify_between()
                                     .gap(px(ui::SP_2))
-                                    .child(ui::small(t("remote.step1_logs_label")))
-                                    .child(
-                                        div()
-                                            .font_family(ui::mono_family())
-                                            .text_size(px(ui::fs_mono()))
-                                            .text_color(c(th.text))
-                                            .child(DOCKER_LOGS_SNIPPET),
-                                    ),
+                                    .child(ui::small(t("remote.step1_desc")))
+                                    .child(ui::segmented(
+                                        "remote-deploy-tab-edit",
+                                        &deploy_tabs,
+                                        if compose { "compose" } else { "run" },
+                                        move |val, _, cx| {
+                                            let _ = me_deploy.update(cx, |this, cx| {
+                                                this.remote_state.deploy_tab_compose =
+                                                    val == "compose";
+                                                cx.notify();
+                                            });
+                                        },
+                                    )),
                             )
-                            .child(copy_btn(
-                                "remote-copy-logs",
-                                copied_logs,
-                                "logs",
-                                DOCKER_LOGS_SNIPPET,
-                                cx,
-                            )),
+                            .child(docker_body(cx)),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(icon(IconName::Lock, ui::IC_XS, c(th.overlay1)))
-                            .child(ui::small(t("remote.step1_security_note"))),
-                    ),
-            )
-            // Step 2: Import shellax:// URI or manual form
+                });
+
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(ui::SP_4))
+                .child(header)
+                .child(config_card)
+                .child(deploy_collapse)
+                .into_any_element();
+        }
+
+        let step1_card = card_box("remote-step-1")
             .child(
-                card_box("remote-step-2")
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(ui::SP_2))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(ui::SP_2))
-                            .child(step_badge("2"))
+                            .child(step_badge("1"))
                             .child(
                                 div()
                                     .text_size(px(ui::fs_body()))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(t("remote.step2_title")),
+                                    .child(t("remote.step1_title")),
                             ),
                     )
-                    .child(ui::small(t("remote.step2_desc")))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(ui::SP_2))
-                            .child(div().flex_1().child(ui::text_field(
-                                &self.remote_state.uri_input,
-                                true,
-                            )))
-                            .child(
-                                ui::button("remote-uri-connect", t("remote.parse_connect"), 1)
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        let raw = this.remote_state.uri_input.read(cx).value().to_string();
-                                        this.import_shellax_uri(&raw, w, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("remote-manual-toggle")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .cursor_pointer()
-                            .text_size(px(ui::fs_small()))
-                            .text_color(c(th.accent))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.remote_state.manual_expanded =
-                                    !this.remote_state.manual_expanded;
+                    .child(ui::segmented(
+                        "remote-deploy-tab",
+                        &deploy_tabs,
+                        if compose { "compose" } else { "run" },
+                        move |val, _, cx| {
+                            let _ = me.update(cx, |this, cx| {
+                                this.remote_state.deploy_tab_compose = val == "compose";
                                 cx.notify();
-                            }))
-                            .child(icon(
-                                if manual_open {
-                                    IconName::ChevronUp
-                                } else {
-                                    IconName::ChevronDown
-                                },
-                                ui::IC_XS,
-                                c(th.accent),
-                            ))
-                            .child(t("remote.manual_config_toggle")),
-                    )
-                    .when(manual_open, |d| {
-                        let disable_btn = cfg.enabled && !cfg.server_url.is_empty();
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(ui::SP_2))
-                                .pt(px(ui::SP_3))
-                                .border_t_1()
-                                .border_color(crate::theme::divider())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(ui::SP_2))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(4.))
-                                                .child(ui::small(t("remote.field_server_url")))
-                                                .child(ui::text_field(
-                                                    &self.remote_state.server_url_input,
-                                                    false,
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(120.))
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(4.))
-                                                .child(ui::small(t("remote.field_udp_port")))
-                                                .child(ui::text_field(
-                                                    &self.remote_state.udp_port_input,
-                                                    false,
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.))
-                                        .child(ui::small(t("remote.field_server_key")))
-                                        .child(ui::text_field(
-                                            &self.remote_state.server_key_input,
-                                            false,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.))
-                                        .child(ui::small(t("remote.field_cert_pin")))
-                                        .child(ui::text_field(
-                                            &self.remote_state.cert_pin_input,
-                                            false,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .pt(px(ui::SP_1))
-                                        .child(if disable_btn {
-                                            ui::button(
-                                                "remote-disconnect-server",
-                                                t("remote.disable_service"),
-                                                2,
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let mut next = config::get().remote.clone();
-                                                next.enabled = false;
-                                                let next_c = next.clone();
-                                                this.report(config::update(|s| s.remote = next), cx);
-                                                this.remote_state.edit_server_open = false;
-                                                if let Some(rt) = &this.remote_rt {
-                                                    rt.sync_from_config(&next_c);
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .into_any_element()
-                                        } else {
-                                            div().into_any_element()
-                                        })
-                                        .child(
-                                            ui::button(
-                                                "remote-save-manual",
-                                                t("remote.save_and_connect"),
-                                                1,
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_manual_server_config(cx);
-                                            })),
-                                        ),
-                                ),
-                        )
-                    }),
+                            });
+                        },
+                    )),
             )
+            .child(ui::small(t("remote.step1_desc")))
+            .child(docker_body(cx));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(ui::SP_4))
+            .child(header)
+            .child(step1_card)
+            .child(config_card)
             .into_any_element()
     }
 
@@ -915,6 +1044,11 @@ impl Root {
             t("remote.net_relay_only")
         } else {
             t("remote.net_auto")
+        };
+        let proxy_suffix = match cfg.proxy_mode.as_str() {
+            "system" => format!(" · {}", t("remote.proxy_system")),
+            "manual" => format!(" · {}", t("remote.proxy_manual")),
+            _ => String::new(),
         };
         let guests = self.remote_state.active_guests.len();
         let host_on = cfg.host_enabled && !cfg.host_locked;
@@ -1009,7 +1143,7 @@ impl Root {
                                             .text_size(px(ui::fs_small()))
                                             .text_color(c(th.subtext))
                                             .child(tf("remote.latency_ms", &[("ms", &rtt_text)]))
-                                            .child(format!("· {net_label}")),
+                                            .child(format!("· {net_label}{proxy_suffix}")),
                                     )
                                     .when_some(err_detail, |d, e| {
                                         d.child(ui::notice(ui::Notice::Warn, e))
@@ -1040,7 +1174,30 @@ impl Root {
                                             t("remote.edit_server"),
                                             0,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            let cur_cfg = config::get().remote.clone();
+                                            this.remote_state.server_url_input.update(cx, |s, cx| {
+                                                s.set_value(&cur_cfg.server_url, w, cx);
+                                            });
+                                            this.remote_state.udp_port_input.update(cx, |s, cx| {
+                                                s.set_value(cur_cfg.udp_port.to_string(), w, cx);
+                                            });
+                                            this.remote_state.cert_pin_input.update(cx, |s, cx| {
+                                                s.set_value(
+                                                    cur_cfg.cert_pin_sha256.as_deref().unwrap_or(""),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                            if let Some(k) = load_secret(SECRET_SERVER_KEY) {
+                                                this.remote_state.server_key_input.update(
+                                                    cx,
+                                                    |s, cx| {
+                                                        s.set_value(k, w, cx);
+                                                    },
+                                                );
+                                            }
+                                            this.remote_state.deploy_guide_expanded = false;
                                             this.remote_state.edit_server_open = true;
                                             cx.notify();
                                         })),
@@ -1157,7 +1314,24 @@ impl Root {
                                             t("remote.security_settings"),
                                             0,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            let cur_cfg = config::get().remote.clone();
+                                            this.remote_state.alias_input.update(cx, |s, cx| {
+                                                s.set_value(&cur_cfg.device_alias, w, cx);
+                                            });
+                                            this.remote_state.proxy_url_input.update(cx, |s, cx| {
+                                                s.set_value(&cur_cfg.proxy_url, w, cx);
+                                            });
+                                            this.remote_state.allowed_dirs_input.update(
+                                                cx,
+                                                |s, cx| {
+                                                    s.set_value(
+                                                        cur_cfg.allowed_dirs.join(", "),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                },
+                                            );
                                             this.remote_state.security_modal_open = true;
                                             cx.notify();
                                         })),
@@ -1424,9 +1598,37 @@ impl Root {
     ) -> AnyElement {
         let th = cur();
         let mode = cfg.access_mode.clone();
-        let net_mode = cfg.network_mode.clone();
+        let net_mode = if cfg.network_mode == "relay_only" {
+            "relay_only"
+        } else {
+            "auto"
+        };
+        let proxy_mode = match cfg.proxy_mode.as_str() {
+            "system" => "system",
+            "manual" => "manual",
+            _ => "direct",
+        };
         let has_pw = cfg.default_password_set;
         let trusted = self.trusted_peers_snapshot();
+
+        let access_opts = vec![
+            ("password_and_tofu".to_string(), t("remote.mode_both").to_string()),
+            ("password_only".to_string(), t("remote.mode_password_only").to_string()),
+            ("tofu_only".to_string(), t("remote.mode_tofu_only").to_string()),
+        ];
+        let route_opts = vec![
+            ("auto".to_string(), t("remote.net_auto_short").to_string()),
+            ("relay_only".to_string(), t("remote.net_relay_short").to_string()),
+        ];
+        let proxy_opts = vec![
+            ("direct".to_string(), t("remote.proxy_direct").to_string()),
+            ("system".to_string(), t("remote.proxy_system").to_string()),
+            ("manual".to_string(), t("remote.proxy_manual").to_string()),
+        ];
+
+        let me_access = cx.entity().downgrade();
+        let me_route = cx.entity().downgrade();
+        let me_proxy = cx.entity().downgrade();
 
         let card = ui::card(520.)
             .child(ui::dialog_header(
@@ -1460,63 +1662,23 @@ impl Root {
                             .flex_col()
                             .gap(px(6.))
                             .child(ui::small(t("remote.field_access_mode")))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(ui::SP_2))
-                                    .child(
-                                        ui::button_sm(
-                                            "sec-mode-both",
-                                            t("remote.mode_both"),
-                                            if mode == "password_and_tofu" { 4 } else { 0 },
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let mut c_cfg = config::get().remote.clone();
-                                            c_cfg.access_mode = "password_and_tofu".into();
-                                            let nc = c_cfg.clone();
-                                            this.report(config::update(|s| s.remote = c_cfg), cx);
-                                            if let Some(rt) = &this.remote_rt {
-                                                rt.apply_host_policy(&nc);
-                                            }
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        ui::button_sm(
-                                            "sec-mode-pw",
-                                            t("remote.mode_password_only"),
-                                            if mode == "password_only" { 4 } else { 0 },
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let mut c_cfg = config::get().remote.clone();
-                                            c_cfg.access_mode = "password_only".into();
-                                            let nc = c_cfg.clone();
-                                            this.report(config::update(|s| s.remote = c_cfg), cx);
-                                            if let Some(rt) = &this.remote_rt {
-                                                rt.apply_host_policy(&nc);
-                                            }
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        ui::button_sm(
-                                            "sec-mode-tofu",
-                                            t("remote.mode_tofu_only"),
-                                            if mode == "tofu_only" { 4 } else { 0 },
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let mut c_cfg = config::get().remote.clone();
-                                            c_cfg.access_mode = "tofu_only".into();
-                                            let nc = c_cfg.clone();
-                                            this.report(config::update(|s| s.remote = c_cfg), cx);
-                                            if let Some(rt) = &this.remote_rt {
-                                                rt.apply_host_policy(&nc);
-                                            }
-                                            cx.notify();
-                                        })),
-                                    ),
-                            ),
+                            .child(ui::segmented(
+                                "sec-access-mode",
+                                &access_opts,
+                                &mode,
+                                move |val, _, cx| {
+                                    let _ = me_access.update(cx, |this, cx| {
+                                        let mut c_cfg = config::get().remote.clone();
+                                        c_cfg.access_mode = val;
+                                        let nc = c_cfg.clone();
+                                        this.report(config::update(|s| s.remote = c_cfg), cx);
+                                        if let Some(rt) = &this.remote_rt {
+                                            rt.apply_host_policy(&nc);
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -1563,46 +1725,74 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(6.))
-                            .child(ui::small(t("remote.field_network_mode")))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(ui::SP_2))
-                                    .child(
-                                        ui::button_sm(
-                                            "sec-net-auto",
-                                            t("remote.net_auto"),
-                                            if net_mode != "relay_only" { 4 } else { 0 },
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let mut c_cfg = config::get().remote.clone();
-                                            c_cfg.network_mode = "auto".into();
-                                            let nc = c_cfg.clone();
-                                            this.report(config::update(|s| s.remote = c_cfg), cx);
+                            .child(ui::small(t("remote.field_route_mode")))
+                            .child(ui::segmented(
+                                "sec-route-mode",
+                                &route_opts,
+                                net_mode,
+                                move |val, _, cx| {
+                                    let _ = me_route.update(cx, |this, cx| {
+                                        let mut c_cfg = config::get().remote.clone();
+                                        c_cfg.network_mode = val;
+                                        let nc = c_cfg.clone();
+                                        this.report(config::update(|s| s.remote = c_cfg), cx);
+                                        if let Some(rt) = &this.remote_rt {
+                                            rt.sync_from_config(&nc);
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(ui::small(t("remote.field_proxy_mode")))
+                            .child(ui::segmented(
+                                "sec-proxy-mode",
+                                &proxy_opts,
+                                proxy_mode,
+                                move |val, _, cx| {
+                                    let _ = me_proxy.update(cx, |this, cx| {
+                                        let mut c_cfg = config::get().remote.clone();
+                                        c_cfg.proxy_mode = val.clone();
+                                        let typed_url = this
+                                            .remote_state
+                                            .proxy_url_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        if val == "manual" && !typed_url.is_empty() {
+                                            c_cfg.proxy_url = typed_url;
+                                        }
+                                        let should_sync = val != "manual" || !c_cfg.proxy_url.is_empty();
+                                        let nc = c_cfg.clone();
+                                        this.report(config::update(|s| s.remote = c_cfg), cx);
+                                        if should_sync {
                                             if let Some(rt) = &this.remote_rt {
                                                 rt.sync_from_config(&nc);
                                             }
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        ui::button_sm(
-                                            "sec-net-relay",
-                                            t("remote.net_relay_only"),
-                                            if net_mode == "relay_only" { 4 } else { 0 },
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let mut c_cfg = config::get().remote.clone();
-                                            c_cfg.network_mode = "relay_only".into();
-                                            let nc = c_cfg.clone();
-                                            this.report(config::update(|s| s.remote = c_cfg), cx);
-                                            if let Some(rt) = &this.remote_rt {
-                                                rt.sync_from_config(&nc);
-                                            }
-                                            cx.notify();
-                                        })),
-                                    ),
-                            ),
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .when(proxy_mode == "system", |d| {
+                                let detected = shellax_p2p::network::detect_system_proxy();
+                                let msg = match detected {
+                                    Some(u) => tf("remote.proxy_system_detected", &[("url", &u)]),
+                                    None => t("remote.proxy_system_none").to_string(),
+                                };
+                                d.child(ui::small(msg))
+                                    .child(ui::small(t("remote.proxy_hint")))
+                            })
+                            .when(proxy_mode == "manual", |d| {
+                                d.child(ui::text_field(&self.remote_state.proxy_url_input, false))
+                                    .child(ui::small(t("remote.proxy_hint")))
+                            }),
                     )
                     .child(
                         div()
@@ -1665,6 +1855,13 @@ impl Root {
                                 .read(cx)
                                 .value()
                                 .to_string();
+                            let new_proxy_url = this
+                                .remote_state
+                                .proxy_url_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_string();
                             let dirs_raw = this
                                 .remote_state
                                 .allowed_dirs_input
@@ -1682,6 +1879,8 @@ impl Root {
                             if !new_alias.is_empty() {
                                 c_cfg.device_alias = new_alias;
                             }
+                            let proxy_changed = new_proxy_url != c_cfg.proxy_url;
+                            c_cfg.proxy_url = new_proxy_url;
                             c_cfg.allowed_dirs = dirs;
                             if !new_pw.is_empty() {
                                 match HostPasswordHash::create(&new_pw) {
@@ -1703,7 +1902,11 @@ impl Root {
                             let nc = c_cfg.clone();
                             this.report(config::update(|s| s.remote = c_cfg), cx);
                             if let Some(rt) = &this.remote_rt {
-                                rt.apply_host_policy(&nc);
+                                if proxy_changed {
+                                    rt.sync_from_config(&nc);
+                                } else {
+                                    rt.apply_host_policy(&nc);
+                                }
                             }
                             this.remote_state.security_modal_open = false;
                             this.toast(t("remote.security_saved").into(), cx);
