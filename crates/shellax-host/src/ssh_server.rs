@@ -203,7 +203,9 @@ impl Handler for EmbeddedSshHandler {
             st.cols = (col_width as u16).max(1);
             st.rows = (row_height as u16).max(1);
             if let Some(ms) = &st.attached {
-                ms.resize(st.cols, st.rows);
+                if ms.dims() != (st.cols, st.rows) {
+                    ms.resize(st.cols, st.rows);
+                }
             }
             session.channel_success(channel)?;
         }
@@ -248,10 +250,28 @@ impl Handler for EmbeddedSshHandler {
             .cfg
             .sessions
             .get_or_create(requested_sid.as_deref(), opts)?;
-        ms.resize(st.cols, st.rows);
+
+        // Subscribe BEFORE starting/resizing so no initial bytes or resize redraws slip past.
+        let (raw_snapshot, snap_end, mut rx) = ms.attach(None);
+        let started_now = match ms.ensure_started(st.cols, st.rows) {
+            Ok(started) => started,
+            Err(e) => {
+                session.channel_failure(channel)?;
+                return Err(e);
+            }
+        };
+        let snapshot = if started_now {
+            Vec::new()
+        } else {
+            if ms.dims() == (st.cols, st.rows) {
+                ms.nudge_redraw(st.cols, st.rows);
+            } else {
+                ms.resize(st.cols, st.rows);
+            }
+            crate::session_mgr::strip_terminal_queries(&raw_snapshot)
+        };
         st.attached = Some(ms.clone());
 
-        let (snapshot, _next_off, mut rx) = ms.attach(None);
         let handle = session.handle();
         let (detach_tx, mut detach_rx) = oneshot::channel();
         st.detach_tx = Some(detach_tx);
@@ -262,13 +282,21 @@ impl Handler for EmbeddedSshHandler {
             if !snapshot.is_empty() && handle.data(channel, snapshot).await.is_err() {
                 return;
             }
+            let mut sent_until = snap_end;
             loop {
                 tokio::select! {
                     _ = &mut detach_rx => break,
                     chunk = rx.recv() => {
                         match chunk {
                             Ok(c) => {
-                                if !c.bytes.is_empty() && handle.data(channel, c.bytes.to_vec()).await.is_err() {
+                                let c_end = c.offset.saturating_add(c.bytes.len() as u64);
+                                if c_end <= sent_until {
+                                    continue;
+                                }
+                                let skip = sent_until.saturating_sub(c.offset) as usize;
+                                let slice = &c.bytes[skip.min(c.bytes.len())..];
+                                sent_until = c_end;
+                                if !slice.is_empty() && handle.data(channel, slice.to_vec()).await.is_err() {
                                     break;
                                 }
                             }

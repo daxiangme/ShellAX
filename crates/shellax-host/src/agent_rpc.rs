@@ -125,6 +125,7 @@ pub struct RemoteWorkspaceSnapshot {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LaunchAgentParams {
     pub agent_id: Option<String>,
     pub program: Option<String>,
@@ -133,9 +134,11 @@ pub struct LaunchAgentParams {
     pub title: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
+    pub defer_start: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ResumeAgentParams {
     pub agent_id: String,
     pub session_id: String,
@@ -143,6 +146,7 @@ pub struct ResumeAgentParams {
     pub title: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
+    pub defer_start: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +162,15 @@ pub struct RemoteHistoryEntry {
     pub branch: Option<String>,
     pub messages: u32,
     pub started_at_unix: i64,
+    pub first_prompt: Option<String>,
+    pub last_prompt: Option<String>,
+    pub ctx_used: Option<u64>,
+    pub ctx_window: Option<u64>,
+    pub ctx_reset: bool,
+    pub last_speed_tps_x10: Option<u32>,
+    pub last_output_tokens: Option<u64>,
+    pub last_turn_ms: Option<u64>,
+    pub parent_id: Option<String>,
 }
 
 /// Pluggable workbench provider supplied by the host desktop app (`ShellaxWorkbenchProvider`)
@@ -169,6 +182,9 @@ pub trait HostWorkbenchProvider: Send + Sync {
     fn create_task_worktree(&self, repo_dir: &str, task_name: &str) -> Result<Value>;
     fn finish_task_worktree(&self, worktree_dir: &str, remove_branch: bool) -> Result<Value>;
     fn context_quota(&self, agent_id: &str) -> Result<Value>;
+    fn context_breakdown(&self, _agent_id: &str, _session_id: &str) -> Result<Value> {
+        Ok(Value::Null)
+    }
     fn pending_approvals(&self) -> Vec<ApprovalPush>;
     fn resolve_approval(&self, approval_id: u64, decision: ApprovalDecisionWire) -> Result<()>;
     fn allowed_dirs(&self) -> Vec<String> {
@@ -241,6 +257,9 @@ impl HostWorkbenchProvider for DefaultWorkbenchProvider {
             "claude" | "claude_code" => vec!["claude".into(), "--resume".into(), session_id.into()],
             "codex" => vec!["codex".into(), "resume".into(), session_id.into()],
             "gemini" | "gemini_cli" => vec!["gemini".into(), "--resume".into(), session_id.into()],
+            "opencode" | "open-code" => {
+                vec!["opencode".into(), "--session".into(), session_id.into()]
+            }
             other if !other.is_empty()
                 && other
                     .bytes()
@@ -484,6 +503,7 @@ async fn dispatch_rpc(
                 agent_kind,
                 cols: params.cols.unwrap_or(120),
                 rows: params.rows.unwrap_or(36),
+                defer_start: params.defer_start,
                 ..Default::default()
             };
             match sessions.create_session(opts) {
@@ -504,6 +524,7 @@ async fn dispatch_rpc(
             let program = argv[0].clone();
             let args = argv[1..].to_vec();
             let opts = CreateSessionOpts {
+                orig_session_id: Some(params.session_id.clone()),
                 title: Some(
                     params
                         .title
@@ -515,6 +536,7 @@ async fn dispatch_rpc(
                 agent_kind: Some(params.agent_id),
                 cols: params.cols.unwrap_or(120),
                 rows: params.rows.unwrap_or(36),
+                defer_start: params.defer_start,
                 ..Default::default()
             };
             match sessions.create_session(opts) {
@@ -590,6 +612,25 @@ async fn dispatch_rpc(
                 .and_then(|v| v.as_str())
                 .unwrap_or("claude");
             match provider.context_quota(agent_id) {
+                Ok(val) => ok_resp(id, val),
+                Err(e) => err_resp(id, format!("{e:#}")),
+            }
+        }
+        "agent.context_breakdown" => {
+            let agent_id = req
+                .params
+                .get("agent_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let session_id = req
+                .params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if agent_id.is_empty() || session_id.is_empty() {
+                return err_resp(id, "missing agent_id or session_id");
+            }
+            match provider.context_breakdown(agent_id, session_id) {
                 Ok(val) => ok_resp(id, val),
                 Err(e) => err_resp(id, format!("{e:#}")),
             }
@@ -802,6 +843,14 @@ impl AgentRpcClient {
         .await
     }
 
+    pub async fn context_breakdown(&self, agent_id: &str, session_id: &str) -> Result<Value> {
+        self.call(
+            "agent.context_breakdown",
+            serde_json::json!({ "agent_id": agent_id, "session_id": session_id }),
+        )
+        .await
+    }
+
     pub async fn pending_approvals(&self) -> Result<Vec<ApprovalPush>> {
         let v = self.call("approval.pending", Value::Null).await?;
         Ok(serde_json::from_value(
@@ -950,19 +999,38 @@ mod tests {
         assert_eq!(parsed.started_at_unix, 0);
 
         let full = RemoteHistoryEntry {
-            agent_id: "codex".into(),
-            session_id: "sess-2".into(),
+            agent_id: "opencode".into(),
+            session_id: "ses_abc123".into(),
             title: "Add feature".into(),
             cwd: "/Users/dev/app".into(),
-            model: None,
+            model: Some("gemini-4-neon (high)".into()),
             updated_at_unix: 1700000200,
             project: "app".into(),
             branch: Some("feat/x".into()),
             messages: 14,
             started_at_unix: 1700000000,
+            first_prompt: Some("First question".into()),
+            last_prompt: Some("Follow up".into()),
+            ctx_used: Some(58_000),
+            ctx_window: Some(1_000_000),
+            ctx_reset: false,
+            last_speed_tps_x10: Some(852),
+            last_output_tokens: Some(420),
+            last_turn_ms: Some(4930),
+            parent_id: None,
         };
         let encoded = serde_json::to_string(&full).unwrap();
         let decoded: RemoteHistoryEntry = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, full);
+        assert!(parsed.ctx_used.is_none());
+        assert!(parsed.ctx_window.is_none());
+        assert!(!parsed.ctx_reset);
+        assert!(parsed.parent_id.is_none());
+
+        let prov = DefaultWorkbenchProvider::new();
+        assert_eq!(
+            prov.build_resume_argv("opencode", "ses_abc123").unwrap(),
+            vec!["opencode", "--session", "ses_abc123"]
+        );
     }
 }

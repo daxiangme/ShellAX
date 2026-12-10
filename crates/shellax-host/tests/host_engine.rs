@@ -418,6 +418,7 @@ async fn agent_rpc_workbench_history_resume_git_and_approvals() {
             title: None,
             cols: None,
             rows: None,
+            defer_start: false,
         })
         .await;
     assert!(bad.is_err());
@@ -441,4 +442,242 @@ async fn agent_rpc_workbench_history_resume_git_and_approvals() {
         .await
         .unwrap();
     assert_eq!(approval_rx.await.unwrap(), ApprovalDecisionWire::Once);
+}
+
+struct ResumeShellProvider(shellax_host::agent_rpc::DefaultWorkbenchProvider);
+
+impl shellax_host::agent_rpc::HostWorkbenchProvider for ResumeShellProvider {
+    fn scan_history(&self) -> anyhow::Result<Vec<shellax_host::agent_rpc::RemoteHistoryEntry>> {
+        self.0.scan_history()
+    }
+    fn build_resume_argv(&self, _agent_id: &str, session_id: &str) -> anyhow::Result<Vec<String>> {
+        shellax_host::agent_rpc::validate_safe_session_id(session_id)?;
+        #[cfg(windows)]
+        {
+            Ok(vec!["cmd.exe".into(), "/C".into(), "echo RESUMED_DEFERRED".into()])
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "stty size; echo RESUMED_DEFERRED".into(),
+            ])
+        }
+    }
+    fn git_log_snapshot(&self, cwd: &str, limit: usize) -> anyhow::Result<serde_json::Value> {
+        self.0.git_log_snapshot(cwd, limit)
+    }
+    fn create_task_worktree(&self, repo_dir: &str, task_name: &str) -> anyhow::Result<serde_json::Value> {
+        self.0.create_task_worktree(repo_dir, task_name)
+    }
+    fn finish_task_worktree(&self, worktree_dir: &str, remove_branch: bool) -> anyhow::Result<serde_json::Value> {
+        self.0.finish_task_worktree(worktree_dir, remove_branch)
+    }
+    fn context_quota(&self, agent_id: &str) -> anyhow::Result<serde_json::Value> {
+        self.0.context_quota(agent_id)
+    }
+    fn pending_approvals(&self) -> Vec<shellax_p2p_proto::rpc::ApprovalPush> {
+        self.0.pending_approvals()
+    }
+    fn resolve_approval(
+        &self,
+        approval_id: u64,
+        decision: shellax_p2p_proto::rpc::ApprovalDecisionWire,
+    ) -> anyhow::Result<()> {
+        self.0.resolve_approval(approval_id, decision)
+    }
+}
+
+#[tokio::test]
+async fn deferred_agent_resume_spawns_on_ssh_attach_with_exact_pty_size() {
+    use shellax_host::agent_rpc::{serve_agent_rpc_stream, AgentRpcClient, ResumeAgentParams};
+    use shellax_p2p_proto::signaling::HostCapabilities;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = SessionManager::new();
+    let (srv_rpc, cli_rpc) = tokio::io::duplex(128 * 1024);
+    let prov: Arc<dyn shellax_host::agent_rpc::HostWorkbenchProvider> =
+        Arc::new(ResumeShellProvider(shellax_host::agent_rpc::DefaultWorkbenchProvider::new()));
+    tokio::spawn(serve_agent_rpc_stream(
+        srv_rpc,
+        sessions.clone(),
+        prov,
+        "TestHost".into(),
+        HostCapabilities::default(),
+    ));
+    let (cli_r, cli_w) = tokio::io::split(cli_rpc);
+    let rpc = AgentRpcClient::from_split(cli_r, cli_w);
+
+    let meta = rpc
+        .resume_agent(ResumeAgentParams {
+            agent_id: "agy".into(),
+            session_id: "orig-conv-42".into(),
+            cwd: Some(dir.path().display().to_string()),
+            title: Some("Conv 42".into()),
+            cols: Some(141),
+            rows: Some(43),
+            defer_start: true,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(meta.orig_session_id.as_deref(), Some("orig-conv-42"));
+    let ms = sessions.get(&meta.session_id).unwrap();
+    assert!(!ms.is_started(), "deferred session must wait for SSH attach");
+
+    let host_key = generate_ephemeral_host_key();
+    let gate = HostAuthGate::new(PeerId([0x02; 32]), TrustedPeerStore::in_memory(), None);
+    gate.set_host_enabled(true);
+    let guard = HostGuard::new(gate);
+    let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(serve_ssh_stream(
+        server_io,
+        host_key,
+        HostSshConfig {
+            expected_token: "tok-defer".into(),
+            sessions: sessions.clone(),
+            allowed_dirs: vec![dir.path().to_path_buf()],
+            guard,
+            allow_shell: true,
+            allow_sftp: false,
+            allow_forward: false,
+        },
+    ));
+
+    let mut h = client::connect_stream(Arc::new(client::Config::default()), client_io, TestClientHandler)
+        .await
+        .unwrap();
+    assert!(h
+        .authenticate_password("shellax", "tok-defer")
+        .await
+        .unwrap()
+        .success());
+
+    let mut ch = h.channel_open_session().await.unwrap();
+    ch.set_env(false, "SHELLAX_SESSION", meta.session_id.clone())
+        .await
+        .unwrap();
+    ch.request_pty(false, "xterm-256color", 141, 43, 0, 0, &[])
+        .await
+        .unwrap();
+    ch.request_shell(false).await.unwrap();
+
+    let mut out = Vec::new();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < dl {
+        match tokio::time::timeout(Duration::from_millis(250), ch.wait()).await {
+            Ok(Some(russh::ChannelMsg::Data { data })) => {
+                out.extend_from_slice(&data);
+                if String::from_utf8_lossy(&out).contains("RESUMED_DEFERRED") {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    break;
+                }
+            }
+            Ok(Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close)) | Ok(None) => break,
+            _ => continue,
+        }
+    }
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(text.matches("RESUMED_DEFERRED").count(), 1, "got: {text}");
+    #[cfg(not(windows))]
+    assert!(text.contains("43 141"), "expected 43x141 stty size, got: {text}");
+    assert!(ms.is_started());
+
+    let _ = h.disconnect(russh::Disconnect::ByApplication, "done", "en").await;
+    let _ = sessions.kill(&meta.session_id);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn ssh_reattach_deduplicates_output_and_strips_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = SessionManager::new();
+    let ms = sessions
+        .create_session(CreateSessionOpts {
+            cwd: Some(dir.path().to_path_buf()),
+            program: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                "printf '\\033[?2026$p\\033]11;?\\007\\033[>cREADY_MARKER\\r\\n'; read line; printf 'GOT:%s\\r\\n' \"$line\"".into(),
+            ],
+            agent_kind: Some("agy".into()),
+            cols: 100,
+            rows: 30,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let dl_ready = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl_ready {
+        let (snap, _, _) = ms.attach(None);
+        if String::from_utf8_lossy(&snap).contains("READY_MARKER") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let host_key = generate_ephemeral_host_key();
+    let gate = HostAuthGate::new(PeerId([0x03; 32]), TrustedPeerStore::in_memory(), None);
+    gate.set_host_enabled(true);
+    let guard = HostGuard::new(gate);
+    let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(serve_ssh_stream(
+        server_io,
+        host_key,
+        HostSshConfig {
+            expected_token: "tok-reattach".into(),
+            sessions: sessions.clone(),
+            allowed_dirs: vec![dir.path().to_path_buf()],
+            guard,
+            allow_shell: true,
+            allow_sftp: false,
+            allow_forward: false,
+        },
+    ));
+
+    let mut h = client::connect_stream(Arc::new(client::Config::default()), client_io, TestClientHandler)
+        .await
+        .unwrap();
+    assert!(h
+        .authenticate_password("shellax", "tok-reattach")
+        .await
+        .unwrap()
+        .success());
+
+    let mut ch = h.channel_open_session().await.unwrap();
+    ch.set_env(false, "SHELLAX_SESSION", ms.session_id.clone())
+        .await
+        .unwrap();
+    ch.request_pty(false, "xterm-256color", 100, 30, 0, 0, &[])
+        .await
+        .unwrap();
+    ch.request_shell(false).await.unwrap();
+    ch.data(&b"LIVE_OK\n"[..]).await.unwrap();
+
+    let mut out = Vec::new();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < dl {
+        match tokio::time::timeout(Duration::from_millis(250), ch.wait()).await {
+            Ok(Some(russh::ChannelMsg::Data { data })) => {
+                out.extend_from_slice(&data);
+                if String::from_utf8_lossy(&out).contains("GOT:LIVE_OK") {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    break;
+                }
+            }
+            Ok(Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close)) | Ok(None) => break,
+            _ => continue,
+        }
+    }
+
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(text.matches("READY_MARKER").count(), 1, "got: {text}");
+    assert!(text.contains("GOT:LIVE_OK"), "got: {text}");
+    assert!(!text.contains("\x1b[?2026$p"), "stale DECRQM leaked: {text:?}");
+    assert!(!text.contains("\x1b]11;?"), "stale OSC 11 query leaked: {text:?}");
+    assert!(!text.contains("\x1b[>c"), "stale DA2 query leaked: {text:?}");
+
+    let _ = h.disconnect(russh::Disconnect::ByApplication, "done", "en").await;
+    let _ = sessions.kill(&ms.session_id);
 }

@@ -8051,6 +8051,14 @@ pub(crate) fn clean_osc_agent_title(osc_title: &str) -> String {
         "codex - ",
         "gemini — ",
         "gemini - ",
+        "opencode — ",
+        "opencode - ",
+        "opencode | ",
+        "opencode · ",
+        "oc | ",
+        "oc — ",
+        "oc - ",
+        "oc · ",
     ] {
         if lower.starts_with(prefix) {
             t = t[prefix.len()..].trim();
@@ -8095,8 +8103,14 @@ pub(crate) fn is_generic_title(candidate: &str, cwd_name: Option<&str>) -> bool 
             | "gemini-cli"
             | "grok"
             | "opencode"
+            | "open-code"
+            | "opencode cli"
+            | "oc"
+            | "new session"
             | "aider"
-    ) {
+    ) || lower.starts_with("new session -")
+        || lower.starts_with("new session —")
+    {
         return true;
     }
     if trimmed.starts_with('/')

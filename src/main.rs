@@ -244,6 +244,7 @@ pub(crate) struct PaneInit {
     pub(crate) resume: Option<String>,
     pub(crate) pane_id: Option<String>,
     pub(crate) agent_session: Option<ssh_term_proto::session_store::SavedAgentSession>,
+    pub(crate) init_size: Option<ssh_term_proto::term::Size>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1847,7 +1848,10 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TermView> {
-        let init = Size { cols: 80, rows: 24 };
+        let init = pi
+            .init_size
+            .filter(|s| s.cols >= 10 && s.rows >= 3)
+            .unwrap_or(Size { cols: 80, rows: 24 });
         let h = self.history_for(&spec.history_key());
         let m = self.manifests.clone();
         let pid = pi
@@ -3603,6 +3607,7 @@ impl Root {
                         resume,
                         pane_id: next_pid,
                         agent_session,
+                        ..Default::default()
                     },
                     window,
                     cx,
@@ -7260,6 +7265,7 @@ impl Render for Root {
                         || this.agent_hub.new_task.take().is_some()
                         || this.tab_menu.take().is_some()
                         || this.new_menu.take().is_some()
+                        || std::mem::take(&mut this.remote_state.context_menu_open)
                         || this.sb_menu.take().is_some()
                         || this.lib_menu.take().is_some()
                         || this.dbp.menu.take().is_some()
@@ -7978,6 +7984,9 @@ impl Render for Root {
         }
         if let Some(pos) = self.new_menu {
             root = root.child(self.new_menu_el(pos, cx));
+        }
+        if let Some(el) = self.render_remote_context_popover(cx) {
+            root = root.child(el);
         }
         if let Some((gs, gt, seq)) = self.menu_ghost.clone() {
             if self.sb_menu.is_none() {

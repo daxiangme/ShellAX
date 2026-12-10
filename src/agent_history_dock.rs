@@ -1226,6 +1226,7 @@ mod tests {
             last_output_tokens: None,
             last_turn_ms: None,
             quota: None,
+            parent_id: None,
         }
     }
 

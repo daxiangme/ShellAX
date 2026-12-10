@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use gpui::{div, prelude::*, px, AnyElement, Context, Entity, FontWeight, Window};
+use gpui::{div, prelude::*, px, AnyElement, App, Context, Entity, FontWeight, Window};
 use gpui_component::input::InputState;
 use rand::RngCore;
 use shellax_host::agent_rpc::{
@@ -104,6 +104,19 @@ impl RemoteSessionCtx {
                     cwd.as_deref().map(proj_from_cwd).unwrap_or_else(|| "~".into())
                 };
                 let title = (!e.title.trim().is_empty()).then(|| e.title.clone());
+                let first_prompt = e
+                    .first_prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| title.clone());
+                let last_prompt = e
+                    .last_prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 ssh_term_proto::agent_history::SessionMeta {
                     agent: e.agent_id.clone(),
                     id: e.session_id.clone(),
@@ -111,9 +124,9 @@ impl RemoteSessionCtx {
                     cwd,
                     project,
                     branch: e.branch.clone(),
-                    title: title.clone(),
-                    first_prompt: title,
-                    last_prompt: None,
+                    title,
+                    first_prompt,
+                    last_prompt,
                     started: if e.started_at_unix > 0 {
                         e.started_at_unix
                     } else {
@@ -121,15 +134,16 @@ impl RemoteSessionCtx {
                     },
                     updated: e.updated_at_unix,
                     messages: e.messages.max(1),
-                    ctx_used: None,
-                    ctx_window: None,
-                    ctx_reset: false,
+                    ctx_used: e.ctx_used,
+                    ctx_window: e.ctx_window,
+                    ctx_reset: e.ctx_reset,
                     continued_in: None,
                     model: e.model.clone(),
-                    last_speed_tps_x10: None,
-                    last_output_tokens: None,
-                    last_turn_ms: None,
+                    last_speed_tps_x10: e.last_speed_tps_x10,
+                    last_output_tokens: e.last_output_tokens,
+                    last_turn_ms: e.last_turn_ms,
                     quota: None,
+                    parent_id: e.parent_id.clone(),
                 }
             })
             .collect();
@@ -140,7 +154,10 @@ impl RemoteSessionCtx {
             let Some(ref agent_kind) = live.agent_kind else {
                 continue;
             };
-            if out.iter().any(|m| m.id == live.session_id) {
+            if out.iter().any(|m| {
+                m.id == live.session_id
+                    || live.orig_session_id.as_deref() == Some(m.id.as_str())
+            }) {
                 continue;
             }
             let cwd = (!live.cwd.trim().is_empty()).then(|| live.cwd.clone());
@@ -168,6 +185,7 @@ impl RemoteSessionCtx {
                 last_output_tokens: None,
                 last_turn_ms: None,
                 quota: None,
+                parent_id: None,
             });
         }
         out
@@ -260,6 +278,11 @@ pub enum RemoteUiEvent {
         cwd: Option<String>,
         branch: Option<String>,
     },
+    RemoteContextBreakdownLoaded {
+        peer_id: String,
+        session_id: String,
+        breakdown: Option<ssh_term_proto::agent_history::ContextBreakdown>,
+    },
     ApprovalResolved {
         peer_id: String,
         approval_id: u64,
@@ -290,14 +313,14 @@ impl HostWorkbenchProvider for ShellaxWorkbenchProvider {
         let all = ssh_term_proto::agent_history::scan_all(&cache_path, &providers);
         let list = all
             .into_iter()
-            .take(150)
+            .take(250)
             .map(|m| RemoteHistoryEntry {
                 agent_id: m.agent,
                 session_id: m.id,
                 title: m
                     .title
-                    .or(m.first_prompt)
-                    .unwrap_or_else(|| m.project.clone()),
+                    .or_else(|| m.first_prompt.clone())
+                    .unwrap_or_default(),
                 cwd: m.cwd.unwrap_or_default(),
                 model: m.model,
                 updated_at_unix: m.updated,
@@ -305,6 +328,15 @@ impl HostWorkbenchProvider for ShellaxWorkbenchProvider {
                 branch: m.branch,
                 messages: m.messages,
                 started_at_unix: m.started,
+                first_prompt: m.first_prompt,
+                last_prompt: m.last_prompt,
+                ctx_used: m.ctx_used,
+                ctx_window: m.ctx_window,
+                ctx_reset: m.ctx_reset,
+                last_speed_tps_x10: m.last_speed_tps_x10,
+                last_output_tokens: m.last_output_tokens,
+                last_turn_ms: m.last_turn_ms,
+                parent_id: m.parent_id,
             })
             .collect();
         Ok(list)
@@ -399,6 +431,45 @@ impl HostWorkbenchProvider for ShellaxWorkbenchProvider {
             "tokens_24h": summary.as_ref().map(|s| s.win_24h.total_tokens()),
             "sessions_24h": summary.as_ref().map(|s| s.win_24h.sessions),
         }))
+    }
+
+    fn context_breakdown(&self, agent_id: &str, session_id: &str) -> Result<serde_json::Value> {
+        let aid = ssh_term_proto::agent::normalize_id(agent_id);
+        let bd = if aid == "opencode" {
+            ssh_term_proto::agent_history::opencode_db_path().and_then(|db| {
+                ssh_term_proto::agent_history::analyze_context_breakdown_for_session(
+                    &aid,
+                    &db,
+                    Some(session_id),
+                )
+            })
+        } else {
+            let cache_path = self.data_dir.join("agent_history_cache.json");
+            let mut meta = ssh_term_proto::agent_history::load_cached(&cache_path)
+                .into_iter()
+                .find(|m| m.id == session_id);
+            if meta.is_none() {
+                let providers = ssh_term_proto::agent_history::default_providers();
+                meta = ssh_term_proto::agent_history::scan_all(&cache_path, &providers)
+                    .into_iter()
+                    .find(|m| m.id == session_id);
+            }
+            let path = meta.map(|m| m.path).or_else(|| {
+                (aid == "agy")
+                    .then(|| ssh_term_proto::agent_history::agy_transcript_path_for_session(session_id))
+                    .flatten()
+            });
+            path.and_then(|p| {
+                ssh_term_proto::agent_history::analyze_context_breakdown_for_session(
+                    &aid,
+                    &p,
+                    Some(session_id),
+                )
+            })
+        };
+        Ok(bd
+            .and_then(|b| serde_json::to_value(b).ok())
+            .unwrap_or(serde_json::Value::Null))
     }
 
     fn pending_approvals(&self) -> Vec<ApprovalPush> {
@@ -932,12 +1003,49 @@ impl RemoteRuntime {
         });
     }
 
+    pub fn fetch_context_breakdown(
+        self: &Arc<Self>,
+        peer_hex: String,
+        agent_id: String,
+        session_id: String,
+    ) {
+        let me = self.clone();
+        self.rt.spawn(async move {
+            let Ok(peer_id) = PeerId::from_hex(&peer_hex) else {
+                return;
+            };
+            let rpc = me.rpc_clients.lock().await.get(&peer_id).cloned();
+            let breakdown = if let Some(client) = rpc {
+                client
+                    .context_breakdown(&agent_id, &session_id)
+                    .await
+                    .ok()
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| {
+                        serde_json::from_value::<ssh_term_proto::agent_history::ContextBreakdown>(v)
+                            .ok()
+                    })
+            } else {
+                None
+            };
+            let _ = me
+                .event_tx
+                .try_send(RemoteUiEvent::RemoteContextBreakdownLoaded {
+                    peer_id: peer_hex,
+                    session_id,
+                    breakdown,
+                });
+        });
+    }
+
     pub fn launch_remote_agent(
         self: &Arc<Self>,
         peer_hex: String,
         agent_id: Option<String>,
         cwd: Option<String>,
         title: Option<String>,
+        cols: u16,
+        rows: u16,
     ) {
         let me = self.clone();
         self.rt.spawn(async move {
@@ -958,8 +1066,9 @@ impl RemoteRuntime {
                     args: Vec::new(),
                     cwd: cwd.clone(),
                     title: title.clone(),
-                    cols: Some(120),
-                    rows: Some(36),
+                    cols: Some(cols.max(10)),
+                    rows: Some(rows.max(3)),
+                    defer_start: true,
                 })
                 .await;
             match res {
@@ -990,6 +1099,8 @@ impl RemoteRuntime {
         cwd: Option<String>,
         title: Option<String>,
         branch: Option<String>,
+        cols: u16,
+        rows: u16,
     ) {
         let me = self.clone();
         self.rt.spawn(async move {
@@ -1009,8 +1120,9 @@ impl RemoteRuntime {
                     session_id: session_id.clone(),
                     cwd: cwd.clone(),
                     title: title.clone(),
-                    cols: Some(120),
-                    rows: Some(36),
+                    cols: Some(cols.max(10)),
+                    rows: Some(rows.max(3)),
+                    defer_start: true,
                 })
                 .await
             {
@@ -1302,6 +1414,7 @@ impl Root {
                 path_kind,
                 workspace,
             } => {
+                let mut updated_active = false;
                 if let TargetContext::Remote(cur_ctx) = &mut self.active_context {
                     if cur_ctx.peer_id == peer_id {
                         cur_ctx.running_agents = running_agents;
@@ -1311,6 +1424,30 @@ impl Root {
                         cur_ctx.path_kind = path_kind;
                         if let Some(ws) = workspace {
                             cur_ctx.workspace = ws;
+                        }
+                        updated_active = true;
+                    }
+                }
+                if updated_active {
+                    self.agent_hub.invalidate_sessions();
+                    self.sync_live_agent_sessions(cx);
+                    self.refresh_open_context_popover(cx);
+                }
+            }
+            RemoteUiEvent::RemoteContextBreakdownLoaded {
+                peer_id,
+                session_id,
+                breakdown,
+            } => {
+                if self
+                    .active_context
+                    .remote()
+                    .is_some_and(|rc| rc.peer_id == peer_id)
+                {
+                    if let Some(ref mut cur_pop) = self.agent_hub.ctx_popover {
+                        if cur_pop.session_id.as_deref() == Some(session_id.as_str()) {
+                            cur_pop.breakdown = breakdown;
+                            cur_pop.loading = false;
                         }
                     }
                 }
@@ -1326,7 +1463,15 @@ impl Root {
                 if let Some(cur_ctx) = self.active_context.remote().cloned() {
                     if cur_ctx.peer_id == peer_id {
                         if let TargetContext::Remote(ctx_mut) = &mut self.active_context {
-                            ctx_mut.running_agents.insert(0, session.clone());
+                            if let Some(slot) = ctx_mut
+                                .running_agents
+                                .iter_mut()
+                                .find(|r| r.session_id == session.session_id)
+                            {
+                                *slot = session.clone();
+                            } else {
+                                ctx_mut.running_agents.insert(0, session.clone());
+                            }
                         }
                         self.open_remote_agent_session_tab(
                             &cur_ctx,
@@ -1367,6 +1512,48 @@ impl Root {
         cx.notify();
     }
 
+    /// Estimates the primary terminal viewport size in `(cols, rows)` so newly launched
+    /// remote agent PTYs spawn at the exact screen dimensions instead of resizing after startup.
+    pub(crate) fn preferred_terminal_size(&self, window: &Window, cx: &App) -> (u16, u16) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            if let Some(sess) = &tab.focused.read(cx).session {
+                let sz = sess.size();
+                if sz.cols >= 20 && sz.rows >= 8 {
+                    return (sz.cols as u16, sz.rows as u16);
+                }
+            }
+        }
+        for tab in &self.tabs {
+            for pane in tab.layout.leaves() {
+                if let Some(sess) = &pane.read(cx).session {
+                    let sz = sess.size();
+                    if sz.cols >= 20 && sz.rows >= 8 {
+                        return (sz.cols as u16, sz.rows as u16);
+                    }
+                }
+            }
+        }
+        let vp = window.viewport_size();
+        let pad = crate::term_pad();
+        let activity_w = 48.0f32;
+        let sidebar_w = if self.sidebar_visible { 260.0f32 } else { 0.0f32 };
+        let chrome_h = 44.0f32;
+        let status_h = 28.0f32;
+        let content_w = (f32::from(vp.width) - activity_w - sidebar_w - 2.0 * pad).max(320.0);
+        let content_h = (f32::from(vp.height) - chrome_h - status_h - 2.0 * pad).max(160.0);
+        let ts = window.text_system();
+        let fid = ts.resolve_font(&crate::termview::mono_font(false, false));
+        let cw = ts
+            .advance(fid, px(crate::font_size()), 'M')
+            .map(|a| f32::from(a.width))
+            .unwrap_or(8.0)
+            .max(4.0);
+        let lh = crate::line_h().max(8.0);
+        let cols = ((content_w / cw).floor() as u16).clamp(80, 300);
+        let rows = ((content_h / lh).floor() as u16).clamp(24, 120);
+        (cols, rows)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_remote_agent_session_tab(
         &mut self,
@@ -1384,24 +1571,44 @@ impl Root {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| (!session.cwd.trim().is_empty()).then(|| session.cwd.clone()));
         let effective_title = title
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| (!session.title.trim().is_empty()).then(|| session.title.clone()));
+            .filter(|s| !crate::termview::is_generic_title(s, None))
+            .or_else(|| {
+                (!crate::termview::is_generic_title(&session.title, None))
+                    .then(|| session.title.clone())
+            });
         let Some(agent_kind) = session.agent_kind.clone() else {
             self.select_tool(Tool::Hosts, window, cx);
             self.new_tab(crate::Spec::Ssh(tg), window, cx);
             return;
         };
 
+        let (pref_cols, pref_rows) = self.preferred_terminal_size(window, cx);
+        let (init_cols, init_rows) = if pref_cols >= 20 && pref_rows >= 8 {
+            (pref_cols, pref_rows)
+        } else if session.cols >= 20 && session.rows >= 8 {
+            (session.cols, session.rows)
+        } else {
+            (120, 36)
+        };
+
         let pane = self.open_pane_with(
             crate::Spec::Ssh(tg),
             crate::PaneInit {
                 cwd: effective_cwd.clone(),
+                init_size: Some(ssh_term_proto::term::Size {
+                    cols: init_cols as usize,
+                    rows: init_rows as usize,
+                }),
                 ..Default::default()
             },
             window,
             cx,
         );
-        let bound_sid = orig_session_id.unwrap_or_else(|| session.session_id.clone());
+        // Only bind `agent_session_id` up-front when resuming a known logical history session
+        // (`orig_session_id`). Fresh remote launches leave `agent_session_id = None` so
+        // `sync_live_agent_sessions` can bind (and re-bind on `/new` or `/sessions`) to the real
+        // remote agent session ID (e.g. OpenCode `ses_...`), while `tg.p2p_session_id` tracks the PTY.
+        let bound_sid = orig_session_id;
         let auto_t = effective_title.is_none();
         let tab_name = effective_title
             .as_deref()
@@ -1410,7 +1617,7 @@ impl Root {
         let cwd_for_pane = effective_cwd.clone();
         pane.update(cx, |v, _| {
             v.ws = Some(Tool::Agents);
-            v.agent_session_id = Some(bound_sid);
+            v.agent_session_id = bound_sid;
             v.auto_title = auto_t;
             v.agent_started_unix = ssh_term_proto::agent_history::now_unix_secs();
             v.set_launched_agent(&agent_kind);
@@ -1453,16 +1660,38 @@ impl Root {
         cx.notify();
     }
 
-    fn render_remote_context_popover(
+    fn toggle_remote_context_menu(&mut self, cx: &mut Context<Self>) {
+        let recently_closed = self
+            .remote_state
+            .context_menu_closed_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250));
+        if self.remote_state.context_menu_open || recently_closed {
+            self.remote_state.context_menu_open = false;
+            self.remote_state.context_menu_closed_at = None;
+        } else {
+            self.remote_state.context_menu_open = true;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn render_remote_context_popover(
         &self,
-        ctx: &RemoteSessionCtx,
-        id_prefix: &'static str,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
+        if !self.remote_state.context_menu_open {
+            return None;
+        }
+        let ctx = self.active_context.remote()?;
         let th = cur();
         let peers = self.remote_state.peers.clone();
         let local_id = self.remote_rt.as_ref().map(|r| r.local_peer_id);
-        let path_lbl = if ctx.path_kind == "direct" {
+        let is_direct = ctx.path_kind == "direct";
+        let dot_color = if is_direct {
+            c(th.success)
+        } else {
+            c(th.warning)
+        };
+        let path_lbl = if is_direct {
             t("remote.path_direct")
         } else {
             t("remote.path_relay")
@@ -1471,143 +1700,212 @@ impl Root {
             .rtt_ms
             .map(|ms| format!(" {ms}ms"))
             .unwrap_or_default();
+        let os_lbl = match ctx.os.to_ascii_lowercase().as_str() {
+            "macos" => "macOS",
+            "windows" => "Windows",
+            "linux" => "Linux",
+            _ => ctx.os.as_str(),
+        };
         let peer_id_refresh = ctx.peer_id.clone();
         let other_peers: Vec<_> = peers
             .into_iter()
-            .filter(|p| Some(p.peer_id) != local_id && p.host_enabled)
+            .filter(|p| {
+                Some(p.peer_id) != local_id
+                    && p.host_enabled
+                    && p.peer_id.to_hex() != ctx.peer_id
+            })
             .collect();
+        let pos = self
+            .remote_state
+            .context_menu_anchor
+            .get()
+            .map(|b| gpui::point(b.left(), b.bottom() + px(6.)))
+            .unwrap_or_else(|| gpui::point(px(ui::EDGE_MARGIN), px(crate::chrome::TAB_H + 6.)));
 
-        gpui::deferred(
-            gpui::anchored()
-                .snap_to_window_with_margin(px(ui::EDGE_MARGIN))
-                .child(
-                    ui::popover()
-                        .w(px(272.))
-                        .p(px(ui::SP_2))
-                        .gap(px(ui::SP_1))
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation()
-                        })
-                        .child(
-                            div()
-                                .px(px(ui::SP_2))
-                                .py(px(ui::SP_1))
-                                .rounded(px(ui::R_MD))
-                                .bg(crate::theme::sub_bg())
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(ui::SP_2))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .whitespace_nowrap()
-                                                .text_size(px(ui::fs_small()))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(c(th.text))
-                                                .child(ctx.alias.clone()),
-                                        )
-                                        .child(ui::tag(
-                                            format!("{path_lbl}{rtt_lbl}"),
-                                            if ctx.path_kind == "direct" {
-                                                c(th.success)
-                                            } else {
-                                                c(th.warning)
-                                            },
-                                        )),
-                                )
-                                .child(ui::small(format!(
-                                    "{} · {} · {}",
-                                    ctx.os, ctx.arch, ctx.short_id
-                                ))),
-                        )
-                        .child(
-                            ui::button_sm(
-                                gpui::SharedString::from(format!("{id_prefix}-menu-local")),
-                                t("remote.back_to_local"),
-                                0,
-                            )
-                            .w_full()
-                            .justify_start()
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.remote_state.context_menu_open = false;
-                                this.switch_context(TargetContext::Local, w, cx);
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(ui::SP_1))
-                                .child(
-                                    ui::button_sm(
-                                        gpui::SharedString::from(format!("{id_prefix}-menu-hub")),
-                                        t("remote.open_hub"),
-                                        0,
+        let header = div()
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(ui::R_MD))
+            .bg(crate::theme::sub_bg())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(ui::SP_2))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_size(px(ui::fs_body()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(th.text))
+                                    .child(ctx.alias.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(ui::tag(format!("{path_lbl}{rtt_lbl}"), dot_color)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(ui::fs_caption()))
+                    .text_color(c(th.subtext))
+                    .child(format!("{os_lbl} · {}", ctx.arch))
+                    .child("·")
+                    .child(
+                        div()
+                            .font_family(ui::mono_family())
+                            .text_color(c(th.overlay1))
+                            .child(ctx.short_id.clone()),
+                    ),
+            );
+
+        let pop = ui::popover()
+            .id("remote-ctx-menu")
+            .occlude()
+            .w(px(276.))
+            .p(px(5.))
+            .flex()
+            .flex_col()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.remote_state.context_menu_open = false;
+                this.remote_state.context_menu_closed_at = Some(std::time::Instant::now());
+                cx.notify();
+            }))
+            .child(header)
+            .when(!other_peers.is_empty(), |menu| {
+                menu.child(ui::menu_sep())
+                    .child(ui::menu_label(t("remote.switch_device")))
+                    .child(
+                        div()
+                            .id("remote-ctx-peers")
+                            .max_h(px(168.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .children(other_peers.into_iter().enumerate().map(|(idx, p)| {
+                                let alias = p.alias.clone();
+                                let short_id = p.short_id.to_string();
+                                let peer_c = p.clone();
+                                div()
+                                    .id(("remote-ctx-sw-item", idx))
+                                    .h(px(ui::H_DEFAULT))
+                                    .px(px(10.))
+                                    .rounded(px(ui::R_MD))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(crate::theme::menu_sel_bg()))
+                                    .active(|s| s.opacity(0.85))
+                                    .child(icon(IconName::Monitor, ui::IC_SM, c(th.overlay1)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_size(px(ui::fs_body()))
+                                            .text_color(c(th.text))
+                                            .child(alias),
                                     )
-                                    .flex_1()
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.remote_state.context_menu_open = false;
-                                        this.select_tool(Tool::Remote, w, cx);
-                                    })),
-                                )
-                                .child(
-                                    ui::button_sm(
-                                        gpui::SharedString::from(format!("{id_prefix}-menu-refresh")),
-                                        t("remote.refresh_data"),
-                                        0,
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(ui::fs_caption()))
+                                            .font_family(ui::mono_family())
+                                            .text_color(c(th.overlay1))
+                                            .child(short_id),
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.remote_state.context_menu_open = false;
-                                        if let Some(rt) = &this.remote_rt {
-                                            rt.refresh_remote_context(peer_id_refresh.clone());
-                                        }
-                                        cx.notify();
-                                    })),
-                                ),
-                        )
-                        .when(!other_peers.is_empty(), |menu| {
-                            menu.child(
-                                div()
-                                    .pt(px(ui::SP_1))
-                                    .px(px(ui::SP_1))
-                                    .text_size(px(ui::fs_caption()))
-                                    .text_color(c(th.overlay1))
-                                    .child(t("remote.switch_device")),
-                            )
-                            .children(other_peers.into_iter().enumerate().map(|(idx, p)| {
-                                let active = p.peer_id.to_hex() == ctx.peer_id;
-                                let alias = p.alias.clone();
-                                let peer_c = p.clone();
-                                ui::list_row(
-                                    (gpui::SharedString::from(format!("{id_prefix}-sw-item")), idx),
-                                    0,
-                                    active,
-                                )
-                                .child(ui::row_title(alias).flex_1())
-                                .child(ui::row_meta(p.short_id.to_string()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remote_state.context_menu_open = false;
-                                    if !active {
+                                        this.remote_state.context_menu_closed_at = None;
                                         this.begin_enter_peer(peer_c.clone(), cx);
-                                    }
-                                    cx.notify();
-                                }))
-                            }))
-                        }),
-                ),
+                                    }))
+                            })),
+                    )
+            })
+            .child(ui::menu_sep())
+            .child(
+                ui::menu_item(
+                    "remote-menu-refresh",
+                    Some(IconName::RefreshCw),
+                    t("remote.refresh_data"),
+                    true,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.remote_state.context_menu_open = false;
+                    this.remote_state.context_menu_closed_at = None;
+                    if let Some(rt) = &this.remote_rt {
+                        rt.refresh_remote_context(peer_id_refresh.clone());
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                ui::menu_item(
+                    "remote-menu-hub",
+                    Some(IconName::Globe),
+                    t("remote.open_hub"),
+                    true,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.remote_state.context_menu_open = false;
+                    this.remote_state.context_menu_closed_at = None;
+                    this.select_tool(Tool::Remote, w, cx);
+                })),
+            )
+            .child(ui::menu_sep())
+            .child(
+                ui::menu_item(
+                    "remote-menu-local",
+                    Some(IconName::Undo2),
+                    t("remote.back_to_local"),
+                    true,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.remote_state.context_menu_open = false;
+                    this.remote_state.context_menu_closed_at = None;
+                    this.switch_context(TargetContext::Local, w, cx);
+                })),
+            );
+
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::TopLeft)
+                    .position(pos)
+                    .snap_to_window_with_margin(px(ui::EDGE_MARGIN))
+                    .child(crate::chrome::pop_in("remote-ctx-pop", pop)),
+            )
+            .with_priority(10)
+            .into_any_element(),
         )
-        .with_priority(10)
-        .into_any_element()
     }
 
     /// Top-left logo-slot remote switcher shown inside the sidebar titlebar header when expanded.
@@ -1625,11 +1923,11 @@ impl Root {
         };
         let rtt_lbl = ctx.rtt_ms.map(|ms| format!("{ms}ms"));
         let switcher_open = self.remote_state.context_menu_open;
+        let anchor_rec = self.remote_state.context_menu_anchor.clone();
 
         let pill = div()
             .id("remote-logo-pill")
-            .relative()
-            .flex_1()
+            .w_full()
             .min_w_0()
             .h(px(ui::H_COMPACT))
             .px(px(ui::SP_2))
@@ -1643,8 +1941,7 @@ impl Root {
             .tooltip(ui::tip(tf("remote.pill_label", &[("alias", &ctx.alias)])))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
-                this.remote_state.context_menu_open = !this.remote_state.context_menu_open;
-                cx.notify();
+                this.toggle_remote_context_menu(cx);
             }))
             .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color))
             .child(icon(IconName::Globe, ui::IC_SM, c(th.accent)))
@@ -1670,10 +1967,25 @@ impl Root {
                         .child(rtt),
                 )
             })
-            .child(icon(IconName::ChevronDown, ui::IC_XS, c(th.overlay1)))
-            .when(switcher_open, |d| {
-                d.child(self.render_remote_context_popover(&ctx, "remote-logo", cx))
-            });
+            .child(icon(
+                if switcher_open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                },
+                ui::IC_XS,
+                c(th.overlay1),
+            ));
+
+        let pill_wrap = div()
+            .flex_1()
+            .min_w_0()
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Some(b) = bounds.first().copied() {
+                    anchor_rec.set(Some(b));
+                }
+            })
+            .child(pill);
 
         let back_btn = ui::icon_button(
             "remote-logo-back-local",
@@ -1685,8 +1997,8 @@ impl Root {
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|this, _, w, cx| {
             this.remote_state.context_menu_open = false;
+            this.remote_state.context_menu_closed_at = None;
             this.switch_context(TargetContext::Local, w, cx);
-            cx.notify();
         }));
 
         Some(
@@ -1698,7 +2010,7 @@ impl Root {
                 .flex()
                 .items_center()
                 .gap(px(ui::SP_1))
-                .child(pill)
+                .child(pill_wrap)
                 .child(back_btn)
                 .into_any_element(),
         )
@@ -1727,13 +2039,12 @@ impl Root {
             c(th.warning)
         };
         let switcher_open = self.remote_state.context_menu_open;
+        let anchor_rec = self.remote_state.context_menu_anchor.clone();
 
         let pill = div()
             .id("remote-ctx-pill")
-            .relative()
             .h(px(ui::H_COMPACT))
             .px(px(ui::SP_2))
-            .mr(px(ui::SP_1))
             .rounded(px(ui::R_MD))
             .flex()
             .items_center()
@@ -1743,8 +2054,7 @@ impl Root {
             .when(switcher_open, |d| d.bg(hover_bg()))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
-                this.remote_state.context_menu_open = !this.remote_state.context_menu_open;
-                cx.notify();
+                this.toggle_remote_context_menu(cx);
             }))
             .child(div().size(px(6.)).rounded_full().bg(dot_color))
             .child(icon(IconName::Globe, ui::IC_SM, c(th.accent)))
@@ -1763,10 +2073,25 @@ impl Root {
                     .whitespace_nowrap()
                     .child(format!("{path_lbl}{rtt_lbl}")),
             )
-            .child(icon(IconName::ChevronDown, ui::IC_XS, c(th.overlay1)))
-            .when(switcher_open, |d| {
-                d.child(self.render_remote_context_popover(&ctx, "remote-pill", cx))
-            });
+            .child(icon(
+                if switcher_open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                },
+                ui::IC_XS,
+                c(th.overlay1),
+            ));
+
+        let pill_wrap = div()
+            .flex_shrink_0()
+            .mr(px(ui::SP_1))
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Some(b) = bounds.first().copied() {
+                    anchor_rec.set(Some(b));
+                }
+            })
+            .child(pill);
 
         let back_btn = ui::icon_button(
             "remote-ctx-back-local",
@@ -1778,8 +2103,8 @@ impl Root {
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|this, _, w, cx| {
             this.remote_state.context_menu_open = false;
+            this.remote_state.context_menu_closed_at = None;
             this.switch_context(TargetContext::Local, w, cx);
-            cx.notify();
         }));
 
         Some(
@@ -1787,7 +2112,7 @@ impl Root {
                 .flex()
                 .items_center()
                 .flex_shrink_0()
-                .child(pill)
+                .child(pill_wrap)
                 .child(back_btn)
                 .into_any_element(),
         )
@@ -2141,8 +2466,24 @@ mod tests {
                     cwd: "/Users/dev/repo".into(),
                     shell: "zsh".into(),
                     agent_kind: Some("claude".into()),
+                    orig_session_id: None,
                     agent_state: shellax_host::session_mgr::AgentRunState::Working,
                     created_at_unix: 100,
+                    alive: true,
+                    exit_code: None,
+                    next_offset: 0,
+                    cols: 120,
+                    rows: 36,
+                },
+                SessionMeta {
+                    session_id: "pty-uuid-1".into(),
+                    title: "Resumed History".into(),
+                    cwd: "/Users/dev/repo".into(),
+                    shell: "claude".into(),
+                    agent_kind: Some("claude".into()),
+                    orig_session_id: Some("h-1".into()),
+                    agent_state: shellax_host::session_mgr::AgentRunState::Working,
+                    created_at_unix: 180,
                     alive: true,
                     exit_code: None,
                     next_offset: 0,
@@ -2155,6 +2496,7 @@ mod tests {
                     cwd: "/Users/dev/api".into(),
                     shell: "zsh".into(),
                     agent_kind: Some("codex".into()),
+                    orig_session_id: None,
                     agent_state: shellax_host::session_mgr::AgentRunState::Working,
                     created_at_unix: 200,
                     alive: true,
@@ -2175,6 +2517,15 @@ mod tests {
                 branch: Some("main".into()),
                 messages: 9,
                 started_at_unix: 90,
+                first_prompt: Some("Refactor UI".into()),
+                last_prompt: None,
+                ctx_used: Some(42_000),
+                ctx_window: Some(200_000),
+                ctx_reset: false,
+                last_speed_tps_x10: None,
+                last_output_tokens: None,
+                last_turn_ms: None,
+                parent_id: None,
             }],
             pending_approvals: vec![],
             capabilities: None,

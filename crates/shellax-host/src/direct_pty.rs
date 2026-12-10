@@ -125,13 +125,32 @@ where
         }
     };
 
-    if req.cols > 0 && req.rows > 0 {
-        ms.resize(req.cols, req.rows);
-    }
-
-    // Subscribe BEFORE snapshot so no bytes slip between snapshot & broadcast receiver.
-    let (snapshot, snap_end, mut rx) = ms.attach(req.since_offset);
-    let snap_start = snap_end.saturating_sub(snapshot.len() as u64);
+    // Subscribe BEFORE starting/snapshot so no bytes slip between snapshot & broadcast receiver.
+    let (raw_snapshot, snap_end, mut rx) = ms.attach(req.since_offset);
+    let raw_len = raw_snapshot.len() as u64;
+    let start_cols = if req.cols == 0 { ms.dims().0 } else { req.cols };
+    let start_rows = if req.rows == 0 { ms.dims().1 } else { req.rows };
+    let started_now = match ms.ensure_started(start_cols, start_rows) {
+        Ok(started) => started,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = write_frame(&mut writer, TAG_ERROR, msg.as_bytes()).await;
+            return Err(anyhow!(msg));
+        }
+    };
+    let snapshot = if started_now {
+        Vec::new()
+    } else {
+        if req.cols > 0 && req.rows > 0 && ms.dims() != (req.cols, req.rows) {
+            ms.resize(req.cols, req.rows);
+        }
+        if req.since_offset.is_none() {
+            crate::session_mgr::strip_terminal_queries(&raw_snapshot)
+        } else {
+            raw_snapshot
+        }
+    };
+    let snap_start = snap_end.saturating_sub(raw_len);
 
     let attached = DirectPtyAttached {
         session_id: ms.session_id.clone(),

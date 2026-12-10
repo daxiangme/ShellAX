@@ -389,6 +389,8 @@ pub(crate) struct AgentHub {
     pub last_auto_scan: Option<std::time::Instant>,
     pub follow_up_scan_scheduled: bool,
     pub active_file_stamps: HashMap<PathBuf, (i64, u64)>,
+    pub last_remote_refresh: Option<std::time::Instant>,
+    pub opencode_db_stamp: Option<(i64, u64)>,
     /// Right-dock "Session History" state (search, project scope, filters, inline preview, scroll).
     pub hist_search: Option<Entity<InputState>>,
     pub hist_scope_all: bool,
@@ -494,6 +496,8 @@ impl Default for AgentHub {
             last_auto_scan: None,
             follow_up_scan_scheduled: false,
             active_file_stamps: HashMap::new(),
+            last_remote_refresh: None,
+            opencode_db_stamp: None,
             hist_search: None,
             hist_scope_all: false,
             hist_include_archived: false,
@@ -1500,6 +1504,7 @@ struct MatchCand {
     last_ts: i64,
     ctx_reset: bool,
     has_title: bool,
+    is_child: bool,
     hints: Vec<String>,
 }
 
@@ -1572,9 +1577,8 @@ fn screen_shows_clear_context(screen_compact: &str) -> bool {
     screen_compact.contains("/clear") || screen_compact.contains("context usage")
 }
 
-/// Detect `/clear` session replacements for panes that are still bound to a pre-clear session
-/// (needed when the agent starts a brand-new transcript file without writing `continued-in`
-/// and without hooks).
+/// Detect `/clear` or in-pane session switches (`/new`, `/sessions`) for panes that are already
+/// bound to a session (needed when an agent switches sessions without hooks or `continued-in`).
 fn plan_bound_clear_handoffs(
     panes: &[BoundPaneSnapshot],
     cands: &[MatchCand],
@@ -1585,26 +1589,48 @@ fn plan_bound_clear_handoffs(
         .iter()
         .map(|bp| score_content_match(&bp.osc_clean, &bp.screen_compact, &bp.cur_hints, false))
         .collect();
+    let cur_osc_scores: Vec<i32> = panes
+        .iter()
+        .map(|bp| score_content_match(&bp.osc_clean, "", &bp.cur_hints, false))
+        .collect();
 
     for (idx, bp) in panes.iter().enumerate() {
-        // Never leave a bound session whose own title/prompts are still visible on screen.
-        if cur_scores[idx] > 0 {
+        let is_opencode = bp.agent_id == "opencode";
+        // For OpenCode, an explicit OSC title switch (`OC | <new title>`) can happen while stale
+        // prompt text from the previous session is briefly still in scrollback, so allow OSC-only
+        // handoff even when `cur_scores[idx] > 0` as long as `cur_osc_scores[idx] == 0`.
+        let require_osc_switch = is_opencode && cur_scores[idx] > 0 && !bp.osc_clean.is_empty() && cur_osc_scores[idx] == 0;
+        if cur_scores[idx] > 0 && !require_osc_switch {
             continue;
         }
         let eligible = |cand: &&MatchCand| {
-            cand.agent_id == bp.agent_id
+            let base_ok = cand.agent_id == bp.agent_id
                 && !bound_sids.contains(&cand.cid)
-                && !bp.cleared_sids.contains(&cand.cid)
                 && cand.cid != bp.cur_sid
-                && cwd_matches(bp.cwd.as_deref(), cand.workspace.as_deref())
-                && (cand.first_ts >= bp.cur_updated.saturating_sub(2)
-                    || (cand.ctx_reset && cand.last_ts > bp.cur_updated))
+                && cwd_matches(bp.cwd.as_deref(), cand.workspace.as_deref());
+            if !base_ok {
+                return false;
+            }
+            if is_opencode {
+                // OpenCode allows switching freely to any existing or new session in the same pane.
+                true
+            } else {
+                !cand.is_child
+                    && !bp.cleared_sids.contains(&cand.cid)
+                    && (cand.first_ts >= bp.cur_updated.saturating_sub(2)
+                        || (cand.ctx_reset && cand.last_ts > bp.cur_updated))
+            }
         };
 
         let mut best_content: Option<(i32, i64, String, bool)> = None;
         for cand in cands.iter().filter(eligible) {
-            let score = score_content_match(&bp.osc_clean, &bp.screen_compact, &cand.hints, true);
-            if score >= 1000
+            let score = score_content_match(&bp.osc_clean, &bp.screen_compact, &cand.hints, !is_opencode);
+            let min_score = if require_osc_switch || cand.is_child {
+                2000
+            } else {
+                1000
+            };
+            if score >= min_score
                 && best_content
                     .as_ref()
                     .is_none_or(|(bs, bt, _, _)| (score, cand.last_ts) > (*bs, *bt))
@@ -1614,7 +1640,7 @@ fn plan_bound_clear_handoffs(
         }
         let chosen = if let Some((_, _, cid, has_title)) = best_content {
             Some((cid, !has_title))
-        } else if screen_shows_clear_context(&bp.screen_compact) {
+        } else if !require_osc_switch && screen_shows_clear_context(&bp.screen_compact) {
             // Immediately after `/clear` + `/context`, before user prompt #1 produces hints,
             // allow handoff only if both the stale-screen clear pane and newly-reset disk
             // candidate are unique within `(agent_id, cwd)`.
@@ -1631,7 +1657,7 @@ fn plan_bound_clear_handoffs(
             let reset_cands: Vec<&MatchCand> = cands
                 .iter()
                 .filter(eligible)
-                .filter(|c| c.ctx_reset && c.last_ts > bp.cur_updated)
+                .filter(|c| !c.is_child && c.ctx_reset && c.last_ts > bp.cur_updated)
                 .collect();
             if clear_panes_in_scope == 1 && reset_cands.len() == 1 {
                 Some((reset_cands[0].cid.clone(), !reset_cands[0].has_title))
@@ -1686,7 +1712,9 @@ fn plan_unbound_bindings(
             {
                 continue;
             }
-            if cand.first_ts >= ref_ts.saturating_sub(25) && (!cand.hints.is_empty() || cand.ctx_reset)
+            if !cand.is_child
+                && cand.first_ts >= ref_ts.saturating_sub(25)
+                && (!cand.hints.is_empty() || cand.ctx_reset)
             {
                 matching_cands += 1;
             }
@@ -1705,7 +1733,14 @@ fn plan_unbound_bindings(
             let recent = cand.last_ts >= ref_ts.saturating_sub(15);
             let content_score =
                 score_content_match(&up.osc_clean, &up.screen_compact, &cand.hints, recent);
-            let score = if content_score > 0 {
+            let score = if cand.is_child {
+                // Only bind an unbound pane to a child/subagent session on explicit OSC title match.
+                if content_score >= 2000 {
+                    content_score
+                } else {
+                    0
+                }
+            } else if content_score > 0 {
                 content_score
             } else if recent
                 && cand.first_ts >= ref_ts.saturating_sub(25)
@@ -1864,17 +1899,51 @@ impl Root {
     /// Lightweight single-file refresh for active live agent panes: stats each bound pane's
     /// transcript file and re-parses ONLY the files whose `(mtime, size)` actually changed,
     /// keeping live context rings and the bottom `ctx` readout accurate within 1-3s.
+    /// In P2P remote mode, triggers a throttled remote context refresh so remote agent context
+    /// and titles stay live as well.
     pub(crate) fn refresh_active_pane_sessions(&mut self, cx: &mut Context<Self>) {
+        if let Some(rc) = self.active_context.remote() {
+            let peer_id = rc.peer_id.clone();
+            let has_remote_agent = self.tabs.iter().any(|tab| {
+                tab.context_peer.as_deref() == Some(peer_id.as_str())
+                    && tab.layout.leaves().iter().any(|p| {
+                        let v = p.read(cx);
+                        v.ws == Some(Tool::Agents) || v.resolved_agent_id().is_some()
+                    })
+            });
+            if has_remote_agent {
+                let due = self
+                    .agent_hub
+                    .last_remote_refresh
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+                if due {
+                    self.agent_hub.last_remote_refresh = Some(std::time::Instant::now());
+                    if let Some(rt) = &self.remote_rt {
+                        rt.refresh_remote_context(peer_id);
+                    }
+                }
+            }
+            return;
+        }
+
         let mut jobs: Vec<(String, PathBuf, (i64, u64), Option<SessionMeta>)> = Vec::new();
         let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        let mut has_opencode_pane = false;
 
         for tab in &self.tabs {
+            if tab.context_peer.is_some() {
+                continue;
+            }
             for pane in tab.layout.leaves() {
                 let v = pane.read(cx);
-                let Some(raw_aid) = v.agent_id() else {
+                let Some(raw_aid) = v.agent_id().or_else(|| v.resolved_agent_id()) else {
                     continue;
                 };
                 let aid = agent::normalize_id(&raw_aid);
+                if aid == "opencode" {
+                    has_opencode_pane = true;
+                    continue;
+                }
                 let existing = v
                     .agent_session_id
                     .as_deref()
@@ -1905,26 +1974,68 @@ impl Root {
         if self.agent_hub.active_file_stamps.len() > 256 {
             self.agent_hub.active_file_stamps.clear();
         }
+
+        let mut refresh_opencode_db = false;
+        if has_opencode_pane {
+            if let Some(db) = agent_history::opencode_db_path() {
+                if let Some(stamp) = agent_history::file_stamp(&db) {
+                    if self.agent_hub.opencode_db_stamp != Some(stamp) {
+                        self.agent_hub.opencode_db_stamp = Some(stamp);
+                        refresh_opencode_db = true;
+                    }
+                }
+            }
+        }
+
         self.maybe_refresh_local_usage(cx);
-        if jobs.is_empty() {
+        if jobs.is_empty() && !refresh_opencode_db {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let updated: Vec<SessionMeta> = cx
+            let (updated, oc_sessions): (Vec<SessionMeta>, Option<Vec<SessionMeta>>) = cx
                 .background_executor()
                 .spawn(async move {
-                    jobs.into_iter()
+                    let mut upd: Vec<SessionMeta> = jobs
+                        .into_iter()
                         .filter_map(|(aid, path, _stamp, existing)| {
                             agent_history::refresh_single_session(&aid, &path, existing.as_ref())
                         })
-                        .collect()
+                        .collect();
+                    let oc = if refresh_opencode_db {
+                        use agent_history::HistoryProvider as _;
+                        let mut list = agent_history::OpenCodeProvider::default().extra_sessions();
+                        for m in &mut list {
+                            if let Some(cwd) = m.cwd.as_deref() {
+                                m.project = agent_history::resolve_project_name_for_dir(cwd);
+                            }
+                        }
+                        Some(list)
+                    } else {
+                        None
+                    };
+                    upd.shrink_to_fit();
+                    (upd, oc)
                 })
                 .await;
-            if updated.is_empty() {
+            if updated.is_empty() && oc_sessions.is_none() {
                 return;
             }
             let _ = this.update(cx, |r, cx| {
                 let mut changed = false;
+                if let Some(oc_list) = oc_sessions {
+                    let existing_oc: Vec<SessionMeta> = r
+                        .agent_hub
+                        .sessions
+                        .iter()
+                        .filter(|s| s.agent == "opencode")
+                        .cloned()
+                        .collect();
+                    if existing_oc != oc_list {
+                        r.agent_hub.sessions.retain(|s| s.agent != "opencode");
+                        r.agent_hub.sessions.extend(oc_list);
+                        changed = true;
+                    }
+                }
                 for m in updated {
                     if let Some(slot) = r
                         .agent_hub
@@ -1955,19 +2066,32 @@ impl Root {
         .detach();
     }
 
-    fn refresh_open_context_popover(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_open_context_popover(&mut self, cx: &mut Context<Self>) {
         let Some(ref pop) = self.agent_hub.ctx_popover else {
-            return;
-        };
-        let Some(path) = pop.path.clone() else {
             return;
         };
         let agent = pop.agent.clone();
         let sid = pop.session_id.clone();
+        if let Some(rc) = self.active_context.remote() {
+            if let (Some(rt), Some(session_id)) = (&self.remote_rt, sid) {
+                rt.fetch_context_breakdown(rc.peer_id.clone(), agent, session_id);
+            }
+            return;
+        }
+        let Some(path) = pop.path.clone() else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
+            let sid_bg = sid.clone();
             let bd = cx
                 .background_executor()
-                .spawn(async move { agent_history::analyze_context_breakdown(&agent, &path) })
+                .spawn(async move {
+                    agent_history::analyze_context_breakdown_for_session(
+                        &agent,
+                        &path,
+                        sid_bg.as_deref(),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if let Some(ref mut cur_pop) = r.agent_hub.ctx_popover {
@@ -2003,7 +2127,12 @@ impl Root {
         self.agent_hub.model_popover = None;
         self.agent_hub.git_popover = None;
         self.agent_hub.tasks_popover = None;
-        let has_path = path.is_some();
+        let remote_peer = self.active_context.peer_id().map(str::to_string);
+        let has_source = if remote_peer.is_some() {
+            session_id.is_some() && self.remote_rt.is_some()
+        } else {
+            path.is_some()
+        };
         self.agent_hub.ctx_popover = Some(ContextPopover {
             pos,
             anchor_bottom,
@@ -2015,15 +2144,28 @@ impl Root {
             fallback_window,
             fallback_frac,
             fallback_label,
-            loading: has_path,
+            loading: has_source,
             breakdown: None,
         });
         cx.notify();
+        if let Some(peer_id) = remote_peer {
+            if let (Some(rt), Some(sid)) = (&self.remote_rt, session_id) {
+                rt.fetch_context_breakdown(peer_id, agent, sid);
+            }
+            return;
+        }
         if let Some(p) = path {
             cx.spawn(async move |this, cx| {
+                let sid_bg = session_id.clone();
                 let bd = cx
                     .background_executor()
-                    .spawn(async move { agent_history::analyze_context_breakdown(&agent, &p) })
+                    .spawn(async move {
+                        agent_history::analyze_context_breakdown_for_session(
+                            &agent,
+                            &p,
+                            sid_bg.as_deref(),
+                        )
+                    })
                     .await;
                 let _ = this.update(cx, |r, cx| {
                     if let Some(ref mut cur_pop) = r.agent_hub.ctx_popover {
@@ -2049,14 +2191,11 @@ impl Root {
         };
         let v = tab.focused.read(cx);
         let sid = v.agent_session_id.clone();
-        let bound_meta = sid
-            .as_deref()
-            .and_then(|id| self.agent_hub.sessions.iter().find(|m| m.id == id))
-            .cloned();
+        let bound_meta = sid.as_deref().and_then(|id| self.find_session_meta(id));
         let agent = bound_meta
             .as_ref()
             .map(|m| m.agent.clone())
-            .or_else(|| v.agent_id().map(|a| agent::normalize_id(&a)))
+            .or_else(|| v.resolved_agent_id().map(|a| agent::normalize_id(&a)))
             .unwrap_or_else(|| "claude".into());
         let path = v
             .agent_transcript_path
@@ -2101,6 +2240,9 @@ impl Root {
     }
 
     fn maybe_refresh_local_usage(&mut self, cx: &mut Context<Self>) {
+        if self.active_context.is_remote() {
+            return;
+        }
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
@@ -2109,7 +2251,7 @@ impl Root {
             return;
         };
         let aid = agent::normalize_id(&raw_aid);
-        if !matches!(aid.as_str(), "agy" | "claude" | "codex") {
+        if !matches!(aid.as_str(), "agy" | "claude" | "codex" | "opencode") {
             return;
         }
         let billing = agent_history::detect_billing_mode(&aid);
@@ -2755,8 +2897,9 @@ impl Root {
         let bound_meta = v
             .agent_session_id
             .as_deref()
-            .and_then(|sid| self.agent_hub.sessions.iter().find(|m| m.id == sid));
+            .and_then(|sid| self.find_session_meta(sid));
         let aid = bound_meta
+            .as_ref()
             .map(|m| m.agent.clone())
             .or_else(|| v.resolved_agent_id().map(|a| agent::normalize_id(&a)))
             .unwrap_or_else(|| "agy".into());
@@ -2768,9 +2911,9 @@ impl Root {
         let screen_ctx = (!screen_txt.is_empty())
             .then(|| agent::screen_context_usage(&screen_txt))
             .flatten();
-        let ctx_info = resolve_context(bound_meta, screen_ctx.as_ref());
-        let model_raw = resolve_pane_model_raw(Some(&aid), bound_meta, v, &screen_txt);
-        let billing = if bound_meta.and_then(|m| m.quota.as_ref()).is_some() {
+        let ctx_info = resolve_context(bound_meta.as_ref(), screen_ctx.as_ref());
+        let model_raw = resolve_pane_model_raw(Some(&aid), bound_meta.as_ref(), v, &screen_txt);
+        let billing = if bound_meta.as_ref().and_then(|m| m.quota.as_ref()).is_some() {
             BillingMode::Subscription
         } else {
             agent_history::detect_billing_mode(&aid)
@@ -2795,9 +2938,9 @@ impl Root {
             effort_loading,
             window_tokens: ctx_info.and_then(|c| c.window_tokens),
             working_secs: working.then(|| v.agent_state_since.elapsed().as_secs()),
-            speed_tps: bound_meta.and_then(|m| m.speed_tps()),
-            last_output_tokens: bound_meta.and_then(|m| m.last_output_tokens),
-            last_turn_ms: bound_meta.and_then(|m| m.last_turn_ms),
+            speed_tps: bound_meta.as_ref().and_then(|m| m.speed_tps()),
+            last_output_tokens: bound_meta.as_ref().and_then(|m| m.last_output_tokens),
+            last_turn_ms: bound_meta.as_ref().and_then(|m| m.last_turn_ms),
         })
     }
 
@@ -3280,16 +3423,13 @@ impl Root {
     ) {
         let v = pane.read(cx);
         let sid = v.agent_session_id.clone();
-        let bound_meta = sid
-            .as_deref()
-            .and_then(|id| self.agent_hub.sessions.iter().find(|m| m.id == id))
-            .cloned();
+        let bound_meta = sid.as_deref().and_then(|id| self.find_session_meta(id));
         if let Some(ref meta) = bound_meta {
             self.open_context_popover_for_meta(meta, pos, cx);
             return;
         }
         let agent = v
-            .agent_id()
+            .resolved_agent_id()
             .map(|a| agent::normalize_id(&a))
             .unwrap_or_else(|| "claude".into());
         let path = v
@@ -3321,7 +3461,7 @@ impl Root {
             return None;
         }
         if let Some(sid) = v.agent_session_id.as_deref() {
-            if let Some(meta) = self.agent_hub.sessions.iter().find(|m| m.id == sid) {
+            if let Some(meta) = self.find_session_meta(sid) {
                 if meta.title.is_some()
                     || meta.first_prompt.is_some()
                     || meta.last_prompt.is_some()
@@ -3474,6 +3614,10 @@ impl Root {
     /// history session ID so live panes merge with disk history and titles stay in sync.
     /// Returns `true` if any pane received a new session ID binding.
     pub(crate) fn sync_live_agent_sessions(&mut self, cx: &mut Context<Self>) -> bool {
+        let active_peer = self.active_context.peer_id().map(str::to_string);
+        let is_remote = active_peer.is_some();
+        let all_sessions = self.effective_agent_sessions_all();
+
         let mut bound_sids: HashSet<String> = HashSet::new();
         let mut bound_panes: Vec<BoundPaneSnapshot> = Vec::new();
         let mut bound_entities: Vec<Entity<TermView>> = Vec::new();
@@ -3482,6 +3626,9 @@ impl Root {
         let mut rebound_count = 0usize;
 
         for tab in &self.tabs {
+            if tab.context_peer != active_peer {
+                continue;
+            }
             let task_repo = tab
                 .task
                 .as_ref()
@@ -3493,6 +3640,7 @@ impl Root {
                     cur_tp,
                     raw_aid,
                     shell_cwd,
+                    initial_cwd,
                     started_unix,
                     cleared_sids,
                     cleared_at,
@@ -3515,8 +3663,9 @@ impl Root {
                     (
                         v.agent_session_id.clone(),
                         v.agent_transcript_path.clone(),
-                        v.agent_id(),
+                        v.agent_id().or_else(|| v.resolved_agent_id()),
                         v.shell_cwd(),
+                        v.initial_cwd.clone(),
                         v.agent_started_unix,
                         v.agent_cleared_sids.clone(),
                         v.agent_cleared_at,
@@ -3525,6 +3674,7 @@ impl Root {
                     )
                 };
                 let cwd = shell_cwd
+                    .or(initial_cwd)
                     .or_else(|| task_repo.clone())
                     .map(|d| norm_match_cwd(&d))
                     .filter(|s| !s.is_empty());
@@ -3534,9 +3684,7 @@ impl Root {
                     // successor session after context continuation.
                     let mut final_sid = sid.clone();
                     for _ in 0..8 {
-                        let next = self
-                            .agent_hub
-                            .sessions
+                        let next = all_sessions
                             .iter()
                             .find(|m| m.id == final_sid)
                             .and_then(|m| m.continued_in.clone());
@@ -3545,21 +3693,24 @@ impl Root {
                             _ => break,
                         }
                     }
-                    let matched_meta = self.agent_hub.sessions.iter().find(|m| m.id == final_sid);
+                    let matched_meta = all_sessions.iter().find(|m| m.id == final_sid);
                     let matched_path = matched_meta.map(|m| m.path.display().to_string());
                     let followed_chain = final_sid != sid;
-                    let upgrade_tp = matched_path.as_deref().is_some_and(|mp| {
-                        cur_tp.is_none()
-                            || (mp.ends_with(".jsonl")
-                                && !cur_tp.as_deref().is_some_and(|cp| cp.ends_with(".jsonl")))
-                    });
+                    let upgrade_tp = !is_remote
+                        && matched_path.as_deref().is_some_and(|mp| {
+                            cur_tp.is_none()
+                                || (mp.ends_with(".jsonl")
+                                    && !cur_tp.as_deref().is_some_and(|cp| cp.ends_with(".jsonl")))
+                        });
                     if followed_chain || upgrade_tp {
                         let new_sid = final_sid.clone();
                         let new_tp = matched_path;
                         pane.update(cx, |v, _| {
                             v.agent_session_id = Some(new_sid);
-                            if let Some(tp) = new_tp {
-                                v.agent_transcript_path = Some(tp);
+                            if !is_remote {
+                                if let Some(tp) = new_tp {
+                                    v.agent_transcript_path = Some(tp);
+                                }
                             }
                             if followed_chain {
                                 v.last_screen_model = None;
@@ -3634,7 +3785,7 @@ impl Root {
             .collect();
 
         let mut by_key: HashMap<(String, String), MatchCand> = HashMap::new();
-        for m in &self.agent_hub.sessions {
+        for m in &all_sessions {
             if bound_sids.contains(&m.id) {
                 continue;
             }
@@ -3648,8 +3799,9 @@ impl Root {
             let recent_handoff = bound_panes.iter().any(|bp| {
                 bp.agent_id == aid
                     && cwd_matches(bp.cwd.as_deref(), ws.as_deref())
-                    && m.updated > bp.cur_updated
-                    && (m.started >= bp.cur_updated.saturating_sub(2) || m.ctx_reset)
+                    && (aid == "opencode"
+                        || (m.updated > bp.cur_updated
+                            && (m.started >= bp.cur_updated.saturating_sub(2) || m.ctx_reset)))
             });
             let recent = recent_unbound || recent_handoff;
             let scope_match = !recent
@@ -3677,12 +3829,13 @@ impl Root {
                     last_ts: m.updated,
                     ctx_reset: m.ctx_reset,
                     has_title: m.title.is_some(),
+                    is_child: m.parent_id.is_some(),
                     hints,
                 },
             );
         }
 
-        if unbound.iter().any(|u| u.agent_id == "agy") {
+        if !is_remote && unbound.iter().any(|u| u.agent_id == "agy") {
             for (cid, display, workspace, ts) in agent_history::lookup_antigravity_history_tail() {
                 if bound_sids.contains(&cid) {
                     continue;
@@ -3701,6 +3854,7 @@ impl Root {
                         last_ts: ts,
                         ctx_reset: false,
                         has_title: false,
+                        is_child: false,
                         hints: Vec::new(),
                     });
                 entry.first_ts = entry.first_ts.min(ts);
@@ -3729,16 +3883,23 @@ impl Root {
         for (idx, new_sid, needs_title_scan) in
             plan_bound_clear_handoffs(&bound_panes, &cands, &mut bound_sids)
         {
+            let is_opencode = bound_panes[idx].agent_id == "opencode";
             let old_sid = bound_panes[idx].cur_sid.clone();
-            let matched_path = self
-                .agent_hub
-                .sessions
-                .iter()
-                .find(|m| m.id == new_sid)
-                .map(|m| m.path.display().to_string());
+            let matched_path = (!is_remote).then(|| {
+                all_sessions
+                    .iter()
+                    .find(|m| m.id == new_sid)
+                    .map(|m| m.path.display().to_string())
+            })
+            .flatten();
             bound_entities[idx].update(cx, |v, _| {
-                v.agent_cleared_sids.insert(old_sid);
+                // Keep OpenCode switching bidirectional (`/sessions`, `/new`, child views):
+                // do not permanently blacklist the previous session ID.
+                if !is_opencode {
+                    v.agent_cleared_sids.insert(old_sid);
+                }
                 v.agent_session_id = Some(new_sid);
+                v.auto_title = true;
                 v.last_screen_model = None;
                 v.last_screen_account = None;
                 if let Some(tp) = matched_path {
@@ -3752,12 +3913,14 @@ impl Root {
         let bindings = plan_unbound_bindings(&unbound, &cands, &bound_sids, now_secs);
         let bound_count = bindings.len();
         for (idx, cid, needs_title_scan) in bindings {
-            let matched_path = self
-                .agent_hub
-                .sessions
-                .iter()
-                .find(|m| m.id == cid)
-                .map(|m| m.path.display().to_string());
+            let matched_path = (!is_remote)
+                .then(|| {
+                    all_sessions
+                        .iter()
+                        .find(|m| m.id == cid)
+                        .map(|m| m.path.display().to_string())
+                })
+                .flatten();
             unbound_entities[idx].update(cx, |v, _| {
                 v.agent_session_id = Some(cid);
                 if let Some(tp) = matched_path {
@@ -3767,7 +3930,7 @@ impl Root {
             need_scan |= needs_title_scan;
         }
         if bound_count > 0 || rebound_count > 0 {
-            if need_scan {
+            if need_scan && !is_remote {
                 self.maybe_auto_refresh_agent_history(true, cx);
             }
             cx.notify();
@@ -3857,10 +4020,14 @@ impl Root {
                 .filter(|t| self.tab_in_active_context(t))
                 .flat_map(|t| t.layout.leaves())
                 .find(|p| {
-                    p.read(cx)
-                        .agent_session_id
+                    let v = p.read(cx);
+                    v.agent_session_id
                         .as_deref()
                         .is_some_and(|sid| sid == meta.id)
+                        || matches!(
+                            &v.spec,
+                            Spec::Ssh(tg) if tg.p2p_session_id.as_deref() == Some(meta.id.as_str())
+                        )
                 });
             if let Some(pane) = existing {
                 let had_pending = pane.read(cx).pending_agent_resume.is_some();
@@ -3902,7 +4069,11 @@ impl Root {
             if let Some(live) = rc
                 .running_agents
                 .iter()
-                .find(|r| r.alive && r.session_id == meta.id)
+                .find(|r| {
+                    r.alive
+                        && (r.session_id == meta.id
+                            || r.orig_session_id.as_deref() == Some(meta.id.as_str()))
+                })
                 .cloned()
             {
                 self.open_remote_agent_session_tab(
@@ -3917,6 +4088,7 @@ impl Root {
                 );
                 return;
             }
+            let (cols, rows) = self.preferred_terminal_size(window, cx);
             if let Some(rt) = &self.remote_rt {
                 rt.resume_remote_session(
                     rc.peer_id.clone(),
@@ -3925,6 +4097,8 @@ impl Root {
                     meta.cwd.clone(),
                     meta.title.clone().or_else(|| meta.first_prompt.clone()),
                     meta.branch.clone(),
+                    cols,
+                    rows,
                 );
             }
             return;
@@ -4168,8 +4342,16 @@ impl Root {
     ) {
         let dir = dir.or_else(|| self.default_agent_project_dir(cx));
         if let Some(rc) = self.active_context.remote().cloned() {
+            let (cols, rows) = self.preferred_terminal_size(window, cx);
             if let Some(rt) = &self.remote_rt {
-                rt.launch_remote_agent(rc.peer_id, Some(agent_id.to_string()), dir, None);
+                rt.launch_remote_agent(
+                    rc.peer_id,
+                    Some(agent_id.to_string()),
+                    dir,
+                    None,
+                    cols,
+                    rows,
+                );
             }
             cx.notify();
             return;
@@ -4420,6 +4602,7 @@ impl Root {
                 .then_some(raw_dir)
                 .or_else(|| self.default_agent_project_dir(cx));
             let title_opt = (!raw_name.is_empty()).then_some(raw_name);
+            let (cols, rows) = self.preferred_terminal_size(window, cx);
             if let Some(rt) = &self.remote_rt {
                 for aid in &selected {
                     rt.launch_remote_agent(
@@ -4427,6 +4610,8 @@ impl Root {
                         Some(aid.clone()),
                         dir_opt.clone(),
                         title_opt.clone(),
+                        cols,
+                        rows,
                     );
                 }
             }
@@ -4702,11 +4887,32 @@ impl Root {
         cx.notify();
     }
 
-    pub(crate) fn effective_agent_sessions(&self) -> Vec<SessionMeta> {
+    pub(crate) fn effective_agent_sessions_all(&self) -> Vec<SessionMeta> {
         if let Some(rc) = self.active_context.remote() {
             rc.history_as_session_metas()
         } else {
             self.agent_hub.sessions.clone()
+        }
+    }
+
+    pub(crate) fn effective_agent_sessions(&self) -> Vec<SessionMeta> {
+        self.effective_agent_sessions_all()
+            .into_iter()
+            .filter(|m| m.parent_id.is_none())
+            .collect()
+    }
+
+    pub(crate) fn find_session_meta(&self, sid: &str) -> Option<SessionMeta> {
+        if let Some(rc) = self.active_context.remote() {
+            rc.history_as_session_metas()
+                .into_iter()
+                .find(|m| m.id == sid)
+        } else {
+            self.agent_hub
+                .sessions
+                .iter()
+                .find(|m| m.id == sid)
+                .cloned()
         }
     }
 
@@ -8004,12 +8210,12 @@ fn render_grouped_session_row_el(
                 let bound_meta = v
                     .agent_session_id
                     .as_deref()
-                    .and_then(|sid| self.agent_hub.sessions.iter().find(|m| m.id == sid));
+                    .and_then(|sid| self.find_session_meta(sid));
                 let screen_ctx = v
                     .session
                     .as_ref()
                     .and_then(|s| agent::screen_context_usage(&s.screen_text()));
-                let resolved_ctx = resolve_context(bound_meta, screen_ctx.as_ref());
+                let resolved_ctx = resolve_context(bound_meta.as_ref(), screen_ctx.as_ref());
                 let ctx_frac = resolved_ctx.as_ref().map(|c| c.frac);
                 let ctx_label = resolved_ctx.map(|c| c.short_label);
                 let cwd_proj = pane_cwd
@@ -12406,8 +12612,9 @@ fn render_running_row_el(
                 let bound_meta = v
                     .agent_session_id
                     .as_deref()
-                    .and_then(|sid| self.agent_hub.sessions.iter().find(|m| m.id == sid));
+                    .and_then(|sid| self.find_session_meta(sid));
                 let aid = bound_meta
+                    .as_ref()
                     .map(|m| m.agent.clone())
                     .or_else(|| v.resolved_agent_id().map(|a| agent::normalize_id(&a)));
                 let screen_txt = v
@@ -12418,15 +12625,16 @@ fn render_running_row_el(
                 let screen_ctx = (!screen_txt.is_empty())
                     .then(|| agent::screen_context_usage(&screen_txt))
                     .flatten();
-                let ctx_info = resolve_context(bound_meta, screen_ctx.as_ref());
+                let ctx_info = resolve_context(bound_meta.as_ref(), screen_ctx.as_ref());
 
-                let model_raw = resolve_pane_model_raw(aid.as_deref(), bound_meta, v, &screen_txt);
+                let model_raw =
+                    resolve_pane_model_raw(aid.as_deref(), bound_meta.as_ref(), v, &screen_txt);
                 let model_short = model_raw
                     .as_deref()
                     .map(agent_history::format_model_short)
                     .filter(|s| !s.is_empty());
 
-                let billing = if bound_meta.and_then(|m| m.quota.as_ref()).is_some() {
+                let billing = if bound_meta.as_ref().and_then(|m| m.quota.as_ref()).is_some() {
                     BillingMode::Subscription
                 } else {
                     aid.as_deref()
@@ -12442,6 +12650,7 @@ fn render_running_row_el(
                     None
                 } else {
                     bound_meta
+                        .as_ref()
                         .and_then(|m| m.quota.clone())
                         .or_else(|| {
                             aid.as_deref()
@@ -12507,7 +12716,7 @@ fn render_running_row_el(
                     None
                 };
 
-                let speed_tps = bound_meta.and_then(|m| m.speed_tps());
+                let speed_tps = bound_meta.as_ref().and_then(|m| m.speed_tps());
                 let working_secs = working.then(|| v.agent_state_since.elapsed().as_secs());
 
                 let wt = tab.task.as_ref().and_then(|t| t.worktree.as_ref()).is_some();
@@ -13666,6 +13875,7 @@ mod tests {
             last_output_tokens: None,
             last_turn_ms: None,
             quota: None,
+            parent_id: None,
         };
 
         let mut items = vec![
@@ -13803,6 +14013,7 @@ mod tests {
             last_output_tokens: None,
             last_turn_ms: None,
             quota: None,
+            parent_id: None,
         };
         let noisy_screen = agent::ScreenContextUsage {
             frac: 0.15,
@@ -13873,6 +14084,7 @@ mod tests {
             last_ts: 950,
             ctx_reset: false,
             has_title: true,
+            is_child: false,
             hints: vec!["old prompt text on scrollback".into()],
         };
         let empty_new_clear_cand = MatchCand {
@@ -13883,6 +14095,7 @@ mod tests {
             last_ts: 1005,
             ctx_reset: true,
             has_title: false,
+            is_child: false,
             hints: Vec::new(),
         };
 
@@ -13941,6 +14154,7 @@ mod tests {
             last_ts: 1020,
             ctx_reset: false,
             has_title: true,
+            is_child: false,
             hints: vec!["这里需要调整一些 人机验证的弹窗".into()],
         };
         let already_other_cand = MatchCand {
@@ -13951,6 +14165,7 @@ mod tests {
             last_ts: 1025,
             ctx_reset: false,
             has_title: true,
+            is_child: false,
             hints: vec!["unrelated active pane task".into()],
         };
         let bound_panes = vec![
@@ -14027,6 +14242,7 @@ mod tests {
             last_output_tokens: None,
             last_turn_ms: None,
             quota: None,
+            parent_id: None,
         };
 
         // 1. Live screen switched to `Gemini 4 Hydrogen` (narrow footer `· hi`) while transcript
@@ -14277,5 +14493,112 @@ mod tests {
         let (pri4, more4) = partition_agent_choices(&all, &["missing".into()], &[]);
         assert_eq!(pri4.len(), 4);
         assert_eq!(more4.len(), 2);
+    }
+
+    #[test]
+    fn opencode_osc_title_cleaning_and_bidirectional_multi_session_switching() {
+        assert_eq!(
+            crate::termview::clean_osc_agent_title("OC | 账户额度查询"),
+            "账户额度查询"
+        );
+        assert_eq!(
+            crate::termview::clean_osc_agent_title("OpenCode — 重启当前服务"),
+            "重启当前服务"
+        );
+        assert!(crate::termview::is_generic_title("OC", None));
+        assert!(crate::termview::is_generic_title("opencode", None));
+        assert!(crate::termview::is_generic_title("New session - 2026-12-10", None));
+        assert!(!crate::termview::is_generic_title("账户额度查询", None));
+
+        let sess_a = MatchCand {
+            agent_id: "opencode".into(),
+            cid: "ses_a".into(),
+            workspace: Some("/repo".into()),
+            first_ts: 1000,
+            last_ts: 1100,
+            ctx_reset: false,
+            has_title: true,
+            is_child: false,
+            hints: vec!["账户额度查询".into(), "这个有多少额度？".into()],
+        };
+        let sess_b_older = MatchCand {
+            agent_id: "opencode".into(),
+            cid: "ses_b".into(),
+            workspace: Some("/repo".into()),
+            first_ts: 500,
+            last_ts: 600,
+            ctx_reset: false,
+            has_title: true,
+            is_child: false,
+            hints: vec!["重启当前服务".into(), "停止当前服务重新启动".into()],
+        };
+        let subagent_child = MatchCand {
+            agent_id: "opencode".into(),
+            cid: "ses_child".into(),
+            workspace: Some("/repo".into()),
+            first_ts: 1105,
+            last_ts: 1110,
+            ctx_reset: false,
+            has_title: true,
+            is_child: true,
+            hints: vec!["Explore codebase".into()],
+        };
+
+        // 1. Unbound OpenCode pane must NOT bind to a child/subagent session without OSC match.
+        let unbound = UnboundPaneSnapshot {
+            agent_id: "opencode".into(),
+            cwd: Some("/repo".into()),
+            started_unix: 1100,
+            cleared_sids: HashSet::new(),
+            cleared_at: 0,
+            screen_compact: "welcome to opencode".into(),
+            osc_clean: String::new(),
+        };
+        let res_child_only = plan_unbound_bindings(
+            &[unbound],
+            std::slice::from_ref(&subagent_child),
+            &HashSet::new(),
+            1112,
+        );
+        assert!(res_child_only.is_empty());
+
+        // 2. Switching from newer `ses_a` to older `ses_b` inside the same OpenCode pane succeeds
+        //    via OSC title (`OC | 重启当前服务`), even when stale text from `ses_a` lingers in scrollback.
+        let bp_switch_to_b = vec![BoundPaneSnapshot {
+            agent_id: "opencode".into(),
+            cwd: Some("/repo".into()),
+            cur_sid: "ses_a".into(),
+            cur_updated: 1100,
+            cur_hints: sess_a.hints.clone(),
+            cleared_sids: HashSet::new(),
+            screen_compact: "账户额度查询 重启当前服务".into(),
+            osc_clean: compact_match_lower("重启当前服务"),
+        }];
+        let mut bound = ["ses_a".to_string()].into_iter().collect::<HashSet<_>>();
+        let handoffs = plan_bound_clear_handoffs(
+            &bp_switch_to_b,
+            &[sess_b_older.clone(), subagent_child.clone()],
+            &mut bound,
+        );
+        assert_eq!(handoffs, vec![(0, "ses_b".to_string(), false)]);
+
+        // 3. Switching BACK from `ses_b` to `ses_a` works bidirectionally.
+        let bp_switch_back = vec![BoundPaneSnapshot {
+            agent_id: "opencode".into(),
+            cwd: Some("/repo".into()),
+            cur_sid: "ses_b".into(),
+            cur_updated: 600,
+            cur_hints: sess_b_older.hints.clone(),
+            cleared_sids: HashSet::new(),
+            screen_compact: "这个有多少额度？".into(),
+            osc_clean: compact_match_lower("账户额度查询"),
+        }];
+        let mut bound2 = ["ses_b".to_string()].into_iter().collect::<HashSet<_>>();
+        let handoffs_back = plan_bound_clear_handoffs(
+            &bp_switch_back,
+            &[sess_a, subagent_child],
+            &mut bound2,
+        );
+        assert_eq!(handoffs_back, vec![(0, "ses_a".to_string(), false)]);
     }
 }

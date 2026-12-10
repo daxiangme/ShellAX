@@ -16,7 +16,7 @@ use serde_json::Value;
 const HEAD_BYTES: u64 = 64 * 1024;
 const TAIL_BYTES: u64 = 128 * 1024;
 const TAIL_EXPAND_BYTES: [u64; 2] = [512 * 1024, 2 * 1024 * 1024];
-const CACHE_VERSION: u32 = 6;
+const CACHE_VERSION: u32 = 7;
 
 /// One subscription quota window (e.g. 5-hour rolling window or 7-day weekly window).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1122,6 +1122,9 @@ pub struct SessionMeta {
     /// Latest subscription quota snapshot observed in the transcript (e.g. Codex `rate_limits`).
     #[serde(default)]
     pub quota: Option<SubscriptionQuota>,
+    /// Parent session ID when this record is a child / subagent session (e.g. OpenCode `parent_id`).
+    #[serde(default)]
+    pub parent_id: Option<String>,
 }
 
 impl SessionMeta {
@@ -1332,12 +1335,13 @@ pub fn load_cached(cache_path: &Path) -> Vec<SessionMeta> {
     out
 }
 
-/// Default providers (Claude Code + Codex + Antigravity). Adding a new provider requires no UI changes.
+/// Default providers (Claude Code + Codex + Antigravity + OpenCode). Adding a new provider requires no UI changes.
 pub fn default_providers() -> Vec<Box<dyn HistoryProvider>> {
     vec![
         Box::new(ClaudeProvider::default()),
         Box::new(CodexProvider::default()),
         Box::new(AntigravityProvider::default()),
+        Box::new(OpenCodeProvider::default()),
     ]
 }
 
@@ -2718,6 +2722,7 @@ impl HistoryProvider for ClaudeProvider {
             last_output_tokens: ctx_st.last_output_tokens,
             last_turn_ms: ctx_st.last_turn_ms,
             quota: ctx_st.quota,
+            parent_id: None,
         })
     }
 
@@ -3109,6 +3114,7 @@ impl HistoryProvider for CodexProvider {
             last_output_tokens: ctx_st.last_output_tokens,
             last_turn_ms: ctx_st.last_turn_ms,
             quota: ctx_st.quota,
+            parent_id: None,
         })
     }
 
@@ -4533,6 +4539,7 @@ fn build_antigravity_meta(
         last_output_tokens: tel.last_output_tokens,
         last_turn_ms: tel.last_turn_ms,
         quota: None,
+        parent_id: None,
     })
 }
 
@@ -4750,15 +4757,35 @@ pub fn lookup_antigravity_history_tail() -> Vec<(String, String, Option<String>,
 }
 
 /// Return `(mtime_secs, size_bytes)` for a transcript file on disk, if readable.
+/// For SQLite `.db` files, folds in the `-wal` sidecar so WAL writes invalidate caches immediately.
 pub fn file_stamp(path: &Path) -> Option<(i64, u64)> {
     let md = std::fs::metadata(path).ok()?;
-    let mtime = md
+    let mut mtime = md
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    Some((mtime, md.len()))
+    let mut size = md.len();
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("db"))
+    {
+        let mut wal_os = path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        if let Ok(wmd) = std::fs::metadata(PathBuf::from(wal_os)) {
+            let wm = wmd
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            mtime = mtime.max(wm);
+            size = size.saturating_add(wmd.len());
+        }
+    }
+    Some((mtime, size))
 }
 
 /// Fast single-session refresh for an active live pane without scanning all history directories.
@@ -4804,6 +4831,14 @@ pub fn refresh_single_session(
             m.updated = m.updated.max(mtime);
             Some(m)
         }
+        "opencode" => {
+            let sid = existing.map(|m| m.id.as_str())?;
+            let mut m = read_opencode_single_session(path, sid)?;
+            if let Some(cwd) = m.cwd.as_deref() {
+                m.project = resolve_project_name_for_dir(cwd);
+            }
+            Some(m)
+        }
         _ => None,
     }
 }
@@ -4822,6 +4857,17 @@ pub fn summarize_recent_usage(agent: &str, now_secs: i64) -> Option<LocalUsageSu
                 return (sum.win_24h.turns > 0).then(|| sum.clone());
             }
         }
+    }
+
+    if aid == "opencode" {
+        let sum = OpenCodeProvider::default()
+            .db_path()
+            .map(|p| summarize_opencode_usage(&p, now_secs))
+            .unwrap_or_default();
+        if let Ok(mut g) = cache.lock() {
+            g.insert(aid, (now_secs, sum.clone()));
+        }
+        return (sum.win_24h.turns > 0).then_some(sum);
     }
 
     let files: Vec<PathBuf> = match aid.as_str() {
@@ -5036,7 +5082,7 @@ fn summarize_usage_files(agent: &str, files: &[PathBuf], now_secs: i64) -> Local
 }
 
 /// Semantic category inside a session's context window (for segmented bar & breakdown popover).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContextCategoryKind {
     SystemPrompt,
     ToolDefinitions,
@@ -5048,7 +5094,7 @@ pub enum ContextCategoryKind {
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextCategory {
     pub kind: ContextCategoryKind,
     /// Optional concise qualifier (`"15 tools"`, `"2 files"`, `"21 skills"`, `"12 turns · tool I/O ~180K"`).
@@ -5056,7 +5102,7 @@ pub struct ContextCategory {
     pub tokens: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextBreakdown {
     pub agent: String,
     pub model: Option<String>,
@@ -5194,9 +5240,20 @@ fn normalize_window_for_used(used: u64, win_opt: Option<u64>) -> u64 {
 /// On-demand, `(mtime, size)`-cached detailed context breakdown for one session transcript.
 /// Never called during background list scans so idle/scroll performance stays O(1).
 pub fn analyze_context_breakdown(agent: &str, path: &Path) -> Option<ContextBreakdown> {
+    analyze_context_breakdown_for_session(agent, path, None)
+}
+
+/// Like [`analyze_context_breakdown`], with an optional `session_id` required for multi-session
+/// SQLite stores such as OpenCode (`opencode.db`).
+pub fn analyze_context_breakdown_for_session(
+    agent: &str,
+    path: &Path,
+    session_id: Option<&str>,
+) -> Option<ContextBreakdown> {
     use std::sync::{Mutex, OnceLock};
+    type CacheKey = (PathBuf, String);
     type Entry = (i64, u64, Option<ContextBreakdown>);
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, Entry>>> = OnceLock::new();
 
     let aid = crate::agent::normalize_id(agent);
     let effective_path = if aid == "agy" && path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl") {
@@ -5206,6 +5263,8 @@ pub fn analyze_context_breakdown(agent: &str, path: &Path) -> Option<ContextBrea
         } else {
             path.to_path_buf()
         }
+    } else if aid == "opencode" && !path.is_file() {
+        OpenCodeProvider::default().db_path()?
     } else {
         path.to_path_buf()
     };
@@ -5215,9 +5274,15 @@ pub fn analyze_context_breakdown(agent: &str, path: &Path) -> Option<ContextBrea
         return None;
     }
 
+    let sid_key = if aid == "opencode" {
+        session_id.unwrap_or_default().to_string()
+    } else {
+        String::new()
+    };
+    let cache_key = (effective_path.clone(), sid_key);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = cache.lock() {
-        if let Some((cm, cs, res)) = g.get(&effective_path) {
+        if let Some((cm, cs, res)) = g.get(&cache_key) {
             if *cm == mtime && *cs == size {
                 return res.clone();
             }
@@ -5228,6 +5293,10 @@ pub fn analyze_context_breakdown(agent: &str, path: &Path) -> Option<ContextBrea
         "claude" => parse_claude_context_breakdown(&effective_path),
         "agy" => parse_agy_context_breakdown(&effective_path),
         "codex" => parse_codex_context_breakdown(&effective_path),
+        "opencode" => {
+            let sid = session_id.filter(|s| !s.trim().is_empty())?;
+            parse_opencode_context_breakdown(&effective_path, sid)
+        }
         _ => None,
     };
 
@@ -5235,7 +5304,7 @@ pub fn analyze_context_breakdown(agent: &str, path: &Path) -> Option<ContextBrea
         if g.len() > 64 {
             g.clear();
         }
-        g.insert(effective_path, (mtime, size, res.clone()));
+        g.insert(cache_key, (mtime, size, res.clone()));
     }
     res
 }
@@ -6049,6 +6118,1315 @@ fn parse_codex_context_breakdown(path: &Path) -> Option<ContextBreakdown> {
     Some(ContextBreakdown {
         agent: "codex".into(),
         model: None,
+        used_tokens,
+        window_tokens,
+        is_estimated: true,
+        cleared: false,
+        compacted_summary_only: compacted_only,
+        categories,
+        autocompact_buffer: None,
+    })
+}
+
+/// Local OpenCode CLI history & context provider reading `~/.local/share/opencode/opencode.db`.
+#[derive(Default)]
+pub struct OpenCodeProvider {
+    db_path: Option<PathBuf>,
+}
+
+impl OpenCodeProvider {
+    pub fn with_db(path: PathBuf) -> Self {
+        Self {
+            db_path: Some(path),
+        }
+    }
+
+    pub fn db_path(&self) -> Option<PathBuf> {
+        if let Some(ref p) = self.db_path {
+            return p.is_file().then(|| p.clone());
+        }
+        opencode_db_path()
+    }
+}
+
+/// Locate the local OpenCode SQLite database (`opencode.db`), if present on disk.
+pub fn opencode_db_path() -> Option<PathBuf> {
+    if let Some(env_p) = std::env::var_os("OPENCODE_DB_PATH").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(xdg).join("opencode").join("opencode.db");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(h) = home_dir() {
+        let p = h
+            .join(".local")
+            .join("share")
+            .join("opencode")
+            .join("opencode.db");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(local_app).join("opencode").join("opencode.db");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+impl HistoryProvider for OpenCodeProvider {
+    fn agent(&self) -> &'static str {
+        "opencode"
+    }
+
+    fn roots(&self) -> Vec<PathBuf> {
+        self.db_path()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .into_iter()
+            .collect()
+    }
+
+    fn list_files(&self) -> Vec<PathBuf> {
+        // Multi-session SQLite DB is returned via `extra_sessions()` so each session becomes its own entry.
+        Vec::new()
+    }
+
+    fn parse_file(&self, _path: &Path, _mtime: i64, _size: u64) -> Option<SessionMeta> {
+        None
+    }
+
+    fn extra_sessions(&self) -> Vec<SessionMeta> {
+        let Some(db) = self.db_path() else {
+            return Vec::new();
+        };
+        read_opencode_sessions_db(&db)
+    }
+
+    fn delete_sessions(&self, metas: &[SessionMeta]) -> DeleteSessionsReport {
+        let mut rep = DeleteSessionsReport::default();
+        for m in metas {
+            rep.failed.push((
+                m.agent.clone(),
+                m.id.clone(),
+                "OpenCode SQLite history deletion is not supported directly; delete inside OpenCode"
+                    .into(),
+            ));
+        }
+        rep
+    }
+}
+
+struct OcDbGuard(*mut libsqlite3_sys::sqlite3);
+impl Drop for OcDbGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                libsqlite3_sys::sqlite3_close(self.0);
+            }
+        }
+    }
+}
+
+struct OcStmtGuard(*mut libsqlite3_sys::sqlite3_stmt);
+impl Drop for OcStmtGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                libsqlite3_sys::sqlite3_finalize(self.0);
+            }
+        }
+    }
+}
+
+fn open_opencode_db_readonly(db_path: &Path) -> Option<OcDbGuard> {
+    let cpath = std::ffi::CString::new(db_path.to_string_lossy().as_bytes()).ok()?;
+    let mut db: *mut libsqlite3_sys::sqlite3 = std::ptr::null_mut();
+    let rc = unsafe {
+        libsqlite3_sys::sqlite3_open_v2(
+            cpath.as_ptr(),
+            &mut db,
+            libsqlite3_sys::SQLITE_OPEN_READONLY | libsqlite3_sys::SQLITE_OPEN_NOMUTEX,
+            std::ptr::null(),
+        )
+    };
+    let guard = OcDbGuard(db);
+    if rc != libsqlite3_sys::SQLITE_OK || db.is_null() {
+        return None;
+    }
+    unsafe {
+        libsqlite3_sys::sqlite3_busy_timeout(db, 200);
+        let _ = libsqlite3_sys::sqlite3_exec(
+            db,
+            c"PRAGMA query_only = ON;".as_ptr(),
+            None,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
+    Some(guard)
+}
+
+fn oc_col_str(stmt: *mut libsqlite3_sys::sqlite3_stmt, col: i32) -> String {
+    unsafe {
+        let ptr = libsqlite3_sys::sqlite3_column_text(stmt, col);
+        if ptr.is_null() {
+            return String::new();
+        }
+        let len = libsqlite3_sys::sqlite3_column_bytes(stmt, col).max(0) as usize;
+        let slice = std::slice::from_raw_parts(ptr, len);
+        String::from_utf8_lossy(slice).into_owned()
+    }
+}
+
+fn oc_col_opt_str(stmt: *mut libsqlite3_sys::sqlite3_stmt, col: i32) -> Option<String> {
+    let s = oc_col_str(stmt, col);
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn oc_has_table(db: *mut libsqlite3_sys::sqlite3, name: &str) -> bool {
+    let Ok(cname) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    let mut stmt: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+    let prep = unsafe {
+        libsqlite3_sys::sqlite3_prepare_v2(
+            db,
+            c"SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1".as_ptr(),
+            -1,
+            &mut stmt,
+            std::ptr::null_mut(),
+        )
+    };
+    let _g = OcStmtGuard(stmt);
+    if prep != libsqlite3_sys::SQLITE_OK || stmt.is_null() {
+        return false;
+    }
+    unsafe {
+        libsqlite3_sys::sqlite3_bind_text(
+            stmt,
+            1,
+            cname.as_ptr(),
+            -1,
+            libsqlite3_sys::SQLITE_TRANSIENT(),
+        );
+        libsqlite3_sys::sqlite3_step(stmt) == libsqlite3_sys::SQLITE_ROW
+    }
+}
+
+fn oc_ts_to_secs(raw: i64) -> i64 {
+    if raw > 10_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    }
+}
+
+fn oc_model_context_window(model: &str) -> u64 {
+    let ml = model.to_ascii_lowercase();
+    if ml.contains("[2m]") || ml.contains("-2m") {
+        2_000_000
+    } else if ml.contains("[1m]") || ml.contains("gemini") || ml.contains("gpt-4.1") {
+        1_000_000
+    } else if ml.contains("claude") {
+        claude_model_context_window(model)
+    } else if ml.contains("gpt-5") {
+        400_000
+    } else if ml.contains("kimi-k2") || ml.contains("qwen3") {
+        256_000
+    } else if ml.contains("deepseek") {
+        128_000
+    } else {
+        200_000
+    }
+}
+
+fn oc_format_model_from_value(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            if parsed.is_object() {
+                return oc_format_model_from_value(&parsed);
+            }
+        }
+        let clean = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
+        return (!clean.is_empty()).then(|| clean.to_string());
+    }
+    let obj = v.as_object()?;
+    let id = obj
+        .get("id")
+        .or_else(|| obj.get("modelID"))
+        .or_else(|| obj.get("modelId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let base = id.rsplit('/').next().unwrap_or(id).trim();
+    if base.is_empty() {
+        return None;
+    }
+    let variant = obj
+        .get("variant")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(var) = variant {
+        let vl = var.to_ascii_lowercase();
+        if !base.to_ascii_lowercase().ends_with(&format!("-{vl}")) {
+            return Some(format!("{base}-{vl}"));
+        }
+    }
+    Some(base.to_string())
+}
+
+fn oc_clean_session_title(raw: Option<String>) -> Option<String> {
+    let s = raw?;
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let low = t.to_ascii_lowercase();
+    if low == "new session"
+        || low.starts_with("new session -")
+        || low.starts_with("new session —")
+        || low == "untitled"
+        || low == "opencode"
+    {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+fn oc_clean_prompt_preview(raw: &str) -> Option<String> {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let clipped: String = first_line.chars().take(160).collect();
+    let trimmed = clipped.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+#[derive(Default)]
+struct OcTurnTelemetry {
+    ctx_used: Option<u64>,
+    ctx_window: Option<u64>,
+    ctx_reset: bool,
+    model: Option<String>,
+    last_speed_tps_x10: Option<u32>,
+    last_output_tokens: Option<u64>,
+    last_turn_ms: Option<u64>,
+}
+
+fn oc_extract_assistant_tokens(v: &Value) -> Option<(u64, u64, u64, u64, u64)> {
+    let tok = v.get("tokens")?.as_object()?;
+    let inp = tok.get("input").and_then(Value::as_u64).unwrap_or(0);
+    let out = tok.get("output").and_then(Value::as_u64).unwrap_or(0);
+    let reasoning = tok.get("reasoning").and_then(Value::as_u64).unwrap_or(0);
+    let cache_obj = tok.get("cache").and_then(Value::as_object);
+    let cache_r = cache_obj
+        .and_then(|c| c.get("read"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_w = cache_obj
+        .and_then(|c| c.get("write"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some((inp, out, reasoning, cache_r, cache_w))
+}
+
+fn oc_extract_turn_speed(v: &Value, output_tokens: u64) -> (Option<u32>, Option<u64>, Option<u64>) {
+    if output_tokens == 0 {
+        return (None, None, None);
+    }
+    let Some(time) = v.get("time").and_then(Value::as_object) else {
+        return (None, Some(output_tokens), None);
+    };
+    let start = time
+        .get("firstToken")
+        .or_else(|| time.get("created"))
+        .and_then(Value::as_i64);
+    let end = time
+        .get("streamed")
+        .or_else(|| time.get("completed"))
+        .and_then(Value::as_i64);
+    let Some((s, e)) = start.zip(end) else {
+        return (None, Some(output_tokens), None);
+    };
+    let ms = e.saturating_sub(s).max(0) as u64;
+    if ms < 150 {
+        return (None, Some(output_tokens), Some(ms));
+    }
+    let tps_x10 = ((output_tokens as f64 * 10_000.0) / (ms as f64)).round() as u32;
+    let tps_x10 = (tps_x10 > 0 && tps_x10 <= 50_000).then_some(tps_x10);
+    (tps_x10, Some(output_tokens), Some(ms))
+}
+
+fn oc_query_v2_session_details(
+    db: *mut libsqlite3_sys::sqlite3,
+    sid: &str,
+    fallback_model: Option<&str>,
+    is_compacting: bool,
+) -> (Option<String>, Option<String>, u32, OcTurnTelemetry) {
+    let Ok(csid) = std::ffi::CString::new(sid) else {
+        return (None, None, 0, OcTurnTelemetry::default());
+    };
+
+    // 1. User prompts & turn count
+    let mut first_prompt: Option<String> = None;
+    let mut last_prompt: Option<String> = None;
+    let mut msg_count: u32 = 0;
+
+    let mut stmt_cnt: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+    if unsafe {
+        libsqlite3_sys::sqlite3_prepare_v2(
+            db,
+            c"SELECT COUNT(*) FROM session_message WHERE session_id = ?1 AND type IN ('user', 'assistant')".as_ptr(),
+            -1,
+            &mut stmt_cnt,
+            std::ptr::null_mut(),
+        )
+    } == libsqlite3_sys::SQLITE_OK
+        && !stmt_cnt.is_null()
+    {
+        let _g = OcStmtGuard(stmt_cnt);
+        unsafe {
+            libsqlite3_sys::sqlite3_bind_text(
+                stmt_cnt,
+                1,
+                csid.as_ptr(),
+                -1,
+                libsqlite3_sys::SQLITE_TRANSIENT(),
+            );
+            if libsqlite3_sys::sqlite3_step(stmt_cnt) == libsqlite3_sys::SQLITE_ROW {
+                msg_count = libsqlite3_sys::sqlite3_column_int64(stmt_cnt, 0).max(0) as u32;
+            }
+        }
+    }
+
+    for (asc, slot) in [(true, &mut first_prompt), (false, &mut last_prompt)] {
+        let sql = if asc {
+            c"SELECT data FROM session_message WHERE session_id = ?1 AND type = 'user' ORDER BY seq ASC LIMIT 1"
+        } else {
+            c"SELECT data FROM session_message WHERE session_id = ?1 AND type = 'user' ORDER BY seq DESC LIMIT 1"
+        };
+        let mut stmt_u: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+        if unsafe {
+            libsqlite3_sys::sqlite3_prepare_v2(
+                db,
+                sql.as_ptr(),
+                -1,
+                &mut stmt_u,
+                std::ptr::null_mut(),
+            )
+        } == libsqlite3_sys::SQLITE_OK
+            && !stmt_u.is_null()
+        {
+            let _g = OcStmtGuard(stmt_u);
+            unsafe {
+                libsqlite3_sys::sqlite3_bind_text(
+                    stmt_u,
+                    1,
+                    csid.as_ptr(),
+                    -1,
+                    libsqlite3_sys::SQLITE_TRANSIENT(),
+                );
+                if libsqlite3_sys::sqlite3_step(stmt_u) == libsqlite3_sys::SQLITE_ROW {
+                    let raw = oc_col_str(stmt_u, 0);
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(txt) = v.get("text").and_then(Value::as_str) {
+                            *slot = oc_clean_prompt_preview(txt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Latest assistant turns (for authoritative context tokens, model, and speed)
+    let mut tel = OcTurnTelemetry {
+        model: fallback_model.map(str::to_string),
+        ..Default::default()
+    };
+    let mut stmt_a: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+    if unsafe {
+        libsqlite3_sys::sqlite3_prepare_v2(
+            db,
+            c"SELECT type, data FROM session_message WHERE session_id = ?1 AND type IN ('assistant', 'compaction', 'summary') ORDER BY seq DESC LIMIT 24".as_ptr(),
+            -1,
+            &mut stmt_a,
+            std::ptr::null_mut(),
+        )
+    } == libsqlite3_sys::SQLITE_OK
+        && !stmt_a.is_null()
+    {
+        let _g = OcStmtGuard(stmt_a);
+        unsafe {
+            libsqlite3_sys::sqlite3_bind_text(
+                stmt_a,
+                1,
+                csid.as_ptr(),
+                -1,
+                libsqlite3_sys::SQLITE_TRANSIENT(),
+            );
+        }
+        loop {
+            if unsafe { libsqlite3_sys::sqlite3_step(stmt_a) } != libsqlite3_sys::SQLITE_ROW {
+                break;
+            }
+            let mtype = oc_col_str(stmt_a, 0);
+            let raw = oc_col_str(stmt_a, 1);
+            if mtype != "assistant" {
+                tel.ctx_reset = true;
+                break;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if tel.model.is_none() {
+                if let Some(m) = v.get("model").and_then(oc_format_model_from_value) {
+                    tel.model = Some(m);
+                }
+            }
+            if v.get("summary").and_then(Value::as_bool) == Some(true) {
+                tel.ctx_reset = true;
+            }
+            if let Some((inp, out, reasoning, cache_r, cache_w)) = oc_extract_assistant_tokens(&v) {
+                let ctx_used = inp.saturating_add(cache_r).saturating_add(cache_w);
+                if ctx_used > 0 {
+                    tel.ctx_used = Some(ctx_used);
+                    if let Some(m) = v.get("model").and_then(oc_format_model_from_value) {
+                        tel.model = Some(m);
+                    }
+                    let win = tel
+                        .model
+                        .as_deref()
+                        .map(oc_model_context_window)
+                        .unwrap_or(200_000);
+                    tel.ctx_window = Some(normalize_window_for_used(ctx_used, Some(win)));
+                    let (tps, out_tok, ms) = oc_extract_turn_speed(&v, out.saturating_add(reasoning));
+                    tel.last_speed_tps_x10 = tps;
+                    tel.last_output_tokens = out_tok;
+                    tel.last_turn_ms = ms;
+                    break;
+                }
+            }
+        }
+    }
+    if is_compacting && tel.ctx_used.is_none() {
+        tel.ctx_reset = true;
+    }
+    if tel.ctx_window.is_none() {
+        if let Some(ref m) = tel.model {
+            tel.ctx_window = Some(oc_model_context_window(m));
+        }
+    }
+
+    (first_prompt, last_prompt, msg_count, tel)
+}
+
+fn oc_build_v2_meta(
+    db: *mut libsqlite3_sys::sqlite3,
+    db_path: &Path,
+    stmt: *mut libsqlite3_sys::sqlite3_stmt,
+) -> Option<SessionMeta> {
+    let id = oc_col_str(stmt, 0);
+    if id.is_empty() {
+        return None;
+    }
+    let parent_id = oc_col_opt_str(stmt, 1);
+    let cwd = oc_col_opt_str(stmt, 2);
+    let title = oc_clean_session_title(oc_col_opt_str(stmt, 3));
+    let model_raw = oc_col_opt_str(stmt, 4);
+    let fallback_model = model_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok().or_else(|| Some(Value::String(s.to_string()))))
+        .and_then(|v| oc_format_model_from_value(&v));
+    let started = oc_ts_to_secs(unsafe { libsqlite3_sys::sqlite3_column_int64(stmt, 5) });
+    let updated = oc_ts_to_secs(unsafe { libsqlite3_sys::sqlite3_column_int64(stmt, 6) });
+    let is_compacting = unsafe { libsqlite3_sys::sqlite3_column_type(stmt, 7) }
+        != libsqlite3_sys::SQLITE_NULL;
+
+    let (first_prompt, last_prompt, messages, tel) =
+        oc_query_v2_session_details(db, &id, fallback_model.as_deref(), is_compacting);
+
+    // Skip empty phantom sessions that have neither messages nor title nor context tokens.
+    if messages == 0 && title.is_none() && first_prompt.is_none() && tel.ctx_used.is_none() {
+        return None;
+    }
+
+    let project = cwd
+        .as_deref()
+        .and_then(|c| c.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("OpenCode")
+        .to_string();
+
+    Some(SessionMeta {
+        agent: "opencode".into(),
+        id,
+        path: db_path.to_path_buf(),
+        cwd,
+        project,
+        branch: None,
+        title,
+        first_prompt,
+        last_prompt,
+        started,
+        updated: updated.max(started),
+        messages: messages.max(1),
+        ctx_used: tel.ctx_used,
+        ctx_window: tel.ctx_window,
+        ctx_reset: tel.ctx_reset,
+        continued_in: None,
+        model: tel.model,
+        last_speed_tps_x10: tel.last_speed_tps_x10,
+        last_output_tokens: tel.last_output_tokens,
+        last_turn_ms: tel.last_turn_ms,
+        quota: None,
+        parent_id,
+    })
+}
+
+fn oc_query_v1_session_details(
+    db: *mut libsqlite3_sys::sqlite3,
+    sid: &str,
+) -> (Option<String>, Option<String>, u32, OcTurnTelemetry) {
+    let Ok(csid) = std::ffi::CString::new(sid) else {
+        return (None, None, 0, OcTurnTelemetry::default());
+    };
+    let mut first_prompt: Option<String> = None;
+    let mut last_prompt: Option<String> = None;
+    let mut msg_count: u32 = 0;
+    let mut tel = OcTurnTelemetry::default();
+
+    let mut stmt: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+    if unsafe {
+        libsqlite3_sys::sqlite3_prepare_v2(
+            db,
+            c"SELECT id, data FROM message WHERE session_id = ?1 ORDER BY time_created ASC".as_ptr(),
+            -1,
+            &mut stmt,
+            std::ptr::null_mut(),
+        )
+    } == libsqlite3_sys::SQLITE_OK
+        && !stmt.is_null()
+    {
+        let _g = OcStmtGuard(stmt);
+        unsafe {
+            libsqlite3_sys::sqlite3_bind_text(
+                stmt,
+                1,
+                csid.as_ptr(),
+                -1,
+                libsqlite3_sys::SQLITE_TRANSIENT(),
+            );
+        }
+        let mut first_user_mid: Option<String> = None;
+        let mut last_user_mid: Option<String> = None;
+        loop {
+            if unsafe { libsqlite3_sys::sqlite3_step(stmt) } != libsqlite3_sys::SQLITE_ROW {
+                break;
+            }
+            let mid = oc_col_str(stmt, 0);
+            let raw = oc_col_str(stmt, 1);
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let role = v.get("role").and_then(Value::as_str).unwrap_or("");
+            match role {
+                "user" => {
+                    msg_count = msg_count.saturating_add(1);
+                    if first_user_mid.is_none() {
+                        first_user_mid = Some(mid.clone());
+                    }
+                    last_user_mid = Some(mid);
+                }
+                "assistant" => {
+                    msg_count = msg_count.saturating_add(1);
+                    if let Some(m) = oc_format_model_from_value(&v)
+                        .or_else(|| v.get("model").and_then(oc_format_model_from_value))
+                    {
+                        tel.model = Some(m);
+                    }
+                    if let Some((inp, out, reasoning, cache_r, cache_w)) =
+                        oc_extract_assistant_tokens(&v)
+                    {
+                        let ctx_used = inp.saturating_add(cache_r).saturating_add(cache_w);
+                        if ctx_used > 0 {
+                            tel.ctx_used = Some(ctx_used);
+                            let win = tel
+                                .model
+                                .as_deref()
+                                .map(oc_model_context_window)
+                                .unwrap_or(200_000);
+                            tel.ctx_window = Some(normalize_window_for_used(ctx_used, Some(win)));
+                            let (tps, out_tok, ms) =
+                                oc_extract_turn_speed(&v, out.saturating_add(reasoning));
+                            tel.last_speed_tps_x10 = tps;
+                            tel.last_output_tokens = out_tok;
+                            tel.last_turn_ms = ms;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let fetch_part_text = |mid: &str| -> Option<String> {
+            let cmid = std::ffi::CString::new(mid).ok()?;
+            let mut ps: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+            if unsafe {
+                libsqlite3_sys::sqlite3_prepare_v2(
+                    db,
+                    c"SELECT data FROM part WHERE message_id = ?1 ORDER BY time_created ASC LIMIT 4".as_ptr(),
+                    -1,
+                    &mut ps,
+                    std::ptr::null_mut(),
+                )
+            } != libsqlite3_sys::SQLITE_OK
+                || ps.is_null()
+            {
+                return None;
+            }
+            let _pg = OcStmtGuard(ps);
+            unsafe {
+                libsqlite3_sys::sqlite3_bind_text(
+                    ps,
+                    1,
+                    cmid.as_ptr(),
+                    -1,
+                    libsqlite3_sys::SQLITE_TRANSIENT(),
+                );
+            }
+            loop {
+                if unsafe { libsqlite3_sys::sqlite3_step(ps) } != libsqlite3_sys::SQLITE_ROW {
+                    break;
+                }
+                let raw = oc_col_str(ps, 0);
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if v.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(txt) = v.get("text").and_then(Value::as_str) {
+                            if let Some(clean) = oc_clean_prompt_preview(txt) {
+                                return Some(clean);
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+        if let Some(ref fm) = first_user_mid {
+            first_prompt = fetch_part_text(fm);
+        }
+        if let Some(ref lm) = last_user_mid {
+            last_prompt = if last_user_mid == first_user_mid {
+                first_prompt.clone()
+            } else {
+                fetch_part_text(lm)
+            };
+        }
+    }
+    (first_prompt, last_prompt, msg_count, tel)
+}
+
+fn read_opencode_sessions_db(db_path: &Path) -> Vec<SessionMeta> {
+    use std::sync::{Mutex, OnceLock};
+    type Cache = HashMap<PathBuf, ((i64, u64), Vec<SessionMeta>)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+
+    let stamp = file_stamp(db_path);
+    if let Some(st) = stamp {
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(g) = cache.lock() {
+            if let Some((cs, list)) = g.get(db_path) {
+                if *cs == st {
+                    return list.clone();
+                }
+            }
+        }
+    }
+
+    let out = read_opencode_sessions_db_uncached(db_path);
+    if let Some(st) = stamp {
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut g) = cache.lock() {
+            if g.len() > 8 {
+                g.clear();
+            }
+            g.insert(db_path.to_path_buf(), (st, out.clone()));
+        }
+    }
+    out
+}
+
+fn read_opencode_sessions_db_uncached(db_path: &Path) -> Vec<SessionMeta> {
+    let Some(guard) = open_opencode_db_readonly(db_path) else {
+        return Vec::new();
+    };
+    let db = guard.0;
+    let mut out = Vec::new();
+
+    if oc_has_table(db, "session_v2") && oc_has_table(db, "session_message") {
+        let mut stmt: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+        let prep = unsafe {
+            libsqlite3_sys::sqlite3_prepare_v2(
+                db,
+                c"SELECT id, parent_id, directory, title, model, time_created, time_updated, time_compacting FROM session_v2 WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 500".as_ptr(),
+                -1,
+                &mut stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        let _sg = OcStmtGuard(stmt);
+        if prep == libsqlite3_sys::SQLITE_OK && !stmt.is_null() {
+            loop {
+                if unsafe { libsqlite3_sys::sqlite3_step(stmt) } != libsqlite3_sys::SQLITE_ROW {
+                    break;
+                }
+                if let Some(meta) = oc_build_v2_meta(db, db_path, stmt) {
+                    out.push(meta);
+                }
+            }
+        }
+        return out;
+    }
+
+    if oc_has_table(db, "session") && oc_has_table(db, "message") {
+        let mut stmt: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+        let prep = unsafe {
+            libsqlite3_sys::sqlite3_prepare_v2(
+                db,
+                c"SELECT id, parent_id, directory, title, time_created, time_updated FROM session WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 500".as_ptr(),
+                -1,
+                &mut stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        let _sg = OcStmtGuard(stmt);
+        if prep == libsqlite3_sys::SQLITE_OK && !stmt.is_null() {
+            loop {
+                if unsafe { libsqlite3_sys::sqlite3_step(stmt) } != libsqlite3_sys::SQLITE_ROW {
+                    break;
+                }
+                let id = oc_col_str(stmt, 0);
+                if id.is_empty() {
+                    continue;
+                }
+                let parent_id = oc_col_opt_str(stmt, 1);
+                let cwd = oc_col_opt_str(stmt, 2);
+                let title = oc_clean_session_title(oc_col_opt_str(stmt, 3));
+                let started = oc_ts_to_secs(unsafe { libsqlite3_sys::sqlite3_column_int64(stmt, 4) });
+                let updated = oc_ts_to_secs(unsafe { libsqlite3_sys::sqlite3_column_int64(stmt, 5) });
+                let (first_prompt, last_prompt, messages, tel) =
+                    oc_query_v1_session_details(db, &id);
+                if messages == 0 && title.is_none() && first_prompt.is_none() && tel.ctx_used.is_none()
+                {
+                    continue;
+                }
+                let project = cwd
+                    .as_deref()
+                    .and_then(|c| c.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("OpenCode")
+                    .to_string();
+                out.push(SessionMeta {
+                    agent: "opencode".into(),
+                    id,
+                    path: db_path.to_path_buf(),
+                    cwd,
+                    project,
+                    branch: None,
+                    title,
+                    first_prompt,
+                    last_prompt,
+                    started,
+                    updated: updated.max(started),
+                    messages: messages.max(1),
+                    ctx_used: tel.ctx_used,
+                    ctx_window: tel.ctx_window,
+                    ctx_reset: tel.ctx_reset,
+                    continued_in: None,
+                    model: tel.model,
+                    last_speed_tps_x10: tel.last_speed_tps_x10,
+                    last_output_tokens: tel.last_output_tokens,
+                    last_turn_ms: tel.last_turn_ms,
+                    quota: None,
+                    parent_id,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn read_opencode_single_session(db_path: &Path, session_id: &str) -> Option<SessionMeta> {
+    let guard = open_opencode_db_readonly(db_path)?;
+    let db = guard.0;
+    let csid = std::ffi::CString::new(session_id).ok()?;
+
+    if oc_has_table(db, "session_v2") && oc_has_table(db, "session_message") {
+        let mut stmt: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+        let prep = unsafe {
+            libsqlite3_sys::sqlite3_prepare_v2(
+                db,
+                c"SELECT id, parent_id, directory, title, model, time_created, time_updated, time_compacting FROM session_v2 WHERE id = ?1 LIMIT 1".as_ptr(),
+                -1,
+                &mut stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        let _sg = OcStmtGuard(stmt);
+        if prep == libsqlite3_sys::SQLITE_OK && !stmt.is_null() {
+            unsafe {
+                libsqlite3_sys::sqlite3_bind_text(
+                    stmt,
+                    1,
+                    csid.as_ptr(),
+                    -1,
+                    libsqlite3_sys::SQLITE_TRANSIENT(),
+                );
+                if libsqlite3_sys::sqlite3_step(stmt) == libsqlite3_sys::SQLITE_ROW {
+                    return oc_build_v2_meta(db, db_path, stmt);
+                }
+            }
+        }
+        return None;
+    }
+
+    if oc_has_table(db, "session") && oc_has_table(db, "message") {
+        let mut stmt: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+        let prep = unsafe {
+            libsqlite3_sys::sqlite3_prepare_v2(
+                db,
+                c"SELECT id, parent_id, directory, title, time_created, time_updated FROM session WHERE id = ?1 LIMIT 1".as_ptr(),
+                -1,
+                &mut stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        let _sg = OcStmtGuard(stmt);
+        if prep == libsqlite3_sys::SQLITE_OK && !stmt.is_null() {
+            unsafe {
+                libsqlite3_sys::sqlite3_bind_text(
+                    stmt,
+                    1,
+                    csid.as_ptr(),
+                    -1,
+                    libsqlite3_sys::SQLITE_TRANSIENT(),
+                );
+                if libsqlite3_sys::sqlite3_step(stmt) == libsqlite3_sys::SQLITE_ROW {
+                    let id = oc_col_str(stmt, 0);
+                    let parent_id = oc_col_opt_str(stmt, 1);
+                    let cwd = oc_col_opt_str(stmt, 2);
+                    let title = oc_clean_session_title(oc_col_opt_str(stmt, 3));
+                    let started = oc_ts_to_secs(libsqlite3_sys::sqlite3_column_int64(stmt, 4));
+                    let updated = oc_ts_to_secs(libsqlite3_sys::sqlite3_column_int64(stmt, 5));
+                    let (first_prompt, last_prompt, messages, tel) =
+                        oc_query_v1_session_details(db, &id);
+                    let project = cwd
+                        .as_deref()
+                        .and_then(|c| c.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("OpenCode")
+                        .to_string();
+                    return Some(SessionMeta {
+                        agent: "opencode".into(),
+                        id,
+                        path: db_path.to_path_buf(),
+                        cwd,
+                        project,
+                        branch: None,
+                        title,
+                        first_prompt,
+                        last_prompt,
+                        started,
+                        updated: updated.max(started),
+                        messages: messages.max(1),
+                        ctx_used: tel.ctx_used,
+                        ctx_window: tel.ctx_window,
+                        ctx_reset: tel.ctx_reset,
+                        continued_in: None,
+                        model: tel.model,
+                        last_speed_tps_x10: tel.last_speed_tps_x10,
+                        last_output_tokens: tel.last_output_tokens,
+                        last_turn_ms: tel.last_turn_ms,
+                        quota: None,
+                        parent_id,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn summarize_opencode_usage(db_path: &Path, now_secs: i64) -> LocalUsageSummary {
+    let mut sum = LocalUsageSummary::default();
+    let Some(guard) = open_opencode_db_readonly(db_path) else {
+        return sum;
+    };
+    let db = guard.0;
+    if !oc_has_table(db, "session_message") {
+        return sum;
+    }
+    let cutoff_24h_ms = now_secs.saturating_sub(24 * 3600).saturating_mul(1000);
+    let cutoff_5h = now_secs.saturating_sub(5 * 3600);
+    let cutoff_24h = now_secs.saturating_sub(24 * 3600);
+
+    let mut stmt: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+    let prep = unsafe {
+        libsqlite3_sys::sqlite3_prepare_v2(
+            db,
+            c"SELECT session_id, time_created, data FROM session_message WHERE type = 'assistant' AND time_created >= ?1".as_ptr(),
+            -1,
+            &mut stmt,
+            std::ptr::null_mut(),
+        )
+    };
+    let _sg = OcStmtGuard(stmt);
+    if prep != libsqlite3_sys::SQLITE_OK || stmt.is_null() {
+        return sum;
+    }
+    unsafe {
+        libsqlite3_sys::sqlite3_bind_int64(stmt, 1, cutoff_24h_ms);
+    }
+    let mut sess_5h: HashSet<String> = HashSet::new();
+    let mut sess_24h: HashSet<String> = HashSet::new();
+    loop {
+        if unsafe { libsqlite3_sys::sqlite3_step(stmt) } != libsqlite3_sys::SQLITE_ROW {
+            break;
+        }
+        let sid = oc_col_str(stmt, 0);
+        let ts = oc_ts_to_secs(unsafe { libsqlite3_sys::sqlite3_column_int64(stmt, 1) });
+        let raw = oc_col_str(stmt, 2);
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some((inp, out, reasoning, cache_r, _cache_w)) = oc_extract_assistant_tokens(&v) else {
+            continue;
+        };
+        let out_total = out.saturating_add(reasoning);
+        if inp == 0 && cache_r == 0 && out_total == 0 {
+            continue;
+        }
+        if ts >= cutoff_24h {
+            sum.win_24h.input_tokens = sum.win_24h.input_tokens.saturating_add(inp);
+            sum.win_24h.cache_read_tokens = sum.win_24h.cache_read_tokens.saturating_add(cache_r);
+            sum.win_24h.output_tokens = sum.win_24h.output_tokens.saturating_add(out_total);
+            sum.win_24h.turns = sum.win_24h.turns.saturating_add(1);
+            sess_24h.insert(sid.clone());
+        }
+        if ts >= cutoff_5h {
+            sum.win_5h.input_tokens = sum.win_5h.input_tokens.saturating_add(inp);
+            sum.win_5h.cache_read_tokens = sum.win_5h.cache_read_tokens.saturating_add(cache_r);
+            sum.win_5h.output_tokens = sum.win_5h.output_tokens.saturating_add(out_total);
+            sum.win_5h.turns = sum.win_5h.turns.saturating_add(1);
+            sess_5h.insert(sid);
+        }
+    }
+    sum.win_5h.sessions = sess_5h.len() as u32;
+    sum.win_24h.sessions = sess_24h.len() as u32;
+    sum
+}
+
+fn parse_opencode_context_breakdown(db_path: &Path, session_id: &str) -> Option<ContextBreakdown> {
+    let guard = open_opencode_db_readonly(db_path)?;
+    let db = guard.0;
+    let csid = std::ffi::CString::new(session_id).ok()?;
+
+    if !oc_has_table(db, "session_v2") || !oc_has_table(db, "session_message") {
+        // Minimal v1 fallback: use session metadata totals directly.
+        let meta = read_opencode_single_session(db_path, session_id)?;
+        let used = meta.ctx_used?;
+        let window = normalize_window_for_used(used, meta.ctx_window);
+        if used == 0 {
+            return None;
+        }
+        return Some(ContextBreakdown {
+            agent: "opencode".into(),
+            model: meta.model,
+            used_tokens: used,
+            window_tokens: window,
+            is_estimated: true,
+            cleared: false,
+            compacted_summary_only: false,
+            categories: vec![ContextCategory {
+                kind: ContextCategoryKind::Conversation,
+                detail: format_conv_detail(meta.messages / 2, 0),
+                tokens: used,
+            }],
+            autocompact_buffer: None,
+        });
+    }
+
+    // Load all parts grouped by message_id so each message can be accounted accurately.
+    let mut parts_by_msg: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    if oc_has_table(db, "session_part") {
+        let mut ps: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+        if unsafe {
+            libsqlite3_sys::sqlite3_prepare_v2(
+                db,
+                c"SELECT message_id, type, data FROM session_part WHERE session_id = ?1 ORDER BY ordinal ASC".as_ptr(),
+                -1,
+                &mut ps,
+                std::ptr::null_mut(),
+            )
+        } == libsqlite3_sys::SQLITE_OK
+            && !ps.is_null()
+        {
+            let _pg = OcStmtGuard(ps);
+            unsafe {
+                libsqlite3_sys::sqlite3_bind_text(
+                    ps,
+                    1,
+                    csid.as_ptr(),
+                    -1,
+                    libsqlite3_sys::SQLITE_TRANSIENT(),
+                );
+            }
+            loop {
+                if unsafe { libsqlite3_sys::sqlite3_step(ps) } != libsqlite3_sys::SQLITE_ROW {
+                    break;
+                }
+                let mid = oc_col_str(ps, 0);
+                let ptype = oc_col_str(ps, 1);
+                let pdata = oc_col_str(ps, 2);
+                parts_by_msg.entry(mid).or_default().push((ptype, pdata));
+            }
+        }
+    }
+
+    // Count child subagent sessions attached to this session (`parent_id = session_id`).
+    let mut child_sessions_count: usize = 0;
+    let mut child_stmt: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+    if unsafe {
+        libsqlite3_sys::sqlite3_prepare_v2(
+            db,
+            c"SELECT COUNT(*) FROM session_v2 WHERE parent_id = ?1".as_ptr(),
+            -1,
+            &mut child_stmt,
+            std::ptr::null_mut(),
+        )
+    } == libsqlite3_sys::SQLITE_OK
+        && !child_stmt.is_null()
+    {
+        let _cg = OcStmtGuard(child_stmt);
+        unsafe {
+            libsqlite3_sys::sqlite3_bind_text(
+                child_stmt,
+                1,
+                csid.as_ptr(),
+                -1,
+                libsqlite3_sys::SQLITE_TRANSIENT(),
+            );
+            if libsqlite3_sys::sqlite3_step(child_stmt) == libsqlite3_sys::SQLITE_ROW {
+                child_sessions_count =
+                    libsqlite3_sys::sqlite3_column_int64(child_stmt, 0).max(0) as usize;
+            }
+        }
+    }
+
+    let mut stmt: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+    let prep = unsafe {
+        libsqlite3_sys::sqlite3_prepare_v2(
+            db,
+            c"SELECT id, type, data FROM session_message WHERE session_id = ?1 ORDER BY seq ASC".as_ptr(),
+            -1,
+            &mut stmt,
+            std::ptr::null_mut(),
+        )
+    };
+    let _sg = OcStmtGuard(stmt);
+    if prep != libsqlite3_sys::SQLITE_OK || stmt.is_null() {
+        return None;
+    }
+    unsafe {
+        libsqlite3_sys::sqlite3_bind_text(
+            stmt,
+            1,
+            csid.as_ptr(),
+            -1,
+            libsqlite3_sys::SQLITE_TRANSIENT(),
+        );
+    }
+
+    let mut first_sys_tools_overhead: Option<u64> = None;
+    let mut last_used: Option<u64> = None;
+    let mut last_model: Option<String> = None;
+    let mut compacted_only = false;
+
+    let mut turns: u32 = 0;
+    let mut rules_toks: u64 = 0;
+    let mut conv_user_toks: u64 = 0;
+    let mut conv_asst_toks: u64 = 0;
+    let mut conv_tool_io: u64 = 0;
+    let mut mcp_toks: u64 = 0;
+    let mut mcp_tools_seen: HashSet<String> = HashSet::new();
+    let mut subagent_toks: u64 = 0;
+
+    loop {
+        if unsafe { libsqlite3_sys::sqlite3_step(stmt) } != libsqlite3_sys::SQLITE_ROW {
+            break;
+        }
+        let mid = oc_col_str(stmt, 0);
+        let mtype = oc_col_str(stmt, 1);
+        let raw = oc_col_str(stmt, 2);
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+
+        match mtype.as_str() {
+            "compaction" | "summary" => {
+                conv_user_toks = 0;
+                conv_asst_toks = 0;
+                conv_tool_io = 0;
+                mcp_toks = 0;
+                subagent_toks = 0;
+                turns = 0;
+                compacted_only = true;
+            }
+            "system" | "synthetic" => {
+                if let Some(txt) = v.get("text").and_then(Value::as_str) {
+                    rules_toks = rules_toks.saturating_add(estimate_text_tokens(txt));
+                }
+            }
+            "user" => {
+                turns = turns.saturating_add(1);
+                compacted_only = false;
+                if let Some(txt) = v.get("text").and_then(Value::as_str) {
+                    conv_user_toks = conv_user_toks.saturating_add(estimate_text_tokens(txt));
+                }
+            }
+            "assistant" => {
+                if let Some(m) = v.get("model").and_then(oc_format_model_from_value) {
+                    last_model = Some(m);
+                }
+                if v.get("summary").and_then(Value::as_bool) == Some(true) {
+                    conv_user_toks = 0;
+                    conv_asst_toks = 0;
+                    conv_tool_io = 0;
+                    mcp_toks = 0;
+                    subagent_toks = 0;
+                    turns = 0;
+                    compacted_only = true;
+                }
+                if let Some((inp, _out, _reasoning, cache_r, cache_w)) =
+                    oc_extract_assistant_tokens(&v)
+                {
+                    let used = inp.saturating_add(cache_r).saturating_add(cache_w);
+                    if used > 0 {
+                        if first_sys_tools_overhead.is_none() {
+                            let prior = rules_toks
+                                .saturating_add(conv_user_toks)
+                                .saturating_add(conv_asst_toks)
+                                .saturating_add(conv_tool_io)
+                                .saturating_add(mcp_toks)
+                                .saturating_add(subagent_toks);
+                            first_sys_tools_overhead = Some(used.saturating_sub(prior));
+                        }
+                        last_used = Some(used);
+                    }
+                }
+                if let Some(parts) = parts_by_msg.get(&mid) {
+                    for (ptype, pdata) in parts {
+                        let Ok(pv) = serde_json::from_str::<Value>(pdata) else {
+                            continue;
+                        };
+                        match ptype.as_str() {
+                            "text" => {
+                                if let Some(txt) = pv.get("text").and_then(Value::as_str) {
+                                    conv_asst_toks =
+                                        conv_asst_toks.saturating_add(estimate_text_tokens(txt));
+                                }
+                            }
+                            "tool" => {
+                                let tname = pv
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let tl = tname.to_ascii_lowercase();
+                                let tok = pv
+                                    .get("state")
+                                    .map(estimate_json_tokens)
+                                    .unwrap_or_else(|| estimate_json_tokens(&pv));
+                                if tl == "subagent" || tl == "task" || tl.contains("subagent") {
+                                    subagent_toks = subagent_toks.saturating_add(tok);
+                                } else if tl.starts_with("mcp__")
+                                    || tl.starts_with("mcp_")
+                                    || tl.contains("__")
+                                {
+                                    mcp_tools_seen.insert(tname.to_string());
+                                    mcp_toks = mcp_toks.saturating_add(tok);
+                                } else {
+                                    conv_tool_io = conv_tool_io.saturating_add(tok);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let used_tokens = last_used.filter(|&u| u > 0)?;
+    let model_win = last_model.as_deref().map(oc_model_context_window);
+    let window_tokens = normalize_window_for_used(used_tokens, model_win);
+
+    let mut fixed = Vec::new();
+    let base_overhead = first_sys_tools_overhead.unwrap_or(0);
+    if !compacted_only && base_overhead > 0 {
+        fixed.push((ContextCategoryKind::SystemPrompt, None, base_overhead));
+    }
+    if rules_toks > 0 {
+        fixed.push((ContextCategoryKind::Rules, None, rules_toks));
+    }
+    if mcp_toks > 0 {
+        let det = (!mcp_tools_seen.is_empty())
+            .then(|| crate::i18n::tf("ag.ctx_tools_n", &[("n", &mcp_tools_seen.len())]));
+        fixed.push((ContextCategoryKind::McpTools, det, mcp_toks));
+    }
+    if subagent_toks > 0 {
+        let det = (child_sessions_count > 0).then(|| format!("{child_sessions_count} sessions"));
+        fixed.push((ContextCategoryKind::Subagents, det, subagent_toks));
+    }
+
+    let conv_raw = conv_user_toks
+        .saturating_add(conv_asst_toks)
+        .saturating_add(conv_tool_io);
+    let fixed_sum: u64 = fixed.iter().map(|(_, _, t)| *t).sum();
+    let eff_conv = if fixed_sum < used_tokens {
+        used_tokens.saturating_sub(fixed_sum)
+    } else {
+        conv_raw
+    };
+    let tool_io_share = if conv_raw > 0 && conv_tool_io > 0 {
+        ((conv_tool_io as f64 / conv_raw as f64) * eff_conv as f64).round() as u64
+    } else {
+        0
+    };
+    let conv_detail = if compacted_only {
+        Some(crate::i18n::t("ag.ctx_compacted").to_string())
+    } else {
+        format_conv_detail(turns, tool_io_share)
+    };
+    let categories = calibrate_breakdown_categories(fixed, conv_raw, conv_detail, used_tokens);
+
+    Some(ContextBreakdown {
+        agent: "opencode".into(),
+        model: last_model,
         used_tokens,
         window_tokens,
         is_estimated: true,
@@ -7112,6 +8490,188 @@ mod tests {
         assert!(!cached_after.iter().any(|m| m.id == "cx-1"));
         assert!(cached_after.iter().any(|m| m.id == "cx-2"));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn opencode_provider_reads_v2_wal_sessions_subagents_and_context_breakdown() {
+        let tmp = std::env::temp_dir().join(format!(
+            "shellax_opencode_db_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("opencode.db");
+
+        // Create a real WAL-mode OpenCode v2 SQLite database via libsqlite3_sys.
+        let cpath = std::ffi::CString::new(db_path.to_string_lossy().as_bytes()).unwrap();
+        let mut db: *mut libsqlite3_sys::sqlite3 = std::ptr::null_mut();
+        let rc = unsafe {
+            libsqlite3_sys::sqlite3_open_v2(
+                cpath.as_ptr(),
+                &mut db,
+                libsqlite3_sys::SQLITE_OPEN_READWRITE | libsqlite3_sys::SQLITE_OPEN_CREATE,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, libsqlite3_sys::SQLITE_OK);
+        let _guard = OcDbGuard(db);
+
+        let now_ms = now_unix_secs() * 1000;
+        let sql = format!(
+            r#"
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                directory TEXT NOT NULL,
+                title TEXT,
+                model TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                time_compacting INTEGER,
+                time_archived INTEGER
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE session_part (
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                data TEXT NOT NULL
+            );
+            INSERT INTO session_v2 VALUES (
+                'ses_root_1', NULL, '/Users/dev/ShellAX', '账户额度查询',
+                '{{"id":"gemini-4-neon","providerID":"google-ai-plan","variant":"high"}}',
+                {t0}, {t1}, NULL, NULL
+            );
+            INSERT INTO session_v2 VALUES (
+                'ses_child_1', 'ses_root_1', '/Users/dev/ShellAX', 'Explore codebase',
+                '{{"id":"gemini-4-neon","providerID":"google-ai-plan","variant":"high"}}',
+                {t0}, {t1}, NULL, NULL
+            );
+            INSERT INTO session_v2 VALUES (
+                'ses_archived', NULL, '/Users/dev/ShellAX', 'Old archived',
+                NULL, {t0}, {t1}, NULL, {t1}
+            );
+            INSERT INTO session_v2 VALUES (
+                'ses_fresh_2', NULL, '/Users/dev/ShellAX', 'New session - 2026-12-10',
+                '{{"id":"claude-sonnet-4-6","providerID":"anthropic"}}',
+                {t0}, {t2}, NULL, NULL
+            );
+            INSERT INTO session_message VALUES (
+                'm_u1', 'ses_root_1', 'user', 1, {t0}, {t0},
+                '{{"text":"检查 OpenCode 上下文显示原因"}}'
+            );
+            INSERT INTO session_message VALUES (
+                'm_a1', 'ses_root_1', 'assistant', 2, {t0}, {t1},
+                '{{"model":{{"id":"gemini-4-neon","variant":"high"}},"tokens":{{"input":4200,"output":250,"reasoning":150,"cache":{{"read":54800,"write":1000}}}},"time":{{"created":{t0},"firstToken":{t0},"streamed":{t_stream}}}}}'
+            );
+            INSERT INTO session_part VALUES (
+                'm_a1', 'ses_root_1', 0, 'text', '{{"type":"text","text":"找到了 4 个断点"}}'
+            );
+            INSERT INTO session_part VALUES (
+                'm_a1', 'ses_root_1', 1, 'tool', '{{"type":"tool","name":"mcp__github__search","state":{{"status":"completed","output":"ok"}}}}'
+            );
+            INSERT INTO session_part VALUES (
+                'm_a1', 'ses_root_1', 2, 'tool', '{{"type":"tool","name":"subagent","state":{{"status":"completed","output":"explored"}}}}'
+            );
+            INSERT INTO session_message VALUES (
+                'm_cu1', 'ses_child_1', 'user', 1, {t0}, {t0},
+                '{{"text":"scan files"}}'
+            );
+            INSERT INTO session_message VALUES (
+                'm_fu1', 'ses_fresh_2', 'user', 1, {t0}, {t2},
+                '{{"text":"重启当前服务"}}'
+            );
+            "#,
+            t0 = now_ms - 60_000,
+            t_stream = now_ms - 55_000,
+            t1 = now_ms - 10_000,
+            t2 = now_ms - 5_000,
+        );
+        let csql = std::ffi::CString::new(sql).unwrap();
+        let exec_rc = unsafe {
+            libsqlite3_sys::sqlite3_exec(
+                db,
+                csql.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(exec_rc, libsqlite3_sys::SQLITE_OK);
+
+        let prov = OpenCodeProvider::with_db(db_path.clone());
+        let sessions = prov.extra_sessions();
+        // Archived session excluded; root + child + fresh returned (3 total).
+        assert_eq!(sessions.len(), 3);
+        let root = sessions.iter().find(|s| s.id == "ses_root_1").expect("root");
+        assert!(root.parent_id.is_none());
+        assert_eq!(root.title.as_deref(), Some("账户额度查询"));
+        assert_eq!(
+            root.first_prompt.as_deref(),
+            Some("检查 OpenCode 上下文显示原因")
+        );
+        assert_eq!(root.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(
+            format_model_short(root.model.as_deref().unwrap()),
+            "Gemini 4 Neon (High)"
+        );
+        // ctx_used = input (4200) + cache.read (54800) + cache.write (1000) = 60000
+        assert_eq!(root.ctx_used, Some(60_000));
+        assert_eq!(root.ctx_window, Some(1_000_000));
+        assert_eq!(root.last_output_tokens, Some(400)); // output 250 + reasoning 150
+        assert_eq!(root.last_turn_ms, Some(5_000));
+        assert_eq!(root.last_speed_tps_x10, Some(800)); // 400 / 5s = 80.0 tok/s
+
+        let child = sessions.iter().find(|s| s.id == "ses_child_1").expect("child");
+        assert_eq!(child.parent_id.as_deref(), Some("ses_root_1"));
+
+        // Generic "New session - ..." title is stripped so display_title uses first_prompt.
+        let fresh = sessions.iter().find(|s| s.id == "ses_fresh_2").expect("fresh");
+        assert!(fresh.title.is_none());
+        assert_eq!(fresh.display_title(), "重启当前服务");
+
+        // Breakdown parses parts + child session count + system prompt overhead.
+        let bd = analyze_context_breakdown_for_session("opencode", &db_path, Some("ses_root_1"))
+            .expect("opencode breakdown");
+        assert_eq!(bd.agent, "opencode");
+        assert_eq!(bd.used_tokens, 60_000);
+        assert_eq!(bd.window_tokens, 1_000_000);
+        assert!(bd
+            .categories
+            .iter()
+            .any(|c| c.kind == ContextCategoryKind::McpTools));
+        assert!(bd
+            .categories
+            .iter()
+            .any(|c| c.kind == ContextCategoryKind::Subagents));
+        assert_eq!(
+            bd.categories.iter().map(|c| c.tokens).sum::<u64>(),
+            60_000
+        );
+
+        // Single-session refresh & rolling usage summary work on the WAL database.
+        let refreshed = refresh_single_session("opencode", &db_path, Some(root)).expect("refresh");
+        assert_eq!(refreshed.ctx_used, Some(60_000));
+        let usage = summarize_opencode_usage(&db_path, now_unix_secs());
+        assert_eq!(usage.win_5h.turns, 1);
+        assert_eq!(usage.win_5h.sessions, 1);
+        assert_eq!(usage.win_5h.input_tokens, 4_200);
+        assert_eq!(usage.win_5h.cache_read_tokens, 54_800);
+        assert_eq!(usage.win_5h.output_tokens, 400);
+
+        drop(_guard);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

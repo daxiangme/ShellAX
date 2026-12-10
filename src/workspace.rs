@@ -91,6 +91,8 @@ impl Root {
         self.ws_seen = None;
         self.agent_session_open = false;
         self.dir_pick = None;
+        self.remote_state.context_menu_open = false;
+        self.remote_state.context_menu_closed_at = None;
         self.remote_state.collapsed_groups.clear();
         if !self.tool.is_enabled_for_context(&self.active_context)
             || self.tool == Tool::Remote

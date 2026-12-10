@@ -999,13 +999,31 @@ pub fn screen_context_usage(screen: &str) -> Option<ScreenContextUsage> {
                         } else {
                             n
                         };
-                        let lbl = format!("{used_pct}%");
+                        let used_opt = re_tokens
+                            .captures(line)
+                            .and_then(|tc| parse_scaled_number(&tc[1]))
+                            .filter(|&v| v > 0.0);
+                        let (used_tokens, window_tokens, bar_label) = if let Some(val) = used_opt {
+                            let used_u = val.round() as u64;
+                            let win_opt = (used_pct > 0)
+                                .then(|| (val / (used_pct as f64 / 100.0)).round() as u64)
+                                .filter(|&w| w >= 32_000);
+                            let used_s = format_tokens(used_u);
+                            let bar = if let Some(w) = win_opt {
+                                format!("{used_pct}% · {used_s}/{}", format_tokens(w))
+                            } else {
+                                format!("{used_pct}% · {used_s}")
+                            };
+                            (Some(used_u), win_opt, bar)
+                        } else {
+                            (None, None, format!("{used_pct}%"))
+                        };
                         return Some(ScreenContextUsage {
                             frac: used_pct as f32 / 100.0,
-                            short_label: lbl.clone(),
-                            bar_label: lbl,
-                            used_tokens: None,
-                            window_tokens: None,
+                            short_label: format!("{used_pct}%"),
+                            bar_label,
+                            used_tokens,
+                            window_tokens,
                         });
                     }
                 }
@@ -1064,6 +1082,178 @@ pub fn screen_context_usage(screen: &str) -> Option<ScreenContextUsage> {
                         window_tokens: Some(win_u),
                     });
                 }
+            }
+        }
+    }
+
+    // 4. OpenCode TUI header / right-sidebar `Context` section fallback:
+    //    OpenCode displays context in the top header (`12,345 tokens (12%)`) or right sidebar
+    //    under a `Context` heading across adjacent lines (`Context` / `12,345 tokens` / `12% used`).
+    let all_lines: Vec<&str> = screen
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    // 4a. Top header lines (first 5 non-empty lines) with explicit tokens + `(N%)` or `N% used`.
+    for &line in all_lines.iter().take(5) {
+        let lower = line.to_lowercase();
+        if is_non_context_status_line(&lower) {
+            continue;
+        }
+        let has_tok = re_tokens.captures(line);
+        let has_pct = re_pct.captures(line);
+        if let (Some(tc), Some(pc)) = (has_tok, has_pct) {
+            if let (Some(val), Ok(n)) = (parse_scaled_number(&tc[1]), pc[1].parse::<u8>()) {
+                if val > 0.0 && n <= 100 {
+                    let used_pct = if is_remaining_context_phrase(&lower) {
+                        100u8.saturating_sub(n)
+                    } else {
+                        n
+                    };
+                    let used_u = val.round() as u64;
+                    let win_u = if used_pct > 0 {
+                        let inferred = (val / (used_pct as f64 / 100.0)).round() as u64;
+                        if inferred >= 32_000 {
+                            Some(inferred)
+                        } else {
+                            Some(est_window.round() as u64)
+                        }
+                    } else {
+                        Some(est_window.round() as u64)
+                    };
+                    let used_s = format_tokens(used_u);
+                    let short_label = if used_pct >= 1 {
+                        format!("{used_pct}%")
+                    } else {
+                        used_s.clone()
+                    };
+                    let bar_label = if let Some(w) = win_u {
+                        let win_s = format_tokens(w);
+                        if used_pct >= 1 {
+                            format!("{used_pct}% · {used_s}/{win_s}")
+                        } else {
+                            format!("{used_s}/{win_s}")
+                        }
+                    } else {
+                        short_label.clone()
+                    };
+                    return Some(ScreenContextUsage {
+                        frac: (used_pct as f32 / 100.0).clamp(0.0, 1.0),
+                        short_label,
+                        bar_label,
+                        used_tokens: Some(used_u),
+                        window_tokens: win_u,
+                    });
+                }
+            }
+        }
+    }
+    // 4b. Multi-line sidebar `Context` block (header line ending with `context`, followed within 3
+    //     lines by `<N> tokens` and/or `<N>% used`).
+    let is_context_heading = |raw: &str| -> bool {
+        let seg = raw
+            .rsplit(['│', '┃', '║', '▎', '▍'])
+            .next()
+            .unwrap_or(raw)
+            .trim()
+            .trim_start_matches(['#', '▾', '▸', '▼', '▶', '•', ' '])
+            .trim();
+        seg.eq_ignore_ascii_case("context")
+    };
+    for (idx, &line) in all_lines.iter().take(24).enumerate() {
+        if !is_context_heading(line) {
+            continue;
+        }
+        let mut found_tok: Option<f64> = None;
+        let mut found_pct: Option<u8> = None;
+        for &next in all_lines.iter().skip(idx + 1).take(3) {
+            let seg = next
+                .rsplit(['│', '┃', '║', '▎', '▍'])
+                .next()
+                .unwrap_or(next)
+                .trim();
+            let sl = seg.to_lowercase();
+            if is_non_context_status_line(&sl) {
+                continue;
+            }
+            if found_tok.is_none() {
+                if let Some(cap) = re_tokens.captures(seg) {
+                    if let Some(v) = parse_scaled_number(&cap[1]) {
+                        if v > 0.0 {
+                            found_tok = Some(v);
+                        }
+                    }
+                }
+            }
+            if found_pct.is_none()
+                && (sl.contains("used")
+                    || sl.contains("left")
+                    || sl.contains("remaining")
+                    || found_tok.is_some())
+            {
+                if let Some(cap) = re_pct.captures(seg) {
+                    if let Ok(n) = cap[1].parse::<u8>() {
+                        if n <= 100 {
+                            let used_pct = if is_remaining_context_phrase(&sl) {
+                                100u8.saturating_sub(n)
+                            } else {
+                                n
+                            };
+                            found_pct = Some(used_pct);
+                        }
+                    }
+                }
+            }
+        }
+        if found_tok.is_some() || found_pct.is_some() {
+            if let Some(val) = found_tok {
+                let mut win = est_window;
+                if let Some(pct) = found_pct.filter(|&p| p > 0) {
+                    let inferred = val / (pct as f64 / 100.0);
+                    if inferred >= 32_000.0 {
+                        win = inferred;
+                    }
+                }
+                while val > win {
+                    win = if win < 1_000_000.0 {
+                        1_000_000.0
+                    } else {
+                        win * 2.0
+                    };
+                }
+                let used_u = val.round() as u64;
+                let win_u = win.round() as u64;
+                let frac = found_pct
+                    .map(|p| p as f32 / 100.0)
+                    .unwrap_or_else(|| (val / win).clamp(0.0, 1.0) as f32);
+                let pct = found_pct.unwrap_or_else(|| (frac * 100.0).round().min(100.0) as u8);
+                let used_s = format_tokens(used_u);
+                let win_s = format_tokens(win_u);
+                let short_label = if pct >= 1 {
+                    format!("{pct}%")
+                } else {
+                    used_s.clone()
+                };
+                let bar_label = if pct >= 1 {
+                    format!("{pct}% · {used_s}/{win_s}")
+                } else {
+                    format!("{used_s}/{win_s}")
+                };
+                return Some(ScreenContextUsage {
+                    frac,
+                    short_label,
+                    bar_label,
+                    used_tokens: Some(used_u),
+                    window_tokens: Some(win_u),
+                });
+            } else if let Some(pct) = found_pct {
+                let lbl = format!("{pct}%");
+                return Some(ScreenContextUsage {
+                    frac: pct as f32 / 100.0,
+                    short_label: lbl.clone(),
+                    bar_label: lbl,
+                    used_tokens: None,
+                    window_tokens: None,
+                });
             }
         }
     }
@@ -2703,5 +2893,35 @@ Completed
         let body_only = "> git log -1\nAuthor: bob@corp.com\n";
         assert_eq!(screen_account_email(body_only, "agy"), None);
         assert_eq!(screen_account_email(banner, "claude"), None);
+    }
+
+    #[test]
+    fn screen_context_usage_parses_opencode_header_and_sidebar_blocks() {
+        let header = "  # 账户额度查询                        58,978 tokens (6%)\n\n  user message\n\n  Ask anything...\n";
+        let h = screen_context_usage(header).expect("opencode header");
+        assert_eq!(h.short_label, "6%");
+        assert_eq!(h.used_tokens, Some(58_978));
+
+        // Tall screen where top header is well above the bottom 8 lines.
+        let mut tall = String::from("  # 账户额度查询                        58,978 tokens (6%)\n");
+        for i in 0..15 {
+            tall.push_str(&format!("  line {i} regular conversation text\n"));
+        }
+        let ht = screen_context_usage(&tall).expect("opencode tall header");
+        assert_eq!(ht.short_label, "6%");
+        assert_eq!(ht.used_tokens, Some(58_978));
+
+        let sidebar = concat!(
+            "  Welcome to OpenCode             │ Context\n",
+            "  Let's inspect src/agent.rs      │ 120,000 tokens\n",
+            "                                  │ 12% used\n",
+            "                                  │ $0.00 spent\n",
+            "  ────────────────────────────────┴──────────────────\n",
+            "  Ask anything...\n"
+        );
+        let s = screen_context_usage(sidebar).expect("opencode sidebar");
+        assert_eq!(s.short_label, "12%");
+        assert_eq!(s.used_tokens, Some(120_000));
+        assert_eq!(s.window_tokens, Some(1_000_000));
     }
 }
