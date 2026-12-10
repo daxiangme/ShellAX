@@ -6347,36 +6347,79 @@ fn clip_caption(s: &str) -> String {
             return;
         }
         let mode = self.mode();
-        if self.mouse_reporting(ev.modifiers.shift) {
-            let cell = self.cell_at(ev.position);
-            for _ in 0..n.abs() {
-                self.report_mouse(if n > 0 { 64 } else { 65 }, true, cell, &ev.modifiers);
+        match scroll_wheel_action(
+            mode,
+            ev.modifiers.shift,
+            config::get().terminal.mouse_reporting,
+            n,
+        ) {
+            ScrollWheelAction::MouseReport { button, count } => {
+                let cell = self.cell_at(ev.position);
+                for _ in 0..count {
+                    self.report_mouse(button, true, cell, &ev.modifiers);
+                }
             }
-        } else if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
-            let seq: &[u8] = match (n > 0, mode.contains(TermMode::APP_CURSOR)) {
-                (true, true) => b"\x1bOA",
-                (true, false) => b"\x1b[A",
-                (false, true) => b"\x1bOB",
-                (false, false) => b"\x1b[B",
-            };
-            s.write(seq.repeat(n.unsigned_abs() as usize));
-        } else {
-            let (was_scrolled, now_scrolled) = {
-                let mut t = s.term.lock().unwrap();
-                let before = t.grid().display_offset() > 0;
-                t.scroll_display(Scroll::Delta(n));
-                (before, t.grid().display_offset() > 0)
-            };
-            let qs_closed = self.quick_select.take().is_some();
-            if !now_scrolled {
-                self.unread_while_scrolled = false;
+            ScrollWheelAction::AlternateScroll { seq, count } => {
+                s.write(seq.repeat(count));
             }
-            self.repaint_grid(cx);
-            if was_scrolled != now_scrolled || qs_closed {
-                cx.notify();
+            ScrollWheelAction::ScrollDisplay(delta) => {
+                let (was_scrolled, now_scrolled) = {
+                    let mut t = s.term.lock().unwrap();
+                    let before = t.grid().display_offset() > 0;
+                    t.scroll_display(Scroll::Delta(delta));
+                    (before, t.grid().display_offset() > 0)
+                };
+                let qs_closed = self.quick_select.take().is_some();
+                if !now_scrolled {
+                    self.unread_while_scrolled = false;
+                }
+                self.repaint_grid(cx);
+                if was_scrolled != now_scrolled || qs_closed {
+                    cx.notify();
+                }
             }
         }
         cx.stop_propagation();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollWheelAction {
+    MouseReport { button: u8, count: usize },
+    AlternateScroll { seq: &'static [u8], count: usize },
+    ScrollDisplay(i32),
+}
+
+fn scroll_wheel_action(
+    mode: TermMode,
+    shift: bool,
+    mouse_reporting_enabled: bool,
+    delta_lines: i32,
+) -> ScrollWheelAction {
+    let count = delta_lines.unsigned_abs() as usize;
+    if mode.intersects(TermMode::MOUSE_MODE) {
+        if !shift && mouse_reporting_enabled {
+            ScrollWheelAction::MouseReport {
+                button: if delta_lines > 0 { 64 } else { 65 },
+                count,
+            }
+        } else {
+            ScrollWheelAction::ScrollDisplay(delta_lines)
+        }
+    } else if mode.contains(TermMode::ALT_SCREEN)
+        && mode.contains(TermMode::ALTERNATE_SCROLL)
+        && !shift
+        && mouse_reporting_enabled
+    {
+        let seq: &'static [u8] = match (delta_lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+            (true, true) => b"\x1bOA",
+            (true, false) => b"\x1b[A",
+            (false, true) => b"\x1bOB",
+            (false, false) => b"\x1b[B",
+        };
+        ScrollWheelAction::AlternateScroll { seq, count }
+    } else {
+        ScrollWheelAction::ScrollDisplay(delta_lines)
     }
 }
 
@@ -8976,6 +9019,71 @@ mod tests {
         assert_eq!(
             resolve_local_path("/etc/hosts", Some("/tmp/proj")),
             std::path::PathBuf::from("/etc/hosts")
+        );
+    }
+
+    #[test]
+    fn scroll_wheel_action_respects_modes_shift_and_mouse_reporting() {
+        let base = TermMode::ALTERNATE_SCROLL;
+
+        // Primary screen always scrolls display even when ALTERNATE_SCROLL is set.
+        assert_eq!(
+            scroll_wheel_action(base, false, true, 3),
+            ScrollWheelAction::ScrollDisplay(3)
+        );
+
+        // Alt screen + MOUSE_MODE: sends mouse wheel report when enabled and Shift is not held;
+        // falls back to local ScrollDisplay (never arrow keys) when Shift is held or mouse reporting is off.
+        let alt_mouse = base | TermMode::ALT_SCREEN | TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(
+            scroll_wheel_action(alt_mouse, false, true, 2),
+            ScrollWheelAction::MouseReport { button: 64, count: 2 }
+        );
+        assert_eq!(
+            scroll_wheel_action(alt_mouse, false, true, -2),
+            ScrollWheelAction::MouseReport { button: 65, count: 2 }
+        );
+        assert_eq!(
+            scroll_wheel_action(alt_mouse, true, true, 2),
+            ScrollWheelAction::ScrollDisplay(2)
+        );
+        assert_eq!(
+            scroll_wheel_action(alt_mouse, false, false, 2),
+            ScrollWheelAction::ScrollDisplay(2)
+        );
+
+        // Alt screen + ALTERNATE_SCROLL without MOUSE_MODE (e.g. less/man):
+        // sends arrow keys when enabled and Shift is not held; bypasses with Shift or mouse_reporting=false.
+        let alt_scroll = base | TermMode::ALT_SCREEN;
+        assert_eq!(
+            scroll_wheel_action(alt_scroll, false, true, 3),
+            ScrollWheelAction::AlternateScroll { seq: b"\x1b[A", count: 3 }
+        );
+        assert_eq!(
+            scroll_wheel_action(alt_scroll | TermMode::APP_CURSOR, false, true, 1),
+            ScrollWheelAction::AlternateScroll { seq: b"\x1bOA", count: 1 }
+        );
+        assert_eq!(
+            scroll_wheel_action(alt_scroll, false, true, -2),
+            ScrollWheelAction::AlternateScroll { seq: b"\x1b[B", count: 2 }
+        );
+        assert_eq!(
+            scroll_wheel_action(alt_scroll | TermMode::APP_CURSOR, false, true, -1),
+            ScrollWheelAction::AlternateScroll { seq: b"\x1bOB", count: 1 }
+        );
+        assert_eq!(
+            scroll_wheel_action(alt_scroll, true, true, 3),
+            ScrollWheelAction::ScrollDisplay(3)
+        );
+        assert_eq!(
+            scroll_wheel_action(alt_scroll, false, false, 3),
+            ScrollWheelAction::ScrollDisplay(3)
+        );
+
+        // Alt screen without ALTERNATE_SCROLL: scrolls display.
+        assert_eq!(
+            scroll_wheel_action(TermMode::ALT_SCREEN, false, true, 3),
+            ScrollWheelAction::ScrollDisplay(3)
         );
     }
 }

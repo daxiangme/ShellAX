@@ -518,6 +518,19 @@ impl Handler for ScrollTrackingHandler<'_> {
         Handler::report_mode(self.term, mode);
     }
     fn set_private_mode(&mut self, mode: ansi::PrivateMode) {
+        match mode {
+            ansi::PrivateMode::Unknown(47 | 1047) => {
+                if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+                    self.term.swap_alt();
+                }
+                return;
+            }
+            ansi::PrivateMode::Unknown(1048) => {
+                Handler::save_cursor_position(self.term);
+                return;
+            }
+            _ => {}
+        }
         let is_deccolm = matches!(
             mode,
             ansi::PrivateMode::Named(ansi::NamedPrivateMode::ColumnMode)
@@ -529,6 +542,19 @@ impl Handler for ScrollTrackingHandler<'_> {
         }
     }
     fn unset_private_mode(&mut self, mode: ansi::PrivateMode) {
+        match mode {
+            ansi::PrivateMode::Unknown(47 | 1047) => {
+                if self.term.mode().contains(TermMode::ALT_SCREEN) {
+                    self.term.swap_alt();
+                }
+                return;
+            }
+            ansi::PrivateMode::Unknown(1048) => {
+                Handler::restore_cursor_position(self.term);
+                return;
+            }
+            _ => {}
+        }
         let is_deccolm = matches!(
             mode,
             ansi::PrivateMode::Named(ansi::NamedPrivateMode::ColumnMode)
@@ -2357,5 +2383,59 @@ mod tests {
         wait_for("Generating");
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(!sess.is_agent_prompt_empty());
+    }
+
+    #[test]
+    fn legacy_alt_screen_private_modes_47_1047_1048_enter_and_exit_cleanly() {
+        let (sess, out, _rx) = Session::new_with_scrollback(Size { cols: 40, rows: 5 }, 50);
+        let mut sent = 0usize;
+        let mut send_and_wait = |bytes: &[u8]| {
+            sent += bytes.len();
+            out.send(bytes.to_vec()).unwrap();
+            let t0 = Instant::now();
+            while (sess.bytes.load(Ordering::Relaxed) as usize) < sent
+                && t0.elapsed().as_secs() < 3
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(
+                (sess.bytes.load(Ordering::Relaxed) as usize) >= sent,
+                "parser timed out"
+            );
+        };
+
+        // Populate primary scrollback.
+        send_and_wait(b"l1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\n");
+        let hist_before = sess.term.lock().unwrap().grid().history_size();
+        assert!(hist_before > 0);
+
+        // Redundant ?47l / ?1047l while on primary screen must not enter ALT_SCREEN.
+        send_and_wait(b"\x1b[?47l\x1b[?1047l");
+        assert!(!sess.term.lock().unwrap().mode().contains(TermMode::ALT_SCREEN));
+
+        // Enter via ?1049h, exit via ?1047l -> must exit ALT_SCREEN and keep primary scrollback.
+        send_and_wait(b"\x1b[?1049halt");
+        assert!(sess.term.lock().unwrap().mode().contains(TermMode::ALT_SCREEN));
+        send_and_wait(b"\x1b[?1047l");
+        {
+            let t = sess.term.lock().unwrap();
+            assert!(!t.mode().contains(TermMode::ALT_SCREEN));
+            assert_eq!(t.grid().history_size(), hist_before);
+        }
+
+        // Enter via ?1049h, exit via ?47l -> must exit ALT_SCREEN.
+        send_and_wait(b"\x1b[?1049halt2\x1b[?47l");
+        assert!(!sess.term.lock().unwrap().mode().contains(TermMode::ALT_SCREEN));
+
+        // Save cursor via ?1048h, enter via ?1047h, move cursor, exit via ?1047l + ?1048l.
+        send_and_wait(b"\x1b[3;7H\x1b[?1048h\x1b[?1047h\x1b[1;1Hinside");
+        assert!(sess.term.lock().unwrap().mode().contains(TermMode::ALT_SCREEN));
+        send_and_wait(b"\x1b[?1047l\x1b[?1048l");
+        {
+            let t = sess.term.lock().unwrap();
+            assert!(!t.mode().contains(TermMode::ALT_SCREEN));
+            assert_eq!(t.grid().cursor.point.line.0, 2);
+            assert_eq!(t.grid().cursor.point.column.0, 6);
+        }
     }
 }

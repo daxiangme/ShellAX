@@ -521,8 +521,16 @@ impl Conn {
 /// Remote command for a persistent tmux pane (status bar hidden so it looks like a plain shell).
 pub fn tmux_command(name: &str) -> String {
     let n = sh_quote(name);
-    format!("if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s {n} \\; set-option status off; else echo '[shellax] tmux not found, plain shell'; exec \"$SHELL\" -l; fi")
+    format!(
+        "if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s {n} \\; set-option -q status off \\; set-option -q mouse on; else echo '[shellax] tmux not found, plain shell'; exec \"$SHELL\" -l; fi"
+    )
 }
+
+/// Non-destructive mode reset emitted before an SSH reconnect shell starts so a session
+/// interrupted inside a TUI cannot stay stuck in alternate screen, mouse reporting, or
+/// application cursor mode while preserving primary scrollback.
+pub(crate) const RECONNECT_MODE_RESET: &[u8] =
+    b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1l\x1b[?2004l\x1b[?25h";
 
 pub fn sh_quote(s: &str) -> String {
     if !s.is_empty()
@@ -1593,6 +1601,7 @@ async fn run_shell(
         let _ = out_tx.send(format!("{}\r\n", t("ssh.reused")).into_bytes());
     }
     if reconnect {
+        let _ = out_tx.send(RECONNECT_MODE_RESET.to_vec());
         let _ =
             out_tx.send(format!("\x1b[32m[ssh] {}\x1b[0m\r\n", t("ssh.reconnected")).into_bytes());
     }
@@ -1908,5 +1917,57 @@ mod tests {
         assert_eq!(&buf, b"hello worl");
         append_capped_bytes(&mut buf, b"more", 10, &mut truncated);
         assert_eq!(&buf, b"hello worl");
+    }
+
+    #[test]
+    fn tmux_command_enables_session_mouse_and_hides_status() {
+        let cmd = tmux_command("shellax-1");
+        assert!(cmd.contains("set-option -q status off"));
+        assert!(cmd.contains("set-option -q mouse on"));
+        assert!(!cmd.contains(" -g "));
+    }
+
+    #[test]
+    fn reconnect_mode_reset_clears_alt_screen_and_input_modes() {
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::term::TermMode;
+        use std::sync::atomic::Ordering;
+
+        let (sess, out, _rx) = crate::term::Session::new(crate::term::Size { cols: 40, rows: 5 });
+        let wait_bytes = |target: usize| {
+            let t0 = std::time::Instant::now();
+            while (sess.bytes.load(Ordering::Relaxed) as usize) < target && t0.elapsed().as_secs() < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        let setup = b"line1\r\nline2\r\nline3\r\nline4\r\nline5\r\nline6\r\n\
+            \x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h\x1b[?1h\x1b[?2004h\x1b[?25l";
+        out.send(setup.to_vec()).unwrap();
+        wait_bytes(setup.len());
+
+        {
+            let t = sess.term.lock().unwrap();
+            let m = *t.mode();
+            assert!(m.contains(TermMode::ALT_SCREEN));
+            assert!(m.intersects(TermMode::MOUSE_MODE));
+            assert!(m.contains(TermMode::APP_CURSOR));
+            assert!(m.contains(TermMode::BRACKETED_PASTE));
+            assert!(m.contains(TermMode::FOCUS_IN_OUT));
+            assert!(!m.contains(TermMode::SHOW_CURSOR));
+        }
+
+        out.send(RECONNECT_MODE_RESET.to_vec()).unwrap();
+        wait_bytes(setup.len() + RECONNECT_MODE_RESET.len());
+
+        let t = sess.term.lock().unwrap();
+        let m = *t.mode();
+        assert!(!m.contains(TermMode::ALT_SCREEN));
+        assert!(!m.intersects(TermMode::MOUSE_MODE));
+        assert!(!m.contains(TermMode::APP_CURSOR));
+        assert!(!m.contains(TermMode::BRACKETED_PASTE));
+        assert!(!m.contains(TermMode::FOCUS_IN_OUT));
+        assert!(m.contains(TermMode::SHOW_CURSOR));
+        assert!(t.grid().history_size() > 0, "primary scrollback must be preserved");
     }
 }
