@@ -6,6 +6,25 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.6.2
+
+### 新增与优化
+
+- **OpenCode 上下文进度、构成明细与历史会话支持**：新增 OpenCode 本地 SQLite 只读解析（兼容 WAL 模式及新旧表结构），在底部状态栏、侧栏会话列表与右侧历史档案中实时展示 OpenCode 上下文占用、模型名称与生成速率，支持点击 `ctx` 查看上下文构成拆解（含系统提示、规则、MCP 工具、子 Agent 与对话占比）并一键恢复历史会话；同时补齐 OpenCode 顶部栏与侧边栏 `Context` 区块的屏幕抓取兜底。
+- **P2P 远程 Agent 上下文同步与多会话切换**：扩展 P2P 远程会话元数据与 `agent.context_breakdown` RPC，打通远程桌面端 OpenCode 及其他 Agent 的实时 `ctx` 进度条与构成明细弹窗；优化 OpenCode OSC 标题前缀清洗与通用占位名过滤，默认归并子 Agent 会话防止历史刷屏与误绑，并支持在同一 OpenCode 窗格内新建或来回切换多个 session 时自动更新标题与上下文。
+- **P2P 远程终端延迟挂载与交互优化**：远程启动或恢复 Agent PTY 时按客户端精确视口行列数延迟拉起，重连回放自动去重并过滤历史终端查询序列；将远程设备切换菜单提升至根层级锚定浮层，修复遮挡与外区点击关闭体验。
+
+### 问题修复
+
+- **修复终端 DEC 2026 同步更新超时刷新与尺寸抖动**：为未闭合的 DEC 2026 同步输出补充定时刷新逻辑避免画面卡住，并去重相同尺寸的远程 `window_change` 请求。
+
+### English
+
+- **OpenCode context usage, breakdown popover & session history**: Added a read-only WAL-aware SQLite provider for OpenCode (`opencode.db`, supporting both v2 and legacy schemas) to display live context occupancy, model, and throughput across the status bar, sidebar, and history archive, with detailed Context Usage breakdowns (System Prompt, Rules, MCP Tools, Subagents, and Conversation) and session resume (`opencode --session`), plus header/sidebar screen-scraping fallbacks.
+- **P2P remote Agent context sync & multi-session handling**: Extended P2P remote history metadata and added the `agent.context_breakdown` RPC so remote desktop peers stream live context telemetry and breakdowns; improved OpenCode OSC title prefix stripping and generic-title filtering, grouped subagent child sessions cleanly out of the top-level list, and enabled bidirectional re-binding when creating or switching sessions within the same OpenCode pane.
+- **Deferred P2P PTY attach & remote switcher popover**: Spawned remote Agent PTYs lazily at the exact attaching viewport dimensions, deduplicated replay offsets while stripping legacy terminal queries on reattach, and promoted the remote device menu to a root-anchored popover.
+- **Terminal DEC 2026 flush & resize dedup**: Flushed unclosed DEC 2026 synchronized-update frames on timeout and suppressed redundant identical-size remote resize requests.
+
 ## 1.6.1
 
 ### 新增与优化
