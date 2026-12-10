@@ -145,7 +145,8 @@ pub struct ResumeAgentParams {
     pub rows: Option<u16>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RemoteHistoryEntry {
     pub agent_id: String,
     pub session_id: String,
@@ -153,6 +154,10 @@ pub struct RemoteHistoryEntry {
     pub cwd: String,
     pub model: Option<String>,
     pub updated_at_unix: i64,
+    pub project: String,
+    pub branch: Option<String>,
+    pub messages: u32,
+    pub started_at_unix: i64,
 }
 
 /// Pluggable workbench provider supplied by the host desktop app (`ShellaxWorkbenchProvider`)
@@ -925,5 +930,39 @@ mod tests {
         assert_eq!(snap.hosts.len(), 1);
         assert_eq!(snap.hosts[0].name, "prod-1");
         assert_eq!(snap.hosts[0].port, 2222);
+    }
+
+    #[test]
+    fn remote_history_entry_deserializes_legacy_payload_and_roundtrips_metadata() {
+        let legacy = r#"{
+            "agent_id": "claude",
+            "session_id": "sess-1",
+            "title": "Fix bug",
+            "cwd": "/srv/repo",
+            "model": "claude-sonnet",
+            "updated_at_unix": 1700000100
+        }"#;
+        let parsed: RemoteHistoryEntry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.agent_id, "claude");
+        assert_eq!(parsed.project, "");
+        assert!(parsed.branch.is_none());
+        assert_eq!(parsed.messages, 0);
+        assert_eq!(parsed.started_at_unix, 0);
+
+        let full = RemoteHistoryEntry {
+            agent_id: "codex".into(),
+            session_id: "sess-2".into(),
+            title: "Add feature".into(),
+            cwd: "/Users/dev/app".into(),
+            model: None,
+            updated_at_unix: 1700000200,
+            project: "app".into(),
+            branch: Some("feat/x".into()),
+            messages: 14,
+            started_at_unix: 1700000000,
+        };
+        let encoded = serde_json::to_string(&full).unwrap();
+        let decoded: RemoteHistoryEntry = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, full);
     }
 }

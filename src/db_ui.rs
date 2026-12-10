@@ -138,34 +138,6 @@ impl Root {
         &self,
         id: &str,
     ) -> Result<Option<(DbConn, Option<ssh_term_proto::ssh::SshTarget>)>, String> {
-        if let Some(rc) = self.active_context.remote() {
-            let prefix = format!("p2p:{}:", rc.peer_id);
-            let raw_id = id.strip_prefix(&prefix).unwrap_or(id);
-            if let Some(d) = rc.workspace.db.iter().find(|d| d.id == raw_id) {
-                let kind = assets::DbKind::from_id(&d.kind).unwrap_or(assets::DbKind::Mysql);
-                let conn = DbConn {
-                    id: format!("{prefix}{}", d.id),
-                    name: d.name.clone(),
-                    kind,
-                    host: if d.host.is_empty() {
-                        "127.0.0.1".into()
-                    } else {
-                        d.host.clone()
-                    },
-                    port: (d.port > 0).then_some(d.port),
-                    user: d.user.clone(),
-                    database: d.database.clone(),
-                    file: d.file_path.clone(),
-                    group: d.group.clone(),
-                    tags: d.tags.clone(),
-                    ..Default::default()
-                };
-                return Ok(Some((conn, Some(rc.ssh_target()))));
-            }
-            if id.starts_with(&prefix) {
-                return Ok(None);
-            }
-        }
         let Some(conn) = Self::db_conn(id) else {
             return Ok(None);
         };
@@ -219,13 +191,9 @@ impl Root {
             cx.notify();
             return;
         }
-        let password = if id.starts_with("p2p:") {
-            None
-        } else {
-            crate::secret_store()
-                .get(&conn.password_secret())
-                .map(|x| x.0)
-        };
+        let password = crate::secret_store()
+            .get(&conn.password_secret())
+            .map(|x| x.0);
         let via = via_tg.map(|t| (t, self.prompts.clone()));
         // Stop table tabs from holding the previous session, then ignore any attempt already in flight.
         let try_id = self
@@ -353,11 +321,6 @@ impl Root {
         let id = conn.id.clone();
         let via = if conn.host.contains("://") {
             Ok(None)
-        } else if id.starts_with("p2p:") {
-            Ok(self
-                .active_context
-                .remote()
-                .map(|rc| (rc.ssh_target(), self.prompts.clone())))
         } else {
             self.via_for(&conn.ssh_via)
         };
@@ -369,13 +332,9 @@ impl Root {
                 return;
             }
         };
-        let password = if id.starts_with("p2p:") {
-            None
-        } else {
-            crate::secret_store()
-                .get(&conn.password_secret())
-                .map(|x| x.0)
-        };
+        let password = crate::secret_store()
+            .get(&conn.password_secret())
+            .map(|x| x.0);
         self.dbp.live.insert(id.clone(), LiveState::Connecting);
         let name = conn.name.clone();
         let h = self
@@ -527,39 +486,6 @@ impl Root {
         cx.new(|cx| TermView::new_db(v, h, m, window, cx))
     }
 
-    pub(crate) fn open_remote_db_query(
-        &mut self,
-        rc: &crate::remote_ctx::RemoteSessionCtx,
-        item: &shellax_host::agent_rpc::RemoteDbSummary,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let conn_id = format!("p2p:{}:{}", rc.peer_id, item.id);
-        let kind = assets::DbKind::from_id(&item.kind).unwrap_or(assets::DbKind::Mysql);
-        if kind == assets::DbKind::Mongodb {
-            self.open_mongo_tab(&conn_id, window, cx);
-            return;
-        }
-        let db = if !item.database.is_empty() {
-            item.database.clone()
-        } else if kind.is_file() {
-            "main".to_string()
-        } else {
-            String::new()
-        };
-        self.open_db_tab(
-            Target {
-                conn: conn_id,
-                database: db,
-                schema: None,
-                table: None,
-            },
-            String::new(),
-            window,
-            cx,
-        );
-    }
-
     /// Query tab for the selected tree node (its connection / database / schema).
     pub(crate) fn db_new_query(
         &mut self,
@@ -567,16 +493,6 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(rc) = self.active_context.remote().cloned() {
-            if key.is_none() && self.dbp.selected.is_none() {
-                if let Some(first) = rc.workspace.db.first().cloned() {
-                    self.open_remote_db_query(&rc, &first, window, cx);
-                    return;
-                }
-                self.toast(t("remote.db_empty").into(), cx);
-                return;
-            }
-        }
         let key = key
             .or_else(|| self.dbp.selected.clone())
             .or_else(|| config::get().db.first().map(|d| d.id.clone()));
@@ -679,9 +595,6 @@ impl Root {
     }
 
     pub(crate) fn db_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(rc) = self.active_context.remote().cloned() {
-            return self.render_remote_db_panel(rc, window, cx);
-        }
         let th = cur();
         if self.dbp.search.is_none() {
             let s = cx.new(|cx| InputState::new(window, cx).placeholder(t("db.search")));
@@ -862,118 +775,5 @@ impl Root {
             col = col.child(self.db_menu_el(k, pos, cx));
         }
         col.into_any_element()
-    }
-
-    fn render_remote_db_panel(
-        &mut self,
-        rc: crate::remote_ctx::RemoteSessionCtx,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let th = cur();
-        if self.dbp.search.is_none() {
-            let s = cx.new(|cx| InputState::new(window, cx).placeholder(t("db.search")));
-            self._subs.push(cx.observe(&s, |_, _, cx| cx.notify()));
-            self.dbp.search = Some(s);
-        }
-        let search = self.dbp.search.clone().unwrap();
-        let q = search.read(cx).value().trim().to_lowercase();
-        let peer_refresh = rc.peer_id.clone();
-        let actions = vec![ui::icon_button(
-            "rdb-refresh",
-            IconName::RefreshCw,
-            ui::IconBtn::Md,
-            t("remote.refresh_data"),
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if let Some(rt) = &this.remote_rt {
-                rt.refresh_remote_context(peer_refresh.clone());
-            }
-            cx.notify();
-        }))
-        .into_any_element()];
-
-        let col = div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(ui::panel_header(
-                t("tool.database"),
-                Some(rc.alias.clone().into()),
-                None,
-                actions,
-            ))
-            .child(
-                ui::field_row()
-                    .pb(px(ui::SP_2))
-                    .child(ui::search_field(&search, false)),
-            );
-
-        let items: Vec<_> = rc
-            .workspace
-            .db
-            .iter()
-            .filter(|d| {
-                q.is_empty()
-                    || d.name.to_lowercase().contains(&q)
-                    || d.host.to_lowercase().contains(&q)
-                    || d.kind.to_lowercase().contains(&q)
-                    || d.database.to_lowercase().contains(&q)
-            })
-            .cloned()
-            .collect();
-
-        if items.is_empty() {
-            return col
-                .child(ui::empty_state(
-                    IconName::Database,
-                    t("remote.db_empty"),
-                    None,
-                    vec![],
-                    false,
-                ))
-                .into_any_element();
-        }
-
-        let mut list = div()
-            .id("rdb-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .pb(px(ui::SP_2))
-            .flex()
-            .flex_col();
-
-        for (i, d) in items.into_iter().enumerate() {
-            let rc_c = rc.clone();
-            let d_c = d.clone();
-            let addr = if !d.file_path.is_empty() {
-                d.file_path.clone()
-            } else if d.database.is_empty() {
-                format!("{}:{}", d.host, d.port)
-            } else {
-                format!("{}:{}/{}", d.host, d.port, d.database)
-            };
-            list = list.child(
-                ui::list_row(("rdb-it", i), 0, false)
-                    .min_h(px(ui::row2_h()))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.open_remote_db_query(&rc_c, &d_c, w, cx);
-                    }))
-                    .child(icon(IconName::Database, ui::IC_MD, c(th.accent)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(ui::row_title(d.name))
-                            .child(ui::row_meta(format!("{} · {addr}", d.kind))),
-                    ),
-            );
-        }
-
-        col.child(list).into_any_element()
     }
 }

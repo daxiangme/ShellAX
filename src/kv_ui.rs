@@ -889,13 +889,9 @@ impl Root {
         } else {
             Ok(resolved_via.map(|t| (t, self.prompts.clone())))
         };
-        let pw = if conn.id.starts_with("p2p:") {
-            None
-        } else {
-            crate::secret_store()
-                .get(&conn.password_secret())
-                .map(|x| x.0)
-        };
+        let pw = crate::secret_store()
+            .get(&conn.password_secret())
+            .map(|x| x.0);
         let prod = Self::production_of(&conn.tags, &conn.group_path());
         let (rt, log) = (self.rt.handle().clone(), self.exec_log.clone());
         let v = cx.new(|cx| {
@@ -994,14 +990,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let spec = if ep.id.starts_with("p2p:") {
-            if let Some(rc) = self.active_context.remote() {
-                Spec::Ssh(rc.ssh_target())
-            } else {
-                self.toast(t("kv.err_host").into(), cx);
-                return;
-            }
-        } else if ep.is_ssh() {
+        let spec = if ep.is_ssh() {
             match self.target_for(&ep.ssh_host) {
                 Some(t) => Spec::Ssh(t),
                 None => {
@@ -1035,88 +1024,6 @@ impl Root {
         cx.notify();
     }
 
-    pub(crate) fn open_remote_redis_tab(
-        &mut self,
-        rc: &crate::remote_ctx::RemoteSessionCtx,
-        item: &shellax_host::agent_rpc::RemoteRedisSummary,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let conn = RedisConn {
-            id: format!("p2p:{}:{}", rc.peer_id, item.id),
-            name: item.name.clone(),
-            mode: if item.mode.is_empty() {
-                "standalone".into()
-            } else {
-                item.mode.clone()
-            },
-            host: if item.host.is_empty() {
-                "127.0.0.1".into()
-            } else {
-                item.host.clone()
-            },
-            port: (item.port > 0).then_some(item.port),
-            db: item.db,
-            group: item.group.clone(),
-            tags: item.tags.clone(),
-            ..Default::default()
-        };
-        let via = Ok(Some((rc.ssh_target(), self.prompts.clone())));
-        let prod = Self::production_of(&conn.tags, &conn.group_path());
-        let (rt, log) = (self.rt.handle().clone(), self.exec_log.clone());
-        let v = cx.new(|cx| KvView::new(conn, None, via, None, prod, rt, log, window, cx));
-        let pane = self.embed_pane(Embed::Kv(v), window, cx);
-        self.push_pane(pane, window, cx);
-    }
-
-    pub(crate) fn open_remote_docker_tab(
-        &mut self,
-        rc: &crate::remote_ctx::RemoteSessionCtx,
-        name: String,
-        socket: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let sock = if socket.trim().is_empty() {
-            "/var/run/docker.sock".to_string()
-        } else {
-            socket
-        };
-        let ep = DockerEndpoint {
-            id: format!("p2p:{}:{sock}", rc.peer_id),
-            name,
-            endpoint: "ssh".into(),
-            ssh_host: rc.alias.clone(),
-            socket: sock,
-            ..Default::default()
-        };
-        let via = Ok(Some((rc.ssh_target(), self.prompts.clone())));
-        let prod = Self::production_of(&ep.tags, &ep.group_path());
-        let (rt, log) = (self.rt.handle().clone(), self.exec_log.clone());
-        let ep_sub = ep.clone();
-        let v = cx.new(|cx| DockView::new(ep, via, prod, rt, log, window, cx));
-        self._subs.push(
-            cx.subscribe_in(
-                &v,
-                window,
-                move |this, v, ev: &DockEvent, window, cx| match ev {
-                    DockEvent::Logs(cid, name) => {
-                        let (d, rt) = (v.read(cx).dock.clone(), v.read(cx).rt());
-                        let (cid, name, eid) = (cid.clone(), name.clone(), ep_sub.id.clone());
-                        let l = cx.new(|cx| {
-                            LogView::new(d, None, Ok(None), eid, rt, cid, name, window, cx)
-                        });
-                        this.push_embed(Embed::Log(l), window, cx);
-                    }
-                    DockEvent::Exec(cid) => this.docker_exec(&ep_sub, cid, window, cx),
-                    DockEvent::Toast(kind, msg) => this.toast_kind(*kind, msg.clone(), cx),
-                },
-            ),
-        );
-        let pane = self.embed_pane(Embed::Dock(v), window, cx);
-        self.push_pane(pane, window, cx);
-    }
-
     /// Tool window body for Redis or containers: saved entries grouped by group path.
     pub(crate) fn asset_panel(
         &mut self,
@@ -1124,9 +1031,6 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let Some(rc) = self.active_context.remote().cloned() {
-            return self.render_remote_asset_panel(rc, kind, window, cx);
-        }
         let th = cur();
         let search = if kind == AssetKind::Redis {
             if self.kvp.search.is_none() {
@@ -1368,202 +1272,6 @@ impl Root {
                         ),
                     ),
             );
-        }
-        col = col.child(list);
-        col.into_any_element()
-    }
-
-    fn render_remote_asset_panel(
-        &mut self,
-        rc: crate::remote_ctx::RemoteSessionCtx,
-        kind: AssetKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let th = cur();
-        let search = if kind == AssetKind::Redis {
-            if self.kvp.search.is_none() {
-                let st =
-                    cx.new(|cx| InputState::new(window, cx).placeholder(t("ux.kv_search_conn")));
-                self._subs.push(cx.observe(&st, |_, _, cx| cx.notify()));
-                self.kvp.search = Some(st);
-            }
-            self.kvp.search.clone().unwrap()
-        } else {
-            if self.kvp.docker_search.is_none() {
-                let st = cx.new(|cx| InputState::new(window, cx).placeholder(t("db.search")));
-                self._subs.push(cx.observe(&st, |_, _, cx| cx.notify()));
-                self.kvp.docker_search = Some(st);
-            }
-            self.kvp.docker_search.clone().unwrap()
-        };
-        let q = search.read(cx).value().trim().to_lowercase();
-        let (title, ic) = match kind {
-            AssetKind::Redis => (t("tool.redis"), IconName::Layers),
-            AssetKind::Docker => (t("tool.docker"), IconName::Container),
-        };
-        let peer_refresh = rc.peer_id.clone();
-        let actions = vec![ui::icon_button(
-            "rkv-refresh",
-            IconName::RefreshCw,
-            ui::IconBtn::Md,
-            t("remote.refresh_data"),
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if let Some(rt) = &this.remote_rt {
-                rt.refresh_remote_context(peer_refresh.clone());
-            }
-            cx.notify();
-        }))
-        .into_any_element()];
-
-        let mut col = div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(ui::panel_header(title, Some(rc.alias.clone().into()), None, actions))
-            .child(
-                ui::field_row()
-                    .pb(px(ui::SP_2))
-                    .child(ui::search_field(&search, false)),
-            );
-
-        let mut list = div()
-            .id("rkv-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .pb(px(ui::SP_2))
-            .flex()
-            .flex_col();
-
-        match kind {
-            AssetKind::Docker => {
-                let active_ep = self.tabs.get(self.active).and_then(|tab| {
-                    match &tab.layout.leaves()[0].read(cx).embed {
-                        Some(Embed::Dock(v)) => Some(v.read(cx).ep.id.clone()),
-                        _ => None,
-                    }
-                });
-                let mut rows: Vec<(String, String, String)> = Vec::new();
-                if rc.capabilities.as_ref().is_some_and(|c| c.has_docker) {
-                    let def_name = tf("remote.docker_local_name", &[("alias", &rc.alias)]);
-                    rows.push((
-                        format!("p2p:{}:/var/run/docker.sock", rc.peer_id),
-                        def_name,
-                        "/var/run/docker.sock".into(),
-                    ));
-                }
-                for d in &rc.workspace.docker {
-                    if d.ssh_host.is_empty() {
-                        let sock = if d.socket.is_empty() {
-                            "/var/run/docker.sock".to_string()
-                        } else {
-                            d.socket.clone()
-                        };
-                        let eid = format!("p2p:{}:{sock}", rc.peer_id);
-                        if !rows.iter().any(|(id, _, _)| id == &eid) {
-                            rows.push((eid, d.name.clone(), sock));
-                        }
-                    }
-                }
-                rows.retain(|(_, name, sock)| {
-                    q.is_empty()
-                        || name.to_lowercase().contains(&q)
-                        || sock.to_lowercase().contains(&q)
-                });
-                if rows.is_empty() {
-                    return col
-                        .child(ui::empty_state(
-                            ic,
-                            t("remote.docker_unavailable"),
-                            None,
-                            vec![],
-                            false,
-                        ))
-                        .into_any_element();
-                }
-                for (i, (eid, name, sock)) in rows.into_iter().enumerate() {
-                    let is_active = active_ep.as_deref() == Some(eid.as_str());
-                    let rc_c = rc.clone();
-                    let name_c = name.clone();
-                    let sock_c = sock.clone();
-                    list = list.child(
-                        ui::list_row(("rkv-dock", i), 0, is_active)
-                            .min_h(px(ui::row2_h()))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.open_remote_docker_tab(
-                                    &rc_c,
-                                    name_c.clone(),
-                                    sock_c.clone(),
-                                    w,
-                                    cx,
-                                );
-                            }))
-                            .child(icon(
-                                ic,
-                                ui::IC_MD,
-                                c(if is_active { th.accent } else { th.overlay1 }),
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(ui::row_title(name))
-                                    .child(ui::row_meta(sock)),
-                            ),
-                    );
-                }
-            }
-            AssetKind::Redis => {
-                let items: Vec<_> = rc
-                    .workspace
-                    .redis
-                    .iter()
-                    .filter(|r| {
-                        q.is_empty()
-                            || r.name.to_lowercase().contains(&q)
-                            || r.host.to_lowercase().contains(&q)
-                    })
-                    .cloned()
-                    .collect();
-                if items.is_empty() {
-                    return col
-                        .child(ui::empty_state(
-                            ic,
-                            t("remote.redis_empty"),
-                            None,
-                            vec![],
-                            false,
-                        ))
-                        .into_any_element();
-                }
-                for (i, r) in items.into_iter().enumerate() {
-                    let rc_c = rc.clone();
-                    let r_c = r.clone();
-                    let addr = format!("{}:{} · db {}", r.host, r.port, r.db);
-                    list = list.child(
-                        ui::list_row(("rkv-red", i), 0, false)
-                            .min_h(px(ui::row2_h()))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.open_remote_redis_tab(&rc_c, &r_c, w, cx);
-                            }))
-                            .child(icon(ic, ui::IC_MD, c(th.accent)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(ui::row_title(r.name))
-                                    .child(ui::row_meta(addr)),
-                            ),
-                    );
-                }
-            }
         }
         col = col.child(list);
         col.into_any_element()

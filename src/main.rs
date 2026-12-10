@@ -542,7 +542,6 @@ pub(crate) struct Root {
     kvp: kv_tree::KvPanel,
     toolsp: tools_ui::ToolsPanel,
     brew: Option<Entity<brew_ui::BrewHub>>,
-    remote_brews: HashMap<String, Entity<brew_ui::BrewHub>>,
     brewp: brew_ui::BrewPanel,
     /// 生成类工具的会话级历史（按工具 id；不写盘，关闭标签后仍保留）。
     tool_hist:
@@ -5294,7 +5293,7 @@ impl Root {
             | Action::ToolAgents
             | Action::ToolRemote => {
                 if let Some(t) =
-                    activity::Tool::from_action_for_os(a, self.active_context.is_macos())
+                    activity::Tool::from_action_for_context(a, &self.active_context)
                 {
                     self.select_tool(t, window, cx);
                 }
@@ -5931,9 +5930,6 @@ impl Render for Root {
                 cx.notify();
             }));
         row = row
-            .when(self.active_context.is_remote(), |d| {
-                d.border_b_1().border_color(c(th.accent).opacity(0.45))
-            })
             .child(
                 ui::icon_button(
                     "sb-collapse",
@@ -6981,10 +6977,11 @@ impl Render for Root {
             };
             if left_w > 0.5 || !hide_left_strip {
                 let remote_logo = open
-                    .then(|| self.render_remote_logo_switcher(mac, window, cx))
+                    .then(|| self.render_remote_logo_switcher(window, cx))
                     .flatten();
+                let has_remote_logo = remote_logo.is_some();
                 let head_inner = if mac {
-                    // macOS 原生风格：红黄绿按钮旁保持干净留白（Linear / Zed 风格，不堆叠冗余应用名）；远程态在旁渲染远程切换器
+                    // macOS 原生风格：红黄绿按钮旁保持干净留白（Linear / Zed 风格，不堆叠冗余应用名）；远程态在旁渲染轻量化远程切换器
                     let lights = if open {
                         self.lights(window, cx)
                     } else {
@@ -7008,6 +7005,7 @@ impl Render for Root {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
+                        .child(div().w(px(activity::STRIP_W)).h_full().flex_shrink_0())
                         .child(el)
                 } else {
                     let name = div()
@@ -7032,15 +7030,14 @@ impl Render for Root {
                         .child(div().w(px(activity::STRIP_W)).h_full().flex_shrink_0())
                         .child(title)
                 }
-                .child(chrome::drag_spacer("sb-drag"));
+                .when(!has_remote_logo, |d| {
+                    d.child(chrome::drag_spacer("sb-drag"))
+                });
                 let head = chrome::drag_region(div().id("sb-chrome"))
                     .h(px(chrome::TAB_H))
                     .w_full()
                     .flex_shrink_0()
                     .overflow_hidden()
-                    .when(self.active_context.is_remote(), |d| {
-                        d.border_b_1().border_color(c(th.accent).opacity(0.45))
-                    })
                     .window_control_area(gpui::WindowControlArea::Drag)
                     .child(head_inner);
                 let mut body_row = div()
@@ -8555,7 +8552,6 @@ fn open_main(
                     kvp: Default::default(),
                     toolsp: Default::default(),
                     brew: None,
-                    remote_brews: HashMap::new(),
                     brewp: Default::default(),
                     tool_hist: HashMap::new(),
                     extm: None,

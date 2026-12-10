@@ -61,6 +61,18 @@ impl Tool {
             .filter(|t| sb.is_module_enabled(t.id()))
             .collect()
     }
+    /// Filtered module strip for the active local/remote workbench context.
+    /// Remote mode exposes only Hosts and Agents to mirror the controlled device's core workbench.
+    pub fn strip_for_context(
+        sb: &config::Sidebar,
+        ctx: &crate::remote_ctx::TargetContext,
+    ) -> Vec<Tool> {
+        if ctx.is_remote() {
+            vec![Tool::Hosts, Tool::Agents]
+        } else {
+            Self::strip_for_os(sb, ctx.is_macos())
+        }
+    }
     /// Filtered module strip for a given sidebar configuration.
     pub fn strip_for(sb: &config::Sidebar) -> Vec<Tool> {
         Self::strip_for_os(sb, cfg!(target_os = "macos"))
@@ -75,6 +87,14 @@ impl Tool {
             return false;
         }
         config::get().sidebar.is_module_enabled(self.id())
+    }
+    /// Whether this module is usable in the active local/remote workbench context.
+    pub fn is_enabled_for_context(self, ctx: &crate::remote_ctx::TargetContext) -> bool {
+        if ctx.is_remote() {
+            matches!(self, Tool::Hosts | Tool::Agents | Tool::Remote)
+        } else {
+            self.is_enabled_for_os(ctx.is_macos())
+        }
     }
     /// Whether this module is supported on this OS and currently enabled in settings.
     #[allow(dead_code)]
@@ -147,8 +167,17 @@ impl Tool {
     pub fn from_action(a: Action) -> Option<Tool> {
         Self::strip().into_iter().find(|t| t.action() == a)
     }
+    #[allow(dead_code)]
     pub fn from_action_for_os(a: Action, is_macos: bool) -> Option<Tool> {
         Self::strip_for_os(&config::get().sidebar, is_macos)
+            .into_iter()
+            .find(|t| t.action() == a)
+    }
+    pub fn from_action_for_context(
+        a: Action,
+        ctx: &crate::remote_ctx::TargetContext,
+    ) -> Option<Tool> {
+        Self::strip_for_context(&config::get().sidebar, ctx)
             .into_iter()
             .find(|t| t.action() == a)
     }
@@ -367,7 +396,7 @@ impl Render for BottomResize {
 impl Root {
     /// Activity-strip click / Alt+N: switch module; on the active one, collapse or reopen its window.
     pub(crate) fn select_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
-        if !tool.is_enabled_for_os(self.active_context.is_macos()) {
+        if !tool.is_enabled_for_context(&self.active_context) {
             return;
         }
         if tool == Tool::Remote {
@@ -535,8 +564,10 @@ impl Root {
         let th = cur();
         let open = open && self.tool != Tool::Remote;
         let sb_cfg = config::get();
-        let is_macos = self.active_context.is_macos();
-        for (i, tool) in Tool::strip_for_os(&sb_cfg.sidebar, is_macos).into_iter().enumerate() {
+        for (i, tool) in Tool::strip_for_context(&sb_cfg.sidebar, &self.active_context)
+            .into_iter()
+            .enumerate()
+        {
             let tip = crate::sidebar::action_tip(tool.label(), &tool.action().binding());
             let active = if tool == Tool::Remote {
                 self.tool == Tool::Remote
@@ -675,11 +706,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let pv = self.port_view(window, cx);
-        let ctx_peer = self.active_context.peer_id().map(String::from);
-        let ctx_tg = self.active_context.remote().map(|rc| rc.ssh_target());
         pv.update(cx, |v, cx| {
-            v.set_context_target(ctx_peer, ctx_tg, cx);
-            if v.context_peer.is_none() && (v.target.is_none() || tg.is_some()) {
+            if v.target.is_none() || tg.is_some() {
                 v.target = tg;
             }
             v.ensure_default_target();
@@ -709,12 +737,9 @@ impl Root {
     fn ports_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let th = cur();
         let pv = self.port_view(window, cx);
-        let ctx_peer = self.active_context.peer_id().map(String::from);
-        let ctx_tg = self.active_context.remote().map(|rc| rc.ssh_target());
-        pv.update(cx, |v, cx| v.set_context_target(ctx_peer, ctx_tg, cx));
         let (items, active_n, host_filter) = {
             let v = pv.read(cx);
-            (v.context_items(), v.active_count(), v.host_filter.clone())
+            (v.items.clone(), v.active_count(), v.host_filter.clone())
         };
         let total_n = items.len();
         let summary = tf(
@@ -1295,5 +1320,38 @@ mod tests {
         assert!(full_ids.contains(&"database"));
         assert!(full_ids.contains(&"redis"));
         assert!(full_ids.contains(&"docker"));
+    }
+
+    #[test]
+    fn strip_for_context_exposes_only_hosts_and_agents_in_remote_mode() {
+        let mut sb = config::Sidebar::default();
+        sb.apply_profile(config::AppProfile::Full);
+        let remote_ctx = crate::remote_ctx::TargetContext::Remote(
+            crate::remote_ctx::RemoteSessionCtx {
+                peer_id: "peer-1".into(),
+                short_id: "P1".into(),
+                alias: "office-mac".into(),
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                path_kind: "direct".into(),
+                rtt_ms: Some(12),
+                connected: true,
+                running_agents: vec![],
+                history_sessions: vec![],
+                pending_approvals: vec![],
+                capabilities: None,
+                workspace: Default::default(),
+            },
+        );
+        assert_eq!(
+            Tool::strip_for_context(&sb, &remote_ctx),
+            vec![Tool::Hosts, Tool::Agents]
+        );
+        assert!(Tool::Hosts.is_enabled_for_context(&remote_ctx));
+        assert!(Tool::Agents.is_enabled_for_context(&remote_ctx));
+        assert!(Tool::Remote.is_enabled_for_context(&remote_ctx));
+        assert!(!Tool::Sftp.is_enabled_for_context(&remote_ctx));
+        assert!(!Tool::Database.is_enabled_for_context(&remote_ctx));
+        assert!(!Tool::Brew.is_enabled_for_context(&remote_ctx));
     }
 }

@@ -3898,6 +3898,38 @@ impl Root {
             }
         }
 
+        if let Some(rc) = self.active_context.remote().cloned() {
+            if let Some(live) = rc
+                .running_agents
+                .iter()
+                .find(|r| r.alive && r.session_id == meta.id)
+                .cloned()
+            {
+                self.open_remote_agent_session_tab(
+                    &rc,
+                    &live,
+                    Some(meta.id.clone()),
+                    meta.title.clone().or_else(|| meta.first_prompt.clone()),
+                    meta.cwd.clone(),
+                    meta.branch.clone(),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            if let Some(rt) = &self.remote_rt {
+                rt.resume_remote_session(
+                    rc.peer_id.clone(),
+                    meta.agent.clone(),
+                    meta.id.clone(),
+                    meta.cwd.clone(),
+                    meta.title.clone().or_else(|| meta.first_prompt.clone()),
+                    meta.branch.clone(),
+                );
+            }
+            return;
+        }
+
         let Some(sref) = AgentSessionRef::id(meta.id.clone()) else {
             return;
         };
@@ -4135,6 +4167,13 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let dir = dir.or_else(|| self.default_agent_project_dir(cx));
+        if let Some(rc) = self.active_context.remote().cloned() {
+            if let Some(rt) = &self.remote_rt {
+                rt.launch_remote_agent(rc.peer_id, Some(agent_id.to_string()), dir, None);
+            }
+            cx.notify();
+            return;
+        }
         if let Some(ref d) = dir {
             remember_recent_project(d);
         }
@@ -4179,6 +4218,43 @@ impl Root {
     }
 
     fn default_agent_project_dir(&self, cx: &App) -> Option<String> {
+        if let Some(rc) = self.active_context.remote() {
+            if let Some(tab) = self.tabs.get(self.active).filter(|t| self.tab_in_active_context(t)) {
+                let v = tab.focused.read(cx);
+                if let Some(cwd) = v.shell_cwd().or_else(|| v.initial_cwd.clone()) {
+                    if !cwd.trim().is_empty() {
+                        return Some(cwd);
+                    }
+                }
+            }
+            if let Some(cwd) = rc
+                .history_sessions
+                .iter()
+                .map(|h| h.cwd.trim())
+                .find(|s| !s.is_empty())
+            {
+                return Some(cwd.to_string());
+            }
+            if let Some(home) = rc
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.home_dir.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(home.to_string());
+            }
+            if let Some(allowed) = rc
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.allowed_dirs.first())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(allowed.to_string());
+            }
+            return None;
+        }
         if let Some(tab) = self.tabs.get(self.active) {
             if let Some(cwd) = tab.focused.read(cx).shell_cwd() {
                 if dir_exists_cached(&cwd) {
@@ -4220,11 +4296,12 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.ensure_agent_hub_started(cx);
+        let is_remote = self.active_context.is_remote();
         let init_dir = dir_override
-            .filter(|d| !d.trim().is_empty() && Path::new(d).is_dir())
+            .filter(|d| !d.trim().is_empty() && (is_remote || Path::new(d).is_dir()))
             .or_else(|| self.default_agent_project_dir(cx))
             .unwrap_or_default();
-        let choices = available_agent_choices(true);
+        let choices = self.effective_agent_choices(true);
         let pinned_clis = config::get().agents.pinned_clis.clone();
         let (primary_init, _) = partition_agent_choices(&choices, &pinned_clis, &[]);
         let first_agent = primary_init
@@ -4233,7 +4310,11 @@ impl Root {
             .map(|(id, _, _)| vec![id.clone()])
             .unwrap_or_default();
 
-        let (is_git_repo, git_branch) = inspect_repo_git_state(&init_dir);
+        let (is_git_repo, git_branch) = if is_remote {
+            (false, None)
+        } else {
+            inspect_repo_git_state(&init_dir)
+        };
         let init_dir_cached = init_dir.trim().to_string();
 
         let repo_input = cx.new(|cx| {
@@ -4256,9 +4337,14 @@ impl Root {
                     InputEvent::PressEnter { .. } => this.submit_new_task(w, cx),
                     InputEvent::Change => {
                         let cur_dir = inp.read(cx).value().trim().to_string();
+                        let remote_mode = this.active_context.is_remote();
                         if let Some(d) = this.agent_hub.new_task.as_mut() {
                             if d.cached_repo_dir != cur_dir {
-                                let (is_git, branch) = inspect_repo_git_state(&cur_dir);
+                                let (is_git, branch) = if remote_mode {
+                                    (false, None)
+                                } else {
+                                    inspect_repo_git_state(&cur_dir)
+                                };
                                 d.cached_repo_dir = cur_dir;
                                 d.is_git_repo = is_git;
                                 d.git_branch = branch;
@@ -4324,6 +4410,30 @@ impl Root {
         let companion = dlg.companion_shell;
         let selected = dlg.selected_agents.clone();
         let choices = dlg.available_agents.clone();
+
+        if let Some(rc) = self.active_context.remote().cloned() {
+            if selected.is_empty() {
+                self.toast_kind(ToastKind::Error, t("ag.task_err_agent"), cx);
+                return;
+            }
+            let dir_opt = (!raw_dir.is_empty())
+                .then_some(raw_dir)
+                .or_else(|| self.default_agent_project_dir(cx));
+            let title_opt = (!raw_name.is_empty()).then_some(raw_name);
+            if let Some(rt) = &self.remote_rt {
+                for aid in &selected {
+                    rt.launch_remote_agent(
+                        rc.peer_id.clone(),
+                        Some(aid.clone()),
+                        dir_opt.clone(),
+                        title_opt.clone(),
+                    );
+                }
+            }
+            self.agent_hub.new_task = None;
+            cx.notify();
+            return;
+        }
 
         let dir_path = PathBuf::from(&raw_dir);
         if raw_dir.is_empty() || !dir_path.is_dir() {
@@ -4592,7 +4702,74 @@ impl Root {
         cx.notify();
     }
 
+    pub(crate) fn effective_agent_sessions(&self) -> Vec<SessionMeta> {
+        if let Some(rc) = self.active_context.remote() {
+            rc.history_as_session_metas()
+        } else {
+            self.agent_hub.sessions.clone()
+        }
+    }
+
+    fn effective_agent_choices(&self, force_refresh: bool) -> Vec<(String, String, String)> {
+        if let Some(rc) = self.active_context.remote() {
+            let ids = rc
+                .capabilities
+                .as_ref()
+                .map(|c| c.installed_agents.clone())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| vec!["claude".into(), "codex".into(), "gemini".into()]);
+            return ids
+                .into_iter()
+                .map(|id| {
+                    let name = agent::display_name(&id).to_string();
+                    let cmd = agent::default_cli_command(&id).to_string();
+                    (id, name, cmd)
+                })
+                .collect();
+        }
+        available_agent_choices(force_refresh)
+    }
+
     fn recent_project_dirs(&self) -> Vec<(String, String)> {
+        if let Some(rc) = self.active_context.remote() {
+            let mut out: Vec<(String, String)> = Vec::new();
+            let mut seen = HashSet::new();
+            let mut push = |name: String, raw: &str| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+                    return;
+                }
+                let n = if name.trim().is_empty() {
+                    trimmed
+                        .trim_end_matches(['/', '\\'])
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(trimmed)
+                        .to_string()
+                } else {
+                    name
+                };
+                out.push((n, trimmed.to_string()));
+            };
+            for h in &rc.history_sessions {
+                push(h.project.clone(), &h.cwd);
+            }
+            if let Some(home) = rc
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.home_dir.as_deref())
+            {
+                push(String::new(), home);
+            }
+            if let Some(dirs) = rc.capabilities.as_ref().map(|c| &c.allowed_dirs) {
+                for d in dirs {
+                    push(String::new(), d);
+                }
+            }
+            out.truncate(6);
+            return out;
+        }
         let mut out: Vec<(String, String)> = Vec::new();
         let mut seen = HashSet::new();
         let mut push = |p: &str| {
@@ -5227,15 +5404,11 @@ impl Root {
 
     #[allow(dead_code)]
     fn agent_filter_summary_from(&self, running: &[RunningRow]) -> (usize, Vec<(String, usize)>) {
+        let sessions = self.effective_agent_sessions();
         let mut counts: HashMap<String, usize> = HashMap::new();
-        let mut total = self.agent_hub.sessions.len();
-        let known_sids: HashSet<&str> = self
-            .agent_hub
-            .sessions
-            .iter()
-            .map(|m| m.id.as_str())
-            .collect();
-        for m in &self.agent_hub.sessions {
+        let mut total = sessions.len();
+        let known_sids: HashSet<&str> = sessions.iter().map(|m| m.id.as_str()).collect();
+        for m in &sessions {
             *counts.entry(m.agent.clone()).or_insert(0) += 1;
         }
         for row in running {
@@ -5841,11 +6014,12 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         const DEFAULT_PROJECT_VISIBLE: usize = 6;
-        if let Some(rc) = self.active_context.remote().cloned() {
-            return self.render_remote_agents_panel(rc, window, cx);
-        }
         self.ensure_agent_hub_started(cx);
         let th = cur();
+        let remote_ctx = self.active_context.remote().cloned();
+        let is_remote = remote_ctx.is_some();
+        let effective_sessions = self.effective_agent_sessions();
+        let has_sessions = !effective_sessions.is_empty();
 
         #[derive(Clone)]
         enum NavTarget {
@@ -5901,15 +6075,13 @@ impl Root {
                             return;
                         }
                         if let Some(meta) = this
-                            .agent_hub
-                            .sessions
-                            .iter()
+                            .effective_agent_sessions()
+                            .into_iter()
                             .find(|m| {
                                 !this.is_meta_archived(m)
                                     && (filter == "all" || m.agent == filter)
                                     && m.matches_query(&query)
                             })
-                            .cloned()
                         {
                             this.resume_history_session(&meta, false, w, cx);
                         }
@@ -6009,7 +6181,7 @@ impl Root {
             );
         }
 
-        let select_mode = self.agent_hub.select_mode;
+        let select_mode = !is_remote && self.agent_hub.select_mode;
         let search_inp_focus = search_inp.clone();
         let proj_header = div()
             .flex_shrink_0()
@@ -6040,15 +6212,33 @@ impl Root {
                     cx.notify();
                 })),
             )
-            .child(
-                ui::icon_button(
-                    "ag-pick-dir",
-                    IconName::FolderPlus,
-                    ui::IconBtn::Sm,
-                    t("ag.add_project"),
+            .when_some(remote_ctx.as_ref().map(|r| r.peer_id.clone()), |d, peer_id| {
+                d.child(
+                    ui::icon_button(
+                        "ag-remote-refresh",
+                        IconName::RefreshCw,
+                        ui::IconBtn::Sm,
+                        t("remote.refresh_data"),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(rt) = &this.remote_rt {
+                            rt.refresh_remote_context(peer_id.clone());
+                        }
+                        cx.notify();
+                    })),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.pick_project_directory(cx))),
-            )
+            })
+            .when(!is_remote, |d| {
+                d.child(
+                    ui::icon_button(
+                        "ag-pick-dir",
+                        IconName::FolderPlus,
+                        ui::IconBtn::Sm,
+                        t("ag.add_project"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_project_directory(cx))),
+                )
+            })
             .child(
                 ui::icon_button(
                     "ag-filter-btn",
@@ -6067,33 +6257,35 @@ impl Root {
                     cx.notify();
                 })),
             )
-            .child(
-                ui::icon_button(
-                    "ag-batch-toggle",
-                    IconName::ListChecks,
-                    ui::IconBtn::Sm,
-                    t("ag.batch_select_tip"),
+            .when(!is_remote, |d| {
+                d.child(
+                    ui::icon_button(
+                        "ag-batch-toggle",
+                        IconName::ListChecks,
+                        ui::IconBtn::Sm,
+                        t("ag.batch_select_tip"),
+                    )
+                    .when(select_mode, |d| {
+                        d.bg(crate::theme::selected_bg()).text_color(c(th.accent))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.agent_hub.select_mode {
+                            this.exit_agent_select_mode(cx);
+                        } else {
+                            this.enter_agent_select_mode(None, cx);
+                        }
+                    })),
                 )
-                .when(select_mode, |d| {
-                    d.bg(crate::theme::selected_bg()).text_color(c(th.accent))
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.agent_hub.select_mode {
-                        this.exit_agent_select_mode(cx);
-                    } else {
-                        this.enter_agent_select_mode(None, cx);
-                    }
-                })),
-            )
-            .child(
-                ui::icon_button(
-                    "ag-settings",
-                    IconName::Settings,
-                    ui::IconBtn::Sm,
-                    t("ag.settings"),
+                .child(
+                    ui::icon_button(
+                        "ag-settings",
+                        IconName::Settings,
+                        ui::IconBtn::Sm,
+                        t("ag.settings"),
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.open_settings(Cat::Agents, w, cx))),
                 )
-                .on_click(cx.listener(|this, _, w, cx| this.open_settings(Cat::Agents, w, cx))),
-            );
+            });
 
         // 3. Urgent policy approvals & background Blocked interaction banners (pinned above projects)
         let focused_pane_id = self
@@ -6177,6 +6369,82 @@ impl Root {
             }
         }
 
+        if let Some(ref rc) = remote_ctx {
+            for (i, ap) in rc.pending_approvals.iter().enumerate() {
+                let p_deny = rc.peer_id.clone();
+                let p_once = rc.peer_id.clone();
+                let aid = ap.approval_id;
+                approval_banner = approval_banner.child(
+                    div()
+                        .id(("ag-remote-ap", i))
+                        .mx(px(ui::SP_2))
+                        .mb(px(ui::SP_1))
+                        .p(px(ui::SP_2))
+                        .rounded(px(ui::R_MD))
+                        .bg(c(th.warning).opacity(0.10))
+                        .border_1()
+                        .border_color(c(th.warning).opacity(0.30))
+                        .flex()
+                        .flex_col()
+                        .gap(px(ui::SP_1))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(ui::SP_1))
+                                .child(icon(IconName::ShieldAlert, ui::IC_XS, c(th.warning)))
+                                .child(ui::tag(ap.principal.clone(), c(th.accent)))
+                                .child(ui::tag(ap.risk.clone(), c(th.warning))),
+                        )
+                        .child(
+                            div()
+                                .font_family(ui::mono_family())
+                                .text_size(px(ui::fs_caption()))
+                                .text_color(c(th.text))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(ap.command.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(ui::SP_1))
+                                .child(
+                                    ui::button_sm(("ag-rap-deny", i), t("remote.ap_deny"), 2)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(rt) = &this.remote_rt {
+                                                rt.resolve_remote_approval(
+                                                    p_deny.clone(),
+                                                    aid,
+                                                    shellax_p2p_proto::rpc::ApprovalDecisionWire::Deny {
+                                                        reason: "denied by remote operator".into(),
+                                                    },
+                                                );
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    ui::button_sm(("ag-rap-once", i), t("remote.ap_once"), 1)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(rt) = &this.remote_rt {
+                                                rt.resolve_remote_approval(
+                                                    p_once.clone(),
+                                                    aid,
+                                                    shellax_p2p_proto::rpc::ApprovalDecisionWire::Once,
+                                                );
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                );
+            }
+        }
+
         // 4. Build unified Projects → Conversations tree (live panes + collapsed history)
         let all_running = self.collect_running_agent_rows(cx);
         let running_active_count = all_running
@@ -6217,7 +6485,7 @@ impl Root {
         }
 
         let collapsed_hist =
-            crate::agent_history_dock::collapse_continuation_chains(&self.agent_hub.sessions);
+            crate::agent_history_dock::collapse_continuation_chains(&effective_sessions);
         let mut by_proj: HashMap<String, UnifiedProject> = HashMap::new();
 
         for cs in collapsed_hist {
@@ -6501,29 +6769,32 @@ impl Root {
             .flex_col()
             .pb(px(ui::SP_2));
 
-        if self.agent_hub.scanning && projects.is_empty() {
+        if self.agent_hub.scanning && !is_remote && projects.is_empty() {
             scroll_col = scroll_col.child(ui::skeleton_rows(6));
         } else if projects.is_empty() {
-            let empty_msg = if all_running.is_empty() && self.agent_hub.sessions.is_empty() {
+            let empty_msg = if all_running.is_empty() && !has_sessions {
                 t("ag.no_live_sessions")
             } else {
                 t("ag.empty_match")
             };
+            let mut empty_acts = vec![
+                ui::button_sm("ag-empty-new", t("ag.new_task"), 4)
+                    .on_click(cx.listener(|this, _, w, cx| this.open_new_task_dialog(w, cx)))
+                    .into_any_element(),
+            ];
+            if !is_remote {
+                empty_acts.push(
+                    ui::button_sm("ag-empty-dir", t("ag.add_project"), 0)
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_project_directory(cx)))
+                        .into_any_element(),
+                );
+            }
             scroll_col = scroll_col.child(
                 div().py(px(ui::SP_4)).child(ui::empty_state(
                     IconName::Folder,
                     empty_msg,
                     None,
-                    vec![
-                        ui::button_sm("ag-empty-new", t("ag.new_task"), 4)
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.open_new_task_dialog(w, cx)),
-                            )
-                            .into_any_element(),
-                        ui::button_sm("ag-empty-dir", t("ag.add_project"), 0)
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_project_directory(cx)))
-                            .into_any_element(),
-                    ],
+                    empty_acts,
                     true,
                 )),
             );
@@ -6928,7 +7199,7 @@ impl Root {
 
         // 5. Footer summary bar + clickable right-dock History Archive trigger
         let live_total = all_running.len();
-        let hist_total = self.agent_hub.sessions.len();
+        let hist_total = effective_sessions.len();
         let footer_text = if att_count > 0 || running_active_count > 0 {
             tf(
                 "ag.summary",
@@ -7078,524 +7349,6 @@ impl Root {
                 }
             }))
             .child(new_conv_bar)
-            .child(proj_header)
-            .when(search_visible, |d| {
-                d.child(
-                    ui::field_row()
-                        .pb(px(ui::SP_1 + 2.))
-                        .child(ui::search_field(&search_inp, false)),
-                )
-            })
-            .child(approval_banner)
-            .child(scroll_col)
-            .child(footer)
-            .into_any_element()
-    }
-
-    fn render_remote_agents_panel(
-        &mut self,
-        rc: crate::remote_ctx::RemoteSessionCtx,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let th = cur();
-        if self.agent_hub.search.is_none() {
-            let inp = cx.new(|cx| InputState::new(window, cx).placeholder(t("ag.search")));
-            self._subs.push(cx.subscribe_in(
-                &inp,
-                window,
-                |this, _, ev: &InputEvent, _w, cx| {
-                    if matches!(ev, InputEvent::Change) {
-                        this.agent_hub.selected_session_idx = 0;
-                        cx.notify();
-                    }
-                },
-            ));
-            self.agent_hub.search = Some(inp);
-        }
-        let search_inp = self.agent_hub.search.clone().unwrap();
-        let query = self.search_query_lower(cx);
-        let search_visible = self.agent_hub.search_open || !query.is_empty();
-        let peer_hex = rc.peer_id.clone();
-
-        let clis = rc
-            .capabilities
-            .as_ref()
-            .map(|c| c.installed_agents.clone())
-            .unwrap_or_default();
-
-        // 1. Top quick-launch bar for installed remote agent CLIs
-        let mut launch_row = div()
-            .flex_shrink_0()
-            .px(px(ui::SP_2))
-            .pt(px(ui::SP_2))
-            .pb(px(ui::SP_1 + 2.))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(ui::SP_1));
-        if clis.is_empty() {
-            let rc_term = rc.clone();
-            launch_row = launch_row.child(
-                ui::button_sm(
-                    "rag-open-term",
-                    t("remote.open_remote_terminal"),
-                    0,
-                )
-                .w_full()
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.new_tab(Spec::Ssh(rc_term.ssh_target()), w, cx);
-                })),
-            );
-        } else {
-            for (i, cli) in clis.iter().enumerate() {
-                let p_hex = rc.peer_id.clone();
-                let cli_c = cli.clone();
-                launch_row = launch_row.child(
-                    div()
-                        .id(("rag-launch-cli", i))
-                        .h(px(ui::H_DEFAULT))
-                        .px(px(ui::SP_2))
-                        .rounded(px(ui::R_MD))
-                        .bg(crate::theme::sub_bg())
-                        .border_1()
-                        .border_color(crate::theme::divider())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(crate::theme::hover_bg()))
-                        .tooltip(ui::tip(t("remote.quick_launch_agent")))
-                        .flex()
-                        .items_center()
-                        .gap(px(ui::SP_1))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(rt) = &this.remote_rt {
-                                rt.launch_remote_agent(
-                                    p_hex.clone(),
-                                    Some(cli_c.clone()),
-                                    None,
-                                );
-                            }
-                            cx.notify();
-                        }))
-                        .child(crate::file_icon::agent_color_icon(cli, ui::IC_SM))
-                        .child(
-                            div()
-                                .text_size(px(ui::fs_small()))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c(th.text))
-                                .child(format!("+ {cli}")),
-                        ),
-                );
-            }
-        }
-
-        // 2. Header row (Projects + Search + Refresh)
-        let search_inp_focus = search_inp.clone();
-        let peer_refresh = peer_hex.clone();
-        let proj_header = div()
-            .flex_shrink_0()
-            .h(px(ui::H_DEFAULT))
-            .px(px(ui::SP_2 + 2.))
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(ui::fs_small()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(th.overlay0))
-                    .child(format!("{} · {}", t("ag.projects"), rc.alias)),
-            )
-            .child(
-                ui::icon_button(
-                    "rag-toggle-search",
-                    IconName::Search,
-                    ui::IconBtn::Sm,
-                    t("ag.toggle_search"),
-                )
-                .when(search_visible, |d| {
-                    d.bg(crate::theme::selected_bg()).text_color(c(th.accent))
-                })
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    if this.agent_hub.search_open {
-                        this.agent_hub.search_open = false;
-                        search_inp_focus.update(cx, |inp, cx| inp.set_value("", w, cx));
-                    } else {
-                        this.agent_hub.search_open = true;
-                        search_inp_focus.update(cx, |inp, cx| inp.focus(w, cx));
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(
-                ui::icon_button(
-                    "rag-refresh",
-                    IconName::RefreshCw,
-                    ui::IconBtn::Sm,
-                    t("remote.refresh_data"),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(rt) = &this.remote_rt {
-                        rt.refresh_remote_context(peer_refresh.clone());
-                    }
-                    cx.notify();
-                })),
-            );
-
-        // 3. Pending remote approvals banner
-        let mut approval_banner = div().flex_shrink_0().flex().flex_col().gap(px(ui::SP_1));
-        for (i, ap) in rc.pending_approvals.iter().enumerate() {
-            let p_deny = rc.peer_id.clone();
-            let p_once = rc.peer_id.clone();
-            let aid = ap.approval_id;
-            approval_banner = approval_banner.child(
-                div()
-                    .id(("rag-ap", i))
-                    .mx(px(ui::SP_2))
-                    .p(px(ui::SP_2))
-                    .rounded(px(ui::R_MD))
-                    .bg(c(th.warning).opacity(0.10))
-                    .border_1()
-                    .border_color(c(th.warning).opacity(0.30))
-                    .flex()
-                    .flex_col()
-                    .gap(px(ui::SP_1))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(ui::SP_1))
-                            .child(icon(IconName::ShieldAlert, ui::IC_XS, c(th.warning)))
-                            .child(ui::tag(ap.principal.clone(), c(th.accent)))
-                            .child(ui::tag(ap.risk.clone(), c(th.warning))),
-                    )
-                    .child(
-                        div()
-                            .font_family(ui::mono_family())
-                            .text_size(px(ui::fs_caption()))
-                            .text_color(c(th.text))
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(ap.command.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(ui::SP_1))
-                            .child(
-                                ui::button_sm(("rag-ap-deny", i), t("remote.ap_deny"), 2).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        if let Some(rt) = &this.remote_rt {
-                                            rt.resolve_remote_approval(
-                                                p_deny.clone(),
-                                                aid,
-                                                shellax_p2p_proto::rpc::ApprovalDecisionWire::Deny {
-                                                    reason: "denied by remote operator".into(),
-                                                },
-                                            );
-                                        }
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                ui::button_sm(("rag-ap-once", i), t("remote.ap_once"), 1).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        if let Some(rt) = &this.remote_rt {
-                                            rt.resolve_remote_approval(
-                                                p_once.clone(),
-                                                aid,
-                                                shellax_p2p_proto::rpc::ApprovalDecisionWire::Once,
-                                            );
-                                        }
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    ),
-            );
-        }
-
-        // 4. Scroll body: Alive remote sessions + Project-grouped remote history
-        let mut scroll_col = div()
-            .id("rag-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .pb(px(ui::SP_2));
-
-        let alive_sessions: Vec<_> = rc
-            .running_agents
-            .iter()
-            .filter(|s| {
-                s.alive
-                    && (query.is_empty()
-                        || s.title.to_ascii_lowercase().contains(&query)
-                        || s.agent_kind
-                            .as_deref()
-                            .is_some_and(|k| k.to_ascii_lowercase().contains(&query))
-                        || s.cwd.to_ascii_lowercase().contains(&query))
-            })
-            .cloned()
-            .collect();
-
-        if !alive_sessions.is_empty() {
-            scroll_col = scroll_col.child(ui::section_header(
-                "rag-sec-live",
-                t("remote.active_sessions_section"),
-                Some(alive_sessions.len()),
-                None,
-            ));
-            for (i, sess) in alive_sessions.iter().enumerate() {
-                let rc_c = rc.clone();
-                let sid = sess.session_id.clone();
-                let is_selected = self
-                    .active_in_ws(cx)
-                    .then(|| {
-                        self.tabs.get(self.active).and_then(|t| {
-                            match &t.focused.read(cx).spec {
-                                Spec::Ssh(tg) => tg.p2p_session_id.clone(),
-                                _ => None,
-                            }
-                        })
-                    })
-                    .flatten()
-                    .as_deref()
-                    == Some(sid.as_str());
-                let kind_id = sess.agent_kind.clone().unwrap_or_else(|| "shell".into());
-                let sub = if !sess.cwd.trim().is_empty() {
-                    sess.cwd.clone()
-                } else {
-                    t("remote.sess_alive").to_string()
-                };
-                scroll_col = scroll_col.child(
-                    ui::list_row(("rag-live", i), 0, is_selected)
-                        .min_h(px(ui::row2_h()))
-                        .tooltip(ui::tip(format!("{}\n{sub}", sess.title)))
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            let existing = this
-                                .tabs
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, t)| this.tab_in_active_context(t))
-                                .find_map(|(ti, t)| {
-                                    t.layout
-                                        .leaves()
-                                        .into_iter()
-                                        .find(|p| {
-                                            matches!(
-                                                &p.read(cx).spec,
-                                                Spec::Ssh(tg)
-                                                    if tg.p2p_session_id.as_deref()
-                                                        == Some(sid.as_str())
-                                            )
-                                        })
-                                        .map(|p| (ti, p))
-                                });
-                            this.agent_session_open = true;
-                            if let Some((ti, p)) = existing {
-                                this.active = ti;
-                                this.tabs[ti].set_focused(p.clone());
-                                this.leave_settings();
-                                let fh = p.read(cx).focus.clone();
-                                w.focus(&fh, cx);
-                                cx.notify();
-                            } else {
-                                this.new_tab(
-                                    Spec::Ssh(rc_c.ssh_target_for_session(Some(sid.clone()))),
-                                    w,
-                                    cx,
-                                );
-                                if let Some(tab) = this.tabs.get(this.active) {
-                                    tab.focused.update(cx, |v, _| v.ws = Some(Tool::Agents));
-                                }
-                            }
-                        }))
-                        .child(if sess.agent_kind.is_some() {
-                            crate::file_icon::agent_color_icon(&kind_id, ui::IC_SM)
-                        } else {
-                            icon(IconName::SquareTerminal, ui::IC_SM, c(th.success))
-                                .into_any_element()
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .overflow_hidden()
-                                .child(
-                                    ui::row_title(sess.title.clone())
-                                        .when(is_selected, |d| d.font_weight(FontWeight::MEDIUM)),
-                                )
-                                .child(ui::row_meta(sub)),
-                        )
-                        .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(c(th.success))),
-                );
-            }
-        }
-
-        // Group remote history sessions by project name derived from cwd
-        let now_secs = agent_history::now_unix_secs();
-        let mut proj_map: HashMap<String, (String, i64, Vec<shellax_host::agent_rpc::RemoteHistoryEntry>)> =
-            HashMap::new();
-        for h in &rc.history_sessions {
-            if !query.is_empty()
-                && !h.title.to_ascii_lowercase().contains(&query)
-                && !h.agent_id.to_ascii_lowercase().contains(&query)
-                && !h.cwd.to_ascii_lowercase().contains(&query)
-            {
-                continue;
-            }
-            let pname = h
-                .cwd
-                .trim_end_matches(['/', '\\'])
-                .rsplit(['/', '\\'])
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(rc.alias.as_str())
-                .to_string();
-            let entry = proj_map
-                .entry(pname)
-                .or_insert_with(|| (h.cwd.clone(), h.updated_at_unix, Vec::new()));
-            if h.updated_at_unix > entry.1 {
-                entry.1 = h.updated_at_unix;
-            }
-            entry.2.push(h.clone());
-        }
-        let mut proj_list: Vec<(String, String, i64, Vec<shellax_host::agent_rpc::RemoteHistoryEntry>)> =
-            proj_map
-                .into_iter()
-                .map(|(name, (cwd, ts, mut items))| {
-                    items.sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
-                    (name, cwd, ts, items)
-                })
-                .collect();
-        proj_list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-
-        if alive_sessions.is_empty() && proj_list.is_empty() {
-            scroll_col = scroll_col.child(
-                div().py(px(ui::SP_4)).child(ui::empty_state(
-                    IconName::Bot,
-                    if rc.running_agents.is_empty() && rc.history_sessions.is_empty() {
-                        t("remote.no_running_agents").to_string()
-                    } else {
-                        t("ag.empty_match").to_string()
-                    },
-                    Some(t("remote.no_running_agents_hint").into()),
-                    vec![],
-                    true,
-                )),
-            );
-        } else {
-            for (p_idx, (pname, pcwd, _, items)) in proj_list.into_iter().enumerate() {
-                scroll_col = scroll_col.child(
-                    ui::section_header(
-                        SharedString::from(format!("rag-proj-{p_idx}")),
-                        pname,
-                        Some(items.len()),
-                        None,
-                    )
-                    .tooltip(ui::tip(pcwd))
-                    .mt(px(ui::SP_2)),
-                );
-                for (i_idx, item) in items.into_iter().take(8).enumerate() {
-                    let p_hex = rc.peer_id.clone();
-                    let aid = item.agent_id.clone();
-                    let sid = item.session_id.clone();
-                    let cwd = (!item.cwd.is_empty()).then_some(item.cwd.clone());
-                    let age = agent_history::relative_time_short(item.updated_at_unix, now_secs);
-                    let title = if item.title.trim().is_empty() {
-                        agent::display_name(&item.agent_id).to_string()
-                    } else {
-                        item.title.clone()
-                    };
-                    let tip_txt = if item.cwd.is_empty() {
-                        title.clone()
-                    } else {
-                        format!("{title}\n{}", item.cwd)
-                    };
-                    scroll_col = scroll_col.child(
-                        ui::list_row(("rag-hist", p_idx * 100 + i_idx), 0, false)
-                            .min_h(px(ui::row_h()))
-                            .tooltip(ui::tip(tip_txt))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(rt) = &this.remote_rt {
-                                    rt.resume_remote_session(
-                                        p_hex.clone(),
-                                        aid.clone(),
-                                        sid.clone(),
-                                        cwd.clone(),
-                                    );
-                                }
-                                cx.notify();
-                            }))
-                            .child(crate::file_icon::agent_color_icon(&item.agent_id, ui::IC_SM))
-                            .child(ui::row_title(title).flex_1())
-                            .child(ui::row_meta(age).flex_shrink_0()),
-                    );
-                }
-            }
-        }
-
-        // 5. Footer: remote status + history dock toggle
-        let hist_on = self.dock_agent_hist;
-        let footer = div()
-            .flex_shrink_0()
-            .h(px(ui::H_LARGE))
-            .px(px(ui::SP_2 + 2.))
-            .border_t_1()
-            .border_color(crate::theme::divider())
-            .flex()
-            .items_center()
-            .gap(px(ui::SP_2))
-            .child(div().size(px(6.)).rounded_full().bg(c(if rc.path_kind == "direct" {
-                th.success
-            } else {
-                th.warning
-            })))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .text_size(px(ui::fs_caption()))
-                    .text_color(c(th.subtext))
-                    .child(format!(
-                        "{} · {} live · {} hist",
-                        rc.alias,
-                        rc.running_agents.iter().filter(|s| s.alive).count(),
-                        rc.history_sessions.len()
-                    )),
-            )
-            .child(
-                ui::icon_button(
-                    "rag-toggle-hist-dock",
-                    IconName::Clock,
-                    ui::IconBtn::Sm,
-                    t("ag.history_dock_title"),
-                )
-                .when(hist_on, |d| {
-                    d.bg(crate::theme::selected_bg()).text_color(c(th.accent))
-                })
-                .on_click(cx.listener(|this, _, w, cx| this.toggle_agent_history_dock(w, cx))),
-            );
-
-        div()
-            .id("remote-agents-left-panel")
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(launch_row)
             .child(proj_header)
             .when(search_visible, |d| {
                 d.child(
@@ -8516,13 +8269,14 @@ fn render_running_row_el(
     pub(crate) fn agents_ws_empty(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_agent_hub_started(cx);
         let th = cur();
+        let is_remote = self.active_context.is_remote();
         let target_dir = self.default_agent_project_dir(cx);
         let target_short = target_dir
             .as_deref()
             .map(abbreviate_home)
             .unwrap_or_else(|| "~".into());
 
-        let choices = available_agent_choices(false);
+        let choices = self.effective_agent_choices(false);
         let pinned_clis = config::get().agents.pinned_clis.clone();
         let (primary_choices, _) = partition_agent_choices(&choices, &pinned_clis, &[]);
         let mut launch_btns = div().flex().flex_wrap().items_center().gap(px(ui::SP_2));
@@ -8576,30 +8330,30 @@ fn render_running_row_el(
                             .text_color(c(th.subtext))
                             .child(target_short),
                     )
-                    .child(
-                        ui::button_sm("ag-empty-browse", t("ag.browse_dir"), 0)
-                            .gap(px(ui::SP_1))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pick_project_directory(cx);
-                            })),
-                    ),
+                    .when(!is_remote, |d| {
+                        d.child(
+                            ui::button_sm("ag-empty-browse", t("ag.browse_dir"), 0)
+                                .gap(px(ui::SP_1))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pick_project_directory(cx);
+                                })),
+                        )
+                    }),
             )
             .child(launch_btns);
 
         let now_secs = agent_history::now_unix_secs();
         let query = self.search_query_lower(cx);
         let filter = self.agent_hub.filter.as_str();
-        let recents: Vec<SessionMeta> = self
-            .agent_hub
-            .sessions
-            .iter()
+        let sessions = self.effective_agent_sessions();
+        let recents: Vec<SessionMeta> = sessions
+            .into_iter()
             .filter(|m| {
                 (filter == "all" || m.agent == filter)
                     && m.matches_query(&query)
-                    && !self.is_meta_archived(m)
+                    && (is_remote || !self.is_meta_archived(m))
             })
             .take(6)
-            .cloned()
             .collect();
         let has_recents = !recents.is_empty();
         let mut recent_col = div().flex().flex_col().gap(px(ui::SP_1)).w_full();
@@ -8652,23 +8406,25 @@ fn render_running_row_el(
                             .child(ui::row_title(meta.display_title().to_string()))
                             .child(ui::row_meta(sub)),
                     )
-                    .child(
-                        ui::row_actions(gid).child(
-                            ui::icon_button(
-                                ("ag-empty-wt", i),
-                                IconName::FolderGit,
-                                ui::IconBtn::Sm,
-                                t("ag.resume_worktree"),
-                            )
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                cx.stop_propagation();
-                                this.resume_history_session(&m_wt, true, w, cx);
-                            })),
-                        ),
-                    ),
+                    .when(!is_remote, |d| {
+                        d.child(
+                            ui::row_actions(gid).child(
+                                ui::icon_button(
+                                    ("ag-empty-wt", i),
+                                    IconName::FolderGit,
+                                    ui::IconBtn::Sm,
+                                    t("ag.resume_worktree"),
+                                )
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.resume_history_session(&m_wt, true, w, cx);
+                                })),
+                            ),
+                        )
+                    }),
             );
         }
 
@@ -10908,10 +10664,11 @@ fn render_running_row_el(
         pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let is_remote = self.active_context.is_remote();
         let mut menu = ui::popover().w(px(230.)).p(px(ui::SP_1)).flex().flex_col();
         match target {
             AgentMenuTarget::History(meta) => {
-                let is_archived = self.is_meta_archived(&meta);
+                let is_archived = !is_remote && self.is_meta_archived(&meta);
                 let (m1, m2, m3, m4, m5, m6, m7, m8, m9) = (
                     meta.clone(),
                     meta.clone(),
@@ -10931,53 +10688,55 @@ fn render_running_row_el(
                                 this.resume_history_session(&m1, false, w, cx);
                             })),
                     )
-                    .child(
-                        ui::menu_item(
-                            "ag-m-wt",
-                            Some(IconName::FolderGit),
-                            t("ag.resume_worktree"),
-                            true,
-                            false,
+                    .when(!is_remote, |d| {
+                        d.child(
+                            ui::menu_item(
+                                "ag-m-wt",
+                                Some(IconName::FolderGit),
+                                t("ag.resume_worktree"),
+                                true,
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.agent_hub.menu = None;
+                                this.resume_history_session(&m2, true, w, cx);
+                            })),
                         )
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.agent_hub.menu = None;
-                            this.resume_history_session(&m2, true, w, cx);
-                        })),
-                    )
-                    .child(
-                        ui::menu_item(
-                            "ag-m-ctx",
-                            Some(IconName::Gauge),
-                            t("ag.ctx_view"),
-                            true,
-                            false,
+                        .child(
+                            ui::menu_item(
+                                "ag-m-ctx",
+                                Some(IconName::Gauge),
+                                t("ag.ctx_view"),
+                                true,
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                                this.agent_hub.menu = None;
+                                this.open_context_popover_for_meta(&m7, ev.position(), cx);
+                            })),
                         )
-                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
-                            this.agent_hub.menu = None;
-                            this.open_context_popover_for_meta(&m7, ev.position(), cx);
-                        })),
-                    )
-                    .child(
-                        ui::menu_item(
-                            "ag-m-arch",
-                            Some(if is_archived {
-                                IconName::RotateCcw
-                            } else {
-                                IconName::Archive
-                            }),
-                            if is_archived {
-                                t("ag.unarchive")
-                            } else {
-                                t("ag.archive")
-                            },
-                            true,
-                            false,
+                        .child(
+                            ui::menu_item(
+                                "ag-m-arch",
+                                Some(if is_archived {
+                                    IconName::RotateCcw
+                                } else {
+                                    IconName::Archive
+                                }),
+                                if is_archived {
+                                    t("ag.unarchive")
+                                } else {
+                                    t("ag.archive")
+                                },
+                                true,
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.agent_hub.menu = None;
+                                this.toggle_archive_session(&m6, cx);
+                            })),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.agent_hub.menu = None;
-                            this.toggle_archive_session(&m6, cx);
-                        })),
-                    )
+                    })
                     .child(ui::menu_sep())
                     .child(
                         ui::menu_item("ag-m-cid", Some(IconName::Copy), t("ag.copy_id"), true, false)
@@ -10998,8 +10757,13 @@ fn render_running_row_el(
                             )
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.agent_hub.menu = None;
+                                let spec = this
+                                    .active_context
+                                    .remote()
+                                    .map(|rc| Spec::Ssh(rc.ssh_target()))
+                                    .unwrap_or(Spec::Local);
                                 let pane = this.open_pane_with(
-                                    Spec::Local,
+                                    spec,
                                     PaneInit {
                                         cwd: m4.cwd.clone(),
                                         ..Default::default()
@@ -11007,6 +10771,18 @@ fn render_running_row_el(
                                     w,
                                     cx,
                                 );
+                                if this.active_context.is_remote() {
+                                    if let Some(dir) = m4.cwd.as_deref() {
+                                        let sh = this
+                                            .active_context
+                                            .remote()
+                                            .and_then(|rc| rc.capabilities.as_ref())
+                                            .and_then(|c| c.default_shell.as_deref());
+                                        if let Some(cmd) = crate::sidebar::cd_command(dir, sh) {
+                                            pane.update(cx, |v, cx| v.queue_cd(cmd, cx));
+                                        }
+                                    }
+                                }
                                 this.tool = Tool::Hosts;
                                 let fh = pane.read(cx).focus.clone();
                                 this.tabs.push(Tab {
@@ -11023,51 +10799,53 @@ fn render_running_row_el(
                             })),
                         )
                     })
-                    .child(
-                        ui::menu_item(
-                            "ag-m-rev",
-                            Some(IconName::FolderOpen),
-                            t("ag.reveal_file"),
-                            true,
-                            false,
+                    .when(!is_remote, |d| {
+                        d.child(
+                            ui::menu_item(
+                                "ag-m-rev",
+                                Some(IconName::FolderOpen),
+                                t("ag.reveal_file"),
+                                true,
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.agent_hub.menu = None;
+                                reveal_in_file_manager(&m5.path);
+                                cx.notify();
+                            })),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.agent_hub.menu = None;
-                            reveal_in_file_manager(&m5.path);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        ui::menu_item(
-                            "ag-m-batch",
-                            Some(IconName::ListChecks),
-                            t("ag.batch_select"),
-                            true,
-                            false,
+                        .child(
+                            ui::menu_item(
+                                "ag-m-batch",
+                                Some(IconName::ListChecks),
+                                t("ag.batch_select"),
+                                true,
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.enter_agent_select_mode(
+                                    Some(archive_key(&m8.agent, &m8.id)),
+                                    cx,
+                                );
+                            })),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.enter_agent_select_mode(
-                                Some(archive_key(&m8.agent, &m8.id)),
-                                cx,
-                            );
-                        })),
-                    )
-                    .child(ui::menu_sep())
-                    .child(
-                        ui::menu_item(
-                            "ag-m-del",
-                            Some(IconName::Trash),
-                            t("ag.delete_session"),
-                            true,
-                            true,
+                        .child(ui::menu_sep())
+                        .child(
+                            ui::menu_item(
+                                "ag-m-del",
+                                Some(IconName::Trash),
+                                t("ag.delete_session"),
+                                true,
+                                true,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_delete_sessions_dialog(
+                                    vec![archive_key(&m9.agent, &m9.id)],
+                                    cx,
+                                );
+                            })),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_delete_sessions_dialog(
-                                vec![archive_key(&m9.agent, &m9.id)],
-                                cx,
-                            );
-                        })),
-                    );
+                    });
             }
             AgentMenuTarget::Running {
                 pane,
@@ -11194,8 +10972,13 @@ fn render_running_row_el(
                             )
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.agent_hub.menu = None;
+                                let spec = this
+                                    .active_context
+                                    .remote()
+                                    .map(|rc| Spec::Ssh(rc.ssh_target()))
+                                    .unwrap_or(Spec::Local);
                                 let pane = this.open_pane_with(
-                                    Spec::Local,
+                                    spec,
                                     PaneInit {
                                         cwd: Some(dir_term.clone()),
                                         ..Default::default()
@@ -11203,6 +10986,21 @@ fn render_running_row_el(
                                     w,
                                     cx,
                                 );
+                                if let Some(sh) = this
+                                    .active_context
+                                    .remote()
+                                    .and_then(|rc| rc.capabilities.as_ref())
+                                    .and_then(|c| c.default_shell.as_deref())
+                                {
+                                    if let Some(cmd) = crate::sidebar::cd_command(&dir_term, Some(sh))
+                                    {
+                                        pane.update(cx, |v, cx| v.queue_cd(cmd, cx));
+                                    }
+                                } else if this.active_context.is_remote() {
+                                    if let Some(cmd) = crate::sidebar::cd_command(&dir_term, None) {
+                                        pane.update(cx, |v, cx| v.queue_cd(cmd, cx));
+                                    }
+                                }
                                 this.tool = Tool::Hosts;
                                 let fh = pane.read(cx).focus.clone();
                                 this.tabs.push(Tab {
@@ -11218,20 +11016,22 @@ fn render_running_row_el(
                                 cx.notify();
                             })),
                         )
-                        .child(
-                            ui::menu_item(
-                                "ag-mp-rev",
-                                Some(IconName::FolderOpen),
-                                t("ag.reveal_file"),
-                                true,
-                                false,
+                        .when(!is_remote, |d| {
+                            d.child(
+                                ui::menu_item(
+                                    "ag-mp-rev",
+                                    Some(IconName::FolderOpen),
+                                    t("ag.reveal_file"),
+                                    true,
+                                    false,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.agent_hub.menu = None;
+                                    reveal_in_file_manager(Path::new(&dir_rev));
+                                    cx.notify();
+                                })),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.agent_hub.menu = None;
-                                reveal_in_file_manager(Path::new(&dir_rev));
-                                cx.notify();
-                            })),
-                        )
+                        })
                     })
                     .child(ui::menu_sep())
                     .child(
@@ -11315,6 +11115,7 @@ fn render_running_row_el(
 
     fn render_new_task_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let th = cur();
+        let is_remote = self.active_context.is_remote();
         let cur_repo_val = self
             .agent_hub
             .new_task
@@ -11327,7 +11128,11 @@ fn render_running_row_el(
             .to_string();
         if let Some(d) = self.agent_hub.new_task.as_mut() {
             if d.cached_repo_dir != cur_repo_val {
-                let (is_git, branch) = inspect_repo_git_state(&cur_repo_val);
+                let (is_git, branch) = if is_remote {
+                    (false, None)
+                } else {
+                    inspect_repo_git_state(&cur_repo_val)
+                };
                 d.cached_repo_dir = cur_repo_val.clone();
                 d.is_git_repo = is_git;
                 d.git_branch = branch;

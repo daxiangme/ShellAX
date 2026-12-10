@@ -47,6 +47,7 @@ pub struct RemoteHubState {
     pub connecting_peer_id: Option<String>,
     pub last_error: Option<String>,
     pub context_menu_open: bool,
+    pub collapsed_groups: std::collections::HashSet<String>,
 
     pub deploy_tab_compose: bool,
     pub deploy_guide_expanded: bool,
@@ -140,6 +141,7 @@ impl RemoteHubState {
             connecting_peer_id: None,
             last_error: None,
             context_menu_open: false,
+            collapsed_groups: std::collections::HashSet::new(),
             deploy_tab_compose: false,
             deploy_guide_expanded: false,
             copied_seq: 0,

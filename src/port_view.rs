@@ -27,7 +27,6 @@ pub struct PortView {
     rt: tokio::runtime::Handle,
     prompts: ssh::Prompts,
     pub target: Option<SshTarget>,
-    pub context_peer: Option<String>,
     pub items: Vec<Arc<Running>>,
     pub host_filter: Option<String>,
     kind: Kind,
@@ -71,7 +70,6 @@ impl PortView {
             rt,
             prompts,
             target: default_tg,
-            context_peer: None,
             items,
             host_filter: None,
             kind: Kind::L,
@@ -84,52 +82,7 @@ impl PortView {
         }
     }
 
-    pub fn set_context_target(
-        &mut self,
-        peer_id: Option<String>,
-        remote_target: Option<SshTarget>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.context_peer == peer_id
-            && (peer_id.is_none() || self.target.as_ref().map(|t| t.label()) == remote_target.as_ref().map(|t| t.label()))
-        {
-            return;
-        }
-        self.context_peer = peer_id;
-        self.host_menu_open = false;
-        self.host_filter = None;
-        if let Some(tg) = remote_target {
-            self.target = Some(tg);
-        } else {
-            self.target = crate::config::resolved_hosts()
-                .first()
-                .map(|(_, tg)| tg.clone());
-        }
-        cx.notify();
-    }
-
-    pub fn rule_matches_context(&self, r: &Running) -> bool {
-        if self.context_peer.is_some() {
-            self.target
-                .as_ref()
-                .is_some_and(|tg| r.spec.host == tg.label())
-        } else {
-            !r.spec.host.starts_with("p2p://")
-        }
-    }
-
-    pub fn context_items(&self) -> Vec<Arc<Running>> {
-        self.items
-            .iter()
-            .filter(|r| self.rule_matches_context(r))
-            .cloned()
-            .collect()
-    }
-
     pub fn ensure_default_target(&mut self) {
-        if self.context_peer.is_some() {
-            return;
-        }
         if self.target.is_none() {
             self.target = crate::config::resolved_hosts()
                 .first()
@@ -142,9 +95,6 @@ impl PortView {
             if tg.label() == host_or_label || tg.host == host_or_label {
                 return Some(tg.clone());
             }
-        }
-        if self.context_peer.is_some() {
-            return None;
         }
         let hosts = crate::config::resolved_hosts();
         if let Some((he, tg)) = hosts
@@ -171,10 +121,7 @@ impl PortView {
     }
 
     pub fn active_count(&self) -> usize {
-        self.items
-            .iter()
-            .filter(|r| self.rule_matches_context(r) && r.is_on())
-            .count()
+        self.items.iter().filter(|r| r.is_on()).count()
     }
 
     pub fn tab_title(&self) -> String {
@@ -187,10 +134,9 @@ impl PortView {
     }
 
     pub fn crumbs(&self) -> String {
-        let total = self.items.iter().filter(|r| self.rule_matches_context(r)).count();
         tf(
             "ux.pf_active_summary",
-            &[("on", &self.active_count()), ("total", &total)],
+            &[("on", &self.active_count()), ("total", &self.items.len())],
         )
     }
 
@@ -210,12 +156,7 @@ impl PortView {
     }
 
     pub fn stop_all(&mut self, cx: &mut Context<Self>) {
-        let running: Vec<_> = self
-            .items
-            .iter()
-            .filter(|r| self.rule_matches_context(r) && r.is_on())
-            .cloned()
-            .collect();
+        let running: Vec<_> = self.items.iter().filter(|r| r.is_on()).cloned().collect();
         for r in running {
             self.stop(r, cx);
         }
@@ -375,25 +316,17 @@ impl Render for PortView {
     fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_default_target();
         let th = cur();
-        let resolved = if self.context_peer.is_some() {
-            Vec::new()
-        } else {
-            crate::config::resolved_hosts().to_vec()
-        };
+        let resolved = crate::config::resolved_hosts();
         let cur_host_display = if let Some(tg) = &self.target {
-            if self.context_peer.is_some() {
-                tg.host.clone()
-            } else {
-                let lbl = tg.label();
-                if let Some((he, _)) = resolved.iter().find(|(_, t)| t.label() == lbl) {
-                    if he.name != lbl {
-                        format!("{} ({lbl})", he.name)
-                    } else {
-                        lbl
-                    }
+            let lbl = tg.label();
+            if let Some((he, _)) = resolved.iter().find(|(_, t)| t.label() == lbl) {
+                if he.name != lbl {
+                    format!("{} ({lbl})", he.name)
                 } else {
                     lbl
                 }
+            } else {
+                lbl
             }
         } else {
             t("pf.need_ssh").to_string()
@@ -413,13 +346,11 @@ impl Render for PortView {
                         "pf-host-btn",
                         cur_host_display,
                         self.host_menu_open,
-                        self.target.is_none() || self.context_peer.is_some(),
+                        self.target.is_none(),
                     )
                     .on_click(cx.listener(|v, _, _, cx| {
-                        if v.context_peer.is_none() {
-                            v.host_menu_open = !v.host_menu_open;
-                            cx.notify();
-                        }
+                        v.host_menu_open = !v.host_menu_open;
+                        cx.notify();
                     })),
                 ),
         );
@@ -651,18 +582,14 @@ impl Render for PortView {
             .child(preset_row)
             .child(inputs);
 
-        // Distinct hosts across saved rules in this context for quick host filtering
+        // Distinct hosts across saved rules for quick host filtering
         let mut distinct_hosts: Vec<String> = Vec::new();
         for r in &self.items {
-            if !self.rule_matches_context(r) {
-                continue;
-            }
             if !distinct_hosts.iter().any(|h| h == &r.spec.host) {
                 distinct_hosts.push(r.spec.host.clone());
             }
         }
-        let show_host_chips =
-            self.context_peer.is_none() && (distinct_hosts.len() >= 2 || self.host_filter.is_some());
+        let show_host_chips = distinct_hosts.len() >= 2 || self.host_filter.is_some();
         let mut filter_bar = div().mx_4().mb_2().flex().flex_wrap().items_center().gap(px(6.));
         if show_host_chips {
             let all_on = self.host_filter.is_none();
@@ -693,11 +620,9 @@ impl Render for PortView {
             .cloned()
             .enumerate()
             .filter(|(_, r)| {
-                self.rule_matches_context(r)
-                    && self
-                        .host_filter
-                        .as_deref()
-                        .is_none_or(|hf| r.spec.host == hf)
+                self.host_filter
+                    .as_deref()
+                    .is_none_or(|hf| r.spec.host == hf)
             })
             .collect();
 

@@ -42,7 +42,7 @@ use ssh_term_proto::i18n::{t, tf};
 use ssh_term_proto::ssh::{P2pDialFuture, P2pTarget, SshTarget, P2P_DIALER, SECRETS};
 
 use crate::activity::Tool;
-use crate::theme::{c, cur, hover_bg, selected_bg};
+use crate::theme::{c, cur, hover_bg};
 use crate::ui::{self, icon, IconName};
 use crate::Root;
 
@@ -82,14 +82,99 @@ impl RemoteSessionCtx {
         }
     }
 
-    pub fn ssh_target(&self) -> SshTarget {
-        self.ssh_target_for_session(None)
+    /// Converts remote conversation entries (plus live un-indexed remote agents) into native
+    /// `SessionMeta` records so `agents_panel` / `agent_history_dock` render identically to local.
+    pub fn history_as_session_metas(&self) -> Vec<ssh_term_proto::agent_history::SessionMeta> {
+        let proj_from_cwd = |p: &str| -> String {
+            std::path::Path::new(p)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(p)
+                .to_string()
+        };
+        let mut out: Vec<ssh_term_proto::agent_history::SessionMeta> = self
+            .history_sessions
+            .iter()
+            .map(|e| {
+                let cwd = (!e.cwd.trim().is_empty()).then(|| e.cwd.clone());
+                let project = if !e.project.trim().is_empty() {
+                    e.project.clone()
+                } else {
+                    cwd.as_deref().map(proj_from_cwd).unwrap_or_else(|| "~".into())
+                };
+                let title = (!e.title.trim().is_empty()).then(|| e.title.clone());
+                ssh_term_proto::agent_history::SessionMeta {
+                    agent: e.agent_id.clone(),
+                    id: e.session_id.clone(),
+                    path: PathBuf::from(&e.cwd),
+                    cwd,
+                    project,
+                    branch: e.branch.clone(),
+                    title: title.clone(),
+                    first_prompt: title,
+                    last_prompt: None,
+                    started: if e.started_at_unix > 0 {
+                        e.started_at_unix
+                    } else {
+                        e.updated_at_unix
+                    },
+                    updated: e.updated_at_unix,
+                    messages: e.messages.max(1),
+                    ctx_used: None,
+                    ctx_window: None,
+                    ctx_reset: false,
+                    continued_in: None,
+                    model: e.model.clone(),
+                    last_speed_tps_x10: None,
+                    last_output_tokens: None,
+                    last_turn_ms: None,
+                    quota: None,
+                }
+            })
+            .collect();
+        for live in &self.running_agents {
+            if !live.alive {
+                continue;
+            }
+            let Some(ref agent_kind) = live.agent_kind else {
+                continue;
+            };
+            if out.iter().any(|m| m.id == live.session_id) {
+                continue;
+            }
+            let cwd = (!live.cwd.trim().is_empty()).then(|| live.cwd.clone());
+            let project = cwd.as_deref().map(proj_from_cwd).unwrap_or_else(|| "~".into());
+            let title = (!live.title.trim().is_empty()).then(|| live.title.clone());
+            out.push(ssh_term_proto::agent_history::SessionMeta {
+                agent: agent_kind.clone(),
+                id: live.session_id.clone(),
+                path: PathBuf::from(&live.cwd),
+                cwd,
+                project,
+                branch: None,
+                title: title.clone(),
+                first_prompt: title,
+                last_prompt: None,
+                started: live.created_at_unix,
+                updated: live.created_at_unix,
+                messages: 1,
+                ctx_used: None,
+                ctx_window: None,
+                ctx_reset: false,
+                continued_in: None,
+                model: None,
+                last_speed_tps_x10: None,
+                last_output_tokens: None,
+                last_turn_ms: None,
+                quota: None,
+            });
+        }
+        out
     }
 
-    pub fn ssh_target_for_shell(&self, shell: Option<String>) -> SshTarget {
-        let mut t = self.ssh_target();
-        t.shell = shell;
-        t
+    pub fn ssh_target(&self) -> SshTarget {
+        self.ssh_target_for_session(None)
     }
 
     pub fn ssh_target_for_session(&self, p2p_session_id: Option<String>) -> SshTarget {
@@ -170,6 +255,10 @@ pub enum RemoteUiEvent {
     RemoteAgentLaunched {
         peer_id: String,
         session: SessionMeta,
+        orig_session_id: Option<String>,
+        title: Option<String>,
+        cwd: Option<String>,
+        branch: Option<String>,
     },
     ApprovalResolved {
         peer_id: String,
@@ -201,7 +290,7 @@ impl HostWorkbenchProvider for ShellaxWorkbenchProvider {
         let all = ssh_term_proto::agent_history::scan_all(&cache_path, &providers);
         let list = all
             .into_iter()
-            .take(40)
+            .take(150)
             .map(|m| RemoteHistoryEntry {
                 agent_id: m.agent,
                 session_id: m.id,
@@ -212,6 +301,10 @@ impl HostWorkbenchProvider for ShellaxWorkbenchProvider {
                 cwd: m.cwd.unwrap_or_default(),
                 model: m.model,
                 updated_at_unix: m.updated,
+                project: m.project,
+                branch: m.branch,
+                messages: m.messages,
+                started_at_unix: m.started,
             })
             .collect();
         Ok(list)
@@ -844,6 +937,7 @@ impl RemoteRuntime {
         peer_hex: String,
         agent_id: Option<String>,
         cwd: Option<String>,
+        title: Option<String>,
     ) {
         let me = self.clone();
         self.rt.spawn(async move {
@@ -862,8 +956,8 @@ impl RemoteRuntime {
                     agent_id,
                     program: None,
                     args: Vec::new(),
-                    cwd,
-                    title: None,
+                    cwd: cwd.clone(),
+                    title: title.clone(),
                     cols: Some(120),
                     rows: Some(36),
                 })
@@ -873,6 +967,10 @@ impl RemoteRuntime {
                     let _ = me.event_tx.try_send(RemoteUiEvent::RemoteAgentLaunched {
                         peer_id: peer_hex,
                         session,
+                        orig_session_id: None,
+                        title,
+                        cwd,
+                        branch: None,
                     });
                 }
                 Err(e) => {
@@ -890,6 +988,8 @@ impl RemoteRuntime {
         agent_id: String,
         session_id: String,
         cwd: Option<String>,
+        title: Option<String>,
+        branch: Option<String>,
     ) {
         let me = self.clone();
         self.rt.spawn(async move {
@@ -906,9 +1006,9 @@ impl RemoteRuntime {
             match client
                 .resume_agent(ResumeAgentParams {
                     agent_id,
-                    session_id,
-                    cwd,
-                    title: None,
+                    session_id: session_id.clone(),
+                    cwd: cwd.clone(),
+                    title: title.clone(),
                     cols: Some(120),
                     rows: Some(36),
                 })
@@ -918,6 +1018,10 @@ impl RemoteRuntime {
                     let _ = me.event_tx.try_send(RemoteUiEvent::RemoteAgentLaunched {
                         peer_id: peer_hex,
                         session,
+                        orig_session_id: Some(session_id),
+                        title,
+                        cwd,
+                        branch,
                     });
                 }
                 Err(e) => {
@@ -1211,28 +1315,29 @@ impl Root {
                     }
                 }
             }
-            RemoteUiEvent::RemoteAgentLaunched { peer_id, session } => {
-                if let TargetContext::Remote(cur_ctx) = &mut self.active_context {
+            RemoteUiEvent::RemoteAgentLaunched {
+                peer_id,
+                session,
+                orig_session_id,
+                title,
+                cwd,
+                branch,
+            } => {
+                if let Some(cur_ctx) = self.active_context.remote().cloned() {
                     if cur_ctx.peer_id == peer_id {
-                        cur_ctx.running_agents.insert(0, session.clone());
-                        let tg = cur_ctx.ssh_target_for_session(Some(session.session_id.clone()));
-                        let is_agent = session.agent_kind.is_some();
-                        if is_agent {
-                            self.tool = Tool::Agents;
-                            self.agent_session_open = true;
-                            if !self.sidebar_visible {
-                                self.toggle_sidebar(cx);
-                            }
-                            self.leave_settings();
-                        } else {
-                            self.select_tool(Tool::Hosts, window, cx);
+                        if let TargetContext::Remote(ctx_mut) = &mut self.active_context {
+                            ctx_mut.running_agents.insert(0, session.clone());
                         }
-                        self.new_tab(crate::Spec::Ssh(tg), window, cx);
-                        if is_agent {
-                            if let Some(tab) = self.tabs.get(self.active) {
-                                tab.focused.update(cx, |v, _| v.ws = Some(Tool::Agents));
-                            }
-                        }
+                        self.open_remote_agent_session_tab(
+                            &cur_ctx,
+                            &session,
+                            orig_session_id,
+                            title,
+                            cwd,
+                            branch,
+                            window,
+                            cx,
+                        );
                     }
                 }
             }
@@ -1259,6 +1364,92 @@ impl Root {
                 self.toast(msg, cx);
             }
         }
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_remote_agent_session_tab(
+        &mut self,
+        cur_ctx: &RemoteSessionCtx,
+        session: &SessionMeta,
+        orig_session_id: Option<String>,
+        title: Option<String>,
+        cwd: Option<String>,
+        branch: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tg = cur_ctx.ssh_target_for_session(Some(session.session_id.clone()));
+        let effective_cwd = cwd
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!session.cwd.trim().is_empty()).then(|| session.cwd.clone()));
+        let effective_title = title
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!session.title.trim().is_empty()).then(|| session.title.clone()));
+        let Some(agent_kind) = session.agent_kind.clone() else {
+            self.select_tool(Tool::Hosts, window, cx);
+            self.new_tab(crate::Spec::Ssh(tg), window, cx);
+            return;
+        };
+
+        let pane = self.open_pane_with(
+            crate::Spec::Ssh(tg),
+            crate::PaneInit {
+                cwd: effective_cwd.clone(),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+        let bound_sid = orig_session_id.unwrap_or_else(|| session.session_id.clone());
+        let auto_t = effective_title.is_none();
+        let tab_name = effective_title
+            .as_deref()
+            .map(|t| t.chars().take(28).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let cwd_for_pane = effective_cwd.clone();
+        pane.update(cx, |v, _| {
+            v.ws = Some(Tool::Agents);
+            v.agent_session_id = Some(bound_sid);
+            v.auto_title = auto_t;
+            v.agent_started_unix = ssh_term_proto::agent_history::now_unix_secs();
+            v.set_launched_agent(&agent_kind);
+            if v.initial_cwd.is_none() {
+                v.initial_cwd = cwd_for_pane;
+            }
+        });
+        let task_meta = effective_cwd.as_ref().map(|d| ssh_term_proto::session_store::TaskMeta {
+            id: ssh_term_proto::session_store::uuid_like(),
+            name: tab_name
+                .clone()
+                .unwrap_or_else(|| ssh_term_proto::agent::display_name(&agent_kind).to_string()),
+            repo: PathBuf::from(d),
+            worktree: None,
+            branch,
+            base: None,
+            agent: agent_kind.clone(),
+            created: ssh_term_proto::agent_history::now_unix_secs(),
+            state: ssh_term_proto::session_store::TaskState::Active,
+        });
+        let fh = pane.read(cx).focus.clone();
+        self.tool = Tool::Agents;
+        self.agent_session_open = true;
+        let _ = config::update(|s| s.sidebar.tool = Tool::Agents.id().into());
+        self.tabs.push(crate::Tab {
+            layout: ssh_term_proto::layout::Node::Leaf(pane.clone()),
+            focused: pane.clone(),
+            name: tab_name,
+            task: task_meta,
+            zoomed: None,
+            context_peer: Some(cur_ctx.peer_id.clone()),
+        });
+        self.active = self.tabs.len() - 1;
+        if !self.sidebar_visible {
+            self.toggle_sidebar(cx);
+        }
+        self.leave_settings();
+        self.overlay = crate::Overlay::None;
+        window.focus(&fh, cx);
         cx.notify();
     }
 
@@ -1422,7 +1613,6 @@ impl Root {
     /// Top-left logo-slot remote switcher shown inside the sidebar titlebar header when expanded.
     pub(crate) fn render_remote_logo_switcher(
         &mut self,
-        mac: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1435,7 +1625,6 @@ impl Root {
         };
         let rtt_lbl = ctx.rtt_ms.map(|ms| format!("{ms}ms"));
         let switcher_open = self.remote_state.context_menu_open;
-        let show_back_text = !mac && self.sb_width >= 240.;
 
         let pill = div()
             .id("remote-logo-pill")
@@ -1445,14 +1634,12 @@ impl Root {
             .h(px(ui::H_COMPACT))
             .px(px(ui::SP_2))
             .rounded(px(ui::R_MD))
-            .bg(selected_bg())
-            .border_1()
-            .border_color(c(th.accent).opacity(0.35))
             .flex()
             .items_center()
             .gap(px(5.))
             .cursor_pointer()
             .hover(|s| s.bg(hover_bg()))
+            .when(switcher_open, |d| d.bg(hover_bg()))
             .tooltip(ui::tip(tf("remote.pill_label", &[("alias", &ctx.alias)])))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1460,7 +1647,7 @@ impl Root {
                 cx.notify();
             }))
             .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color))
-            .child(icon(IconName::Globe, ui::IC_XS, c(th.accent)))
+            .child(icon(IconName::Globe, ui::IC_SM, c(th.accent)))
             .child(
                 div()
                     .flex_1()
@@ -1468,7 +1655,7 @@ impl Root {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .text_size(px(ui::fs_small()))
+                    .text_size(px(ui::fs_body()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(th.text))
                     .child(ctx.alias.clone()),
@@ -1478,7 +1665,7 @@ impl Root {
                     div()
                         .flex_shrink_0()
                         .text_size(px(ui::fs_caption()))
-                        .text_color(c(th.subtext))
+                        .text_color(c(th.overlay1))
                         .whitespace_nowrap()
                         .child(rtt),
                 )
@@ -1488,40 +1675,26 @@ impl Root {
                 d.child(self.render_remote_context_popover(&ctx, "remote-logo", cx))
             });
 
-        let back_btn = if show_back_text {
-            ui::button_sm("remote-logo-back-local", t("remote.back_short"), 0)
-                .flex_shrink_0()
-                .tooltip(ui::tip(t("remote.back_to_local")))
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, w, cx| {
-                    this.remote_state.context_menu_open = false;
-                    this.switch_context(TargetContext::Local, w, cx);
-                    cx.notify();
-                }))
-                .into_any_element()
-        } else {
-            ui::icon_button(
-                "remote-logo-back-local",
-                IconName::Undo2,
-                ui::IconBtn::Sm,
-                t("remote.back_to_local"),
-            )
-            .flex_shrink_0()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, w, cx| {
-                this.remote_state.context_menu_open = false;
-                this.switch_context(TargetContext::Local, w, cx);
-                cx.notify();
-            }))
-            .into_any_element()
-        };
+        let back_btn = ui::icon_button(
+            "remote-logo-back-local",
+            IconName::Undo2,
+            ui::IconBtn::Sm,
+            t("remote.back_to_local"),
+        )
+        .flex_shrink_0()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|this, _, w, cx| {
+            this.remote_state.context_menu_open = false;
+            this.switch_context(TargetContext::Local, w, cx);
+            cx.notify();
+        }));
 
         Some(
             div()
                 .flex_1()
                 .min_w_0()
                 .pl(px(ui::SP_2))
-                .pr(px(ui::SP_1))
+                .pr(px(ui::SP_2))
                 .flex()
                 .items_center()
                 .gap(px(ui::SP_1))
@@ -1562,19 +1735,18 @@ impl Root {
             .px(px(ui::SP_2))
             .mr(px(ui::SP_1))
             .rounded(px(ui::R_MD))
-            .bg(selected_bg())
-            .border_1()
-            .border_color(c(th.accent).opacity(0.35))
             .flex()
             .items_center()
             .gap(px(6.))
             .cursor_pointer()
             .hover(|s| s.bg(hover_bg()))
+            .when(switcher_open, |d| d.bg(hover_bg()))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.remote_state.context_menu_open = !this.remote_state.context_menu_open;
                 cx.notify();
             }))
+            .child(div().size(px(6.)).rounded_full().bg(dot_color))
             .child(icon(IconName::Globe, ui::IC_SM, c(th.accent)))
             .child(
                 div()
@@ -1582,13 +1754,12 @@ impl Root {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c(th.text))
                     .whitespace_nowrap()
-                    .child(tf("remote.pill_label", &[("alias", &ctx.alias)])),
+                    .child(ctx.alias.clone()),
             )
-            .child(div().size(px(6.)).rounded_full().bg(dot_color))
             .child(
                 div()
                     .text_size(px(ui::fs_caption()))
-                    .text_color(c(th.subtext))
+                    .text_color(c(th.overlay1))
                     .whitespace_nowrap()
                     .child(format!("{path_lbl}{rtt_lbl}")),
             )
@@ -1597,14 +1768,19 @@ impl Root {
                 d.child(self.render_remote_context_popover(&ctx, "remote-pill", cx))
             });
 
-        let back_btn = ui::button_sm("remote-ctx-back-local", t("remote.back_to_local"), 0)
-            .mr(px(ui::SP_2))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, w, cx| {
-                this.remote_state.context_menu_open = false;
-                this.switch_context(TargetContext::Local, w, cx);
-                cx.notify();
-            }));
+        let back_btn = ui::icon_button(
+            "remote-ctx-back-local",
+            IconName::Undo2,
+            ui::IconBtn::Sm,
+            t("remote.back_to_local"),
+        )
+        .mr(px(ui::SP_2))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|this, _, w, cx| {
+            this.remote_state.context_menu_open = false;
+            this.switch_context(TargetContext::Local, w, cx);
+            cx.notify();
+        }));
 
         Some(
             div()
@@ -1945,5 +2121,75 @@ mod tests {
         let serialized = serde_json::to_string(&snap).unwrap();
         assert!(!serialized.contains("id_secret"));
         assert!(!serialized.contains("cred-123"));
+    }
+
+    #[test]
+    fn history_as_session_metas_converts_entries_and_merges_live_agents() {
+        let ctx = RemoteSessionCtx {
+            peer_id: "peer-abc".into(),
+            short_id: "ABC".into(),
+            alias: "office-mac".into(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            path_kind: "direct".into(),
+            rtt_ms: Some(8),
+            connected: true,
+            running_agents: vec![
+                SessionMeta {
+                    session_id: "h-1".into(),
+                    title: "Existing".into(),
+                    cwd: "/Users/dev/repo".into(),
+                    shell: "zsh".into(),
+                    agent_kind: Some("claude".into()),
+                    agent_state: shellax_host::session_mgr::AgentRunState::Working,
+                    created_at_unix: 100,
+                    alive: true,
+                    exit_code: None,
+                    next_offset: 0,
+                    cols: 120,
+                    rows: 36,
+                },
+                SessionMeta {
+                    session_id: "live-only".into(),
+                    title: "Fresh Task".into(),
+                    cwd: "/Users/dev/api".into(),
+                    shell: "zsh".into(),
+                    agent_kind: Some("codex".into()),
+                    agent_state: shellax_host::session_mgr::AgentRunState::Working,
+                    created_at_unix: 200,
+                    alive: true,
+                    exit_code: None,
+                    next_offset: 0,
+                    cols: 120,
+                    rows: 36,
+                },
+            ],
+            history_sessions: vec![RemoteHistoryEntry {
+                agent_id: "claude".into(),
+                session_id: "h-1".into(),
+                title: "Refactor UI".into(),
+                cwd: "/Users/dev/repo".into(),
+                model: Some("claude-sonnet".into()),
+                updated_at_unix: 150,
+                project: String::new(),
+                branch: Some("main".into()),
+                messages: 9,
+                started_at_unix: 90,
+            }],
+            pending_approvals: vec![],
+            capabilities: None,
+            workspace: Default::default(),
+        };
+
+        let metas = ctx.history_as_session_metas();
+        assert_eq!(metas.len(), 2);
+        assert_eq!(metas[0].id, "h-1");
+        assert_eq!(metas[0].project, "repo");
+        assert_eq!(metas[0].branch.as_deref(), Some("main"));
+        assert_eq!(metas[0].messages, 9);
+        assert_eq!(metas[0].started, 90);
+        assert_eq!(metas[1].id, "live-only");
+        assert_eq!(metas[1].agent, "codex");
+        assert_eq!(metas[1].project, "api");
     }
 }
