@@ -200,18 +200,36 @@ cargo test --release
 The test account, port, and password are only for the loopback environment.
 
 ## Self-Hosted Relay Server (Docker)
-`shellax-server` lives in [server/](server/) and provides self-hosted P2P signaling and relay services. Prebuilt images are published at `ghcr.io/daxiangme/shellax-server:latest`.
+`shellax-server` lives in [server/](server/) and provides self-hosted P2P signaling and encrypted relay services. Multi-arch images (`linux/amd64`, `linux/arm64`) are published at `ghcr.io/daxiangme/shellax-server:latest`.
 
-Start with the prebuilt image (set `SHELLAX_PUBLIC_HOST` in [server/docker-compose.yml](server/docker-compose.yml) first):
+### Deploy with an AI Agent (Copy & Paste to Claude Code / Codex / Gemini CLI)
+```text
+Please deploy the ShellAX self-hosted relay server (ghcr.io/daxiangme/shellax-server:latest) on this Linux server using Docker by following these steps:
+1. Check if Docker is installed and running; install and start it if missing.
+2. Detect this server's public IPv4 address (e.g. curl -4s ifconfig.me), or use my domain if provided, as PUBLIC_HOST.
+3. Check if 443/tcp and 3478/udp are in use:
+   - If 443/tcp is free, map -p 443:8443/tcp.
+   - If 443/tcp is already in use, do NOT stop existing services; pick a free port (e.g. 8443), map -p <PORT>:8443/tcp, and pass -e SHELLAX_PUBLIC_TCP_PORT=<PORT>.
+4. Allow the chosen TCP port and 3478/udp in the local firewall (ufw / firewalld) without disturbing other rules, and remind me to open them in my cloud security group.
+5. Start the container (runs non-root with built-in TLS, SPKI certificate pinning, and auto-generated keys—no extra SSL or Nginx reverse proxy needed):
+   docker run -d --name shellax-server --restart unless-stopped \
+     -p <TCP_PORT>:8443/tcp -p 3478:3478/udp -v shellax-data:/data \
+     -e SHELLAX_PUBLIC_HOST=<PUBLIC_HOST> \
+     [-e SHELLAX_PUBLIC_TCP_PORT=<TCP_PORT if not 443>] \
+     ghcr.io/daxiangme/shellax-server:latest
+6. Run `docker logs shellax-server` and return the full `shellax://v1/...` URI so I can paste it into ShellAX -> Remote.
+```
+
+### Manual Deploy or Build from Source
 ```bash
-cd server && docker compose up -d
+docker run -d --name shellax-server --restart unless-stopped \
+  -p 443:8443/tcp -p 3478:3478/udp -v shellax-data:/data \
+  -e SHELLAX_PUBLIC_HOST=<YOUR_VPS_IP> \
+  ghcr.io/daxiangme/shellax-server:latest
+
 docker logs shellax-server   # copy the printed shellax:// URI into the client
 ```
-
-Or build the Docker image directly inside `server/`:
-```bash
-cd server && docker build -t shellax-server .
-```
+You can also use [server/docker-compose.yml](server/docker-compose.yml), or build from source directly inside `server/`: `cd server && docker build -t shellax-server .`.
 
 ## Community & Acknowledgements
 

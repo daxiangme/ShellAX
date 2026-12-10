@@ -198,18 +198,36 @@ cargo test --release
 测试账号、端口和密码只用于本机回环环境。
 
 ## 自建中继服务端（Docker）
-`shellax-server` 位于 [server/](server/) 目录，用于在个人 VPS 上部署 P2P 信令与中继服务，镜像发布于 `ghcr.io/daxiangme/shellax-server:latest`。
+`shellax-server` 位于 [server/](server/) 目录，用于在个人 VPS 上部署 P2P 信令与加密中继服务，多架构镜像（`linux/amd64` / `linux/arm64`）发布于 `ghcr.io/daxiangme/shellax-server:latest`。
 
-使用预构建镜像启动（先编辑 [server/docker-compose.yml](server/docker-compose.yml) 中的 `SHELLAX_PUBLIC_HOST`）：
+### 发给 AI 一键部署（复制下方提示词给 Claude Code / Codex / Gemini CLI 等）
+```text
+请帮我在这台 Linux 服务器上使用 Docker 部署 ShellAX 自建中继服务端（ghcr.io/daxiangme/shellax-server:latest），按以下步骤执行：
+1. 检查是否已安装并运行 Docker，若未安装请先安装并启动 Docker 服务。
+2. 自动获取当前服务器公网 IPv4（如 curl -4s ifconfig.me）；如果我已提供域名则优先使用域名，记为 PUBLIC_HOST。
+3. 检查 443/tcp 和 3478/udp 是否被占用：
+   - 若 443/tcp 空闲，映射 -p 443:8443/tcp；
+   - 若 443/tcp 已被其他服务占用，不要停止现有服务，改用空闲端口（如 8443），映射 -p <端口>:8443/tcp 并增加环境变量 -e SHELLAX_PUBLIC_TCP_PORT=<端口>。
+4. 按系统防火墙类型（ufw / firewalld）放行上述 TCP 端口与 3478/udp（不要影响其他规则），并提醒我在云厂商安全组同步放行。
+5. 运行容器（镜像内置 non-root 运行、自动生成密钥与自签 TLS 证书及 SPKI 指纹固定，无需额外配置 SSL 或 Nginx）：
+   docker run -d --name shellax-server --restart unless-stopped \
+     -p <TCP端口>:8443/tcp -p 3478:3478/udp -v shellax-data:/data \
+     -e SHELLAX_PUBLIC_HOST=<PUBLIC_HOST> \
+     [-e SHELLAX_PUBLIC_TCP_PORT=<非443时的TCP端口>] \
+     ghcr.io/daxiangme/shellax-server:latest
+6. 等待容器启动后执行 docker logs shellax-server，将输出的完整 shellax://v1/... 连接串直接发给我，让我粘贴到 ShellAX「远程」页完成连接。
+```
+
+### 手动部署或从源码构建
 ```bash
-cd server && docker compose up -d
+docker run -d --name shellax-server --restart unless-stopped \
+  -p 443:8443/tcp -p 3478:3478/udp -v shellax-data:/data \
+  -e SHELLAX_PUBLIC_HOST=<YOUR_VPS_IP> \
+  ghcr.io/daxiangme/shellax-server:latest
+
 docker logs shellax-server   # 复制控制台输出的 shellax:// 配置串到客户端
 ```
-
-或直接在 `server/` 目录内从源码构建镜像：
-```bash
-cd server && docker build -t shellax-server .
-```
+也可使用 [server/docker-compose.yml](server/docker-compose.yml)，或进入 `server/` 目录直接从源码构建：`cd server && docker build -t shellax-server .`。
 
 ## 社区与致谢
 
