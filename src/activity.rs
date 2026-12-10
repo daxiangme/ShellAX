@@ -20,6 +20,7 @@ pub const STRIP_W: f32 = 36.;
 pub enum Tool {
     Hosts,
     Agents,
+    Remote,
     Sftp,
     Database,
     Redis,
@@ -30,45 +31,61 @@ pub enum Tool {
 }
 
 impl Tool {
-    /// All modules supported on the current platform (Homebrew is macOS-only).
-    pub fn all_platform() -> Vec<Tool> {
+    /// All modules supported for the given OS (`Brew` is macOS-only).
+    pub fn all_for_os(is_macos: bool) -> Vec<Tool> {
         let mut v = vec![
             Tool::Hosts,
             Tool::Agents,
+            Tool::Remote,
             Tool::Sftp,
             Tool::Database,
             Tool::Redis,
             Tool::Docker,
         ];
-        if cfg!(target_os = "macos") {
+        if is_macos {
             v.push(Tool::Brew);
         }
         v.push(Tool::Ports);
         v.push(Tool::Tools);
         v
     }
-    /// Filtered module strip for a given sidebar configuration.
-    pub fn strip_for(sb: &config::Sidebar) -> Vec<Tool> {
-        Self::all_platform()
+    /// All modules supported on the current local platform (Homebrew is macOS-only).
+    #[allow(dead_code)]
+    pub fn all_platform() -> Vec<Tool> {
+        Self::all_for_os(cfg!(target_os = "macos"))
+    }
+    /// Filtered module strip for a given sidebar configuration and target OS.
+    pub fn strip_for_os(sb: &config::Sidebar, is_macos: bool) -> Vec<Tool> {
+        Self::all_for_os(is_macos)
             .into_iter()
             .filter(|t| sb.is_module_enabled(t.id()))
             .collect()
     }
-    /// 左侧模块栏。Agent 紧跟在主机/终端之后；Homebrew 只在 macOS 上出现，且按配置过滤已停用模块。
+    /// Filtered module strip for a given sidebar configuration.
+    pub fn strip_for(sb: &config::Sidebar) -> Vec<Tool> {
+        Self::strip_for_os(sb, cfg!(target_os = "macos"))
+    }
+    /// 左侧模块栏。Agent 与远程紧跟在主机/终端之后；Homebrew 只在 macOS 上出现，且按配置过滤已停用模块。
     pub fn strip() -> Vec<Tool> {
         Self::strip_for(&config::get().sidebar)
     }
-    /// Whether this module is supported on this OS and currently enabled in settings.
-    pub fn is_enabled(self) -> bool {
-        if self == Tool::Brew && !cfg!(target_os = "macos") {
+    /// Whether this module is supported on the given OS and currently enabled in settings.
+    pub fn is_enabled_for_os(self, is_macos: bool) -> bool {
+        if self == Tool::Brew && !is_macos {
             return false;
         }
         config::get().sidebar.is_module_enabled(self.id())
+    }
+    /// Whether this module is supported on this OS and currently enabled in settings.
+    #[allow(dead_code)]
+    pub fn is_enabled(self) -> bool {
+        self.is_enabled_for_os(cfg!(target_os = "macos"))
     }
     pub fn id(self) -> &'static str {
         match self {
             Tool::Hosts => "hosts",
             Tool::Agents => "agents",
+            Tool::Remote => "remote",
             Tool::Sftp => "sftp",
             Tool::Database => "database",
             Tool::Redis => "redis",
@@ -88,6 +105,7 @@ impl Tool {
         match self {
             Tool::Hosts => t("tool.hosts"),
             Tool::Agents => t("tool.agents"),
+            Tool::Remote => t("tool.remote"),
             Tool::Sftp => t("tool.sftp"),
             Tool::Database => t("tool.database"),
             Tool::Redis => t("tool.redis"),
@@ -101,6 +119,7 @@ impl Tool {
         match self {
             Tool::Hosts => IconName::Server,
             Tool::Agents => IconName::BrainCircuit,
+            Tool::Remote => IconName::Globe,
             Tool::Sftp => IconName::FolderSync,
             Tool::Database => IconName::Database,
             Tool::Redis => IconName::Layers,
@@ -114,6 +133,7 @@ impl Tool {
         match self {
             Tool::Hosts => Action::ToolHosts,
             Tool::Agents => Action::ToolAgents,
+            Tool::Remote => Action::ToolRemote,
             Tool::Sftp => Action::ToolSftp,
             Tool::Database => Action::ToolDatabase,
             Tool::Redis => Action::ToolRedis,
@@ -123,8 +143,14 @@ impl Tool {
             Tool::Tools => Action::ToolTools,
         }
     }
+    #[allow(dead_code)]
     pub fn from_action(a: Action) -> Option<Tool> {
         Self::strip().into_iter().find(|t| t.action() == a)
+    }
+    pub fn from_action_for_os(a: Action, is_macos: bool) -> Option<Tool> {
+        Self::strip_for_os(&config::get().sidebar, is_macos)
+            .into_iter()
+            .find(|t| t.action() == a)
     }
 
     /// Per-module layout profile: distinguishes document-style modules (tabs always visible)
@@ -146,6 +172,13 @@ impl Tool {
                 show_transfers: false,
                 show_save_place: false,
                 default_dock: Some("agent-hist-dock"),
+            },
+            Tool::Remote => LayoutProfile {
+                tabs: TabMode::HiddenWhenSidebarOpen,
+                rail: &[],
+                show_transfers: false,
+                show_save_place: false,
+                default_dock: None,
             },
             Tool::Sftp => LayoutProfile {
                 tabs: TabMode::Always,
@@ -334,7 +367,23 @@ impl Render for BottomResize {
 impl Root {
     /// Activity-strip click / Alt+N: switch module; on the active one, collapse or reopen its window.
     pub(crate) fn select_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
-        if !tool.is_enabled() {
+        if !tool.is_enabled_for_os(self.active_context.is_macos()) {
+            return;
+        }
+        if tool == Tool::Remote {
+            self.leave_settings();
+            if self.tool != Tool::Remote {
+                self.tool = Tool::Remote;
+                let weak = cx.entity().downgrade();
+                window.on_next_frame(move |_, cx| {
+                    let _ = weak.update(cx, |r, _| {
+                        if r.tool == Tool::Remote {
+                            let _ = config::update(|s| s.sidebar.tool = Tool::Remote.id().into());
+                        }
+                    });
+                });
+            }
+            cx.notify();
             return;
         }
         if tool == self.tool {
@@ -484,9 +533,16 @@ impl Root {
             .map(|v| v.read(cx).active_count())
             .unwrap_or(0);
         let th = cur();
-        for (i, tool) in Tool::strip().into_iter().enumerate() {
+        let open = open && self.tool != Tool::Remote;
+        let sb_cfg = config::get();
+        let is_macos = self.active_context.is_macos();
+        for (i, tool) in Tool::strip_for_os(&sb_cfg.sidebar, is_macos).into_iter().enumerate() {
             let tip = crate::sidebar::action_tip(tool.label(), &tool.action().binding());
-            let active = open && self.tool == tool;
+            let active = if tool == Tool::Remote {
+                self.tool == Tool::Remote
+            } else {
+                open && self.tool == tool
+            };
             let mut btn = self
                 .strip_btn_with(
                     ("act", i),
@@ -567,6 +623,7 @@ impl Root {
                 let h = self.sb_resize_handle(cx);
                 self.sb_frame(cx).child(p).child(h).into_any_element()
             }
+            Tool::Remote => div().into_any_element(),
             Tool::Database => {
                 let p = self.db_panel(window, cx);
                 {

@@ -48,6 +48,8 @@ mod pane_api;
 mod panels;
 mod port_view;
 mod rdp_view;
+mod remote_ctx;
+mod remote_hub;
 mod result_list;
 mod settings_view;
 mod setup_view;
@@ -351,6 +353,8 @@ pub(crate) struct Tab {
     pub(crate) task: Option<ssh_term_proto::session_store::TaskMeta>,
     /// When `Some(id)`, only the leaf with this `EntityId` fills the tab content area.
     pub(crate) zoomed: Option<gpui::EntityId>,
+    /// `None` = local workbench tab; `Some(peer_id_hex)` = remote computer context tab.
+    pub(crate) context_peer: Option<String>,
 }
 
 impl Tab {
@@ -567,6 +571,10 @@ pub(crate) struct Root {
     /// Detached SFTP windows (PRD 5.21).
     /// Split divider being dragged (drawn thicker).
     drag_div: Option<(usize, Vec<bool>)>,
+    /// Active target computer (`Local` or entered remote P2P device).
+    pub(crate) active_context: remote_ctx::TargetContext,
+    pub(crate) remote_state: remote_hub::RemoteHubState,
+    pub(crate) remote_rt: Option<Arc<remote_ctx::RemoteRuntime>>,
     _subs: Vec<gpui::Subscription>,
 }
 
@@ -1920,6 +1928,16 @@ impl Root {
         true
     }
     fn new_tab(&mut self, spec: Spec, window: &mut Window, cx: &mut Context<Self>) {
+        let spec = match spec {
+            Spec::Local => {
+                if let Some(rc) = self.active_context.remote() {
+                    Spec::Ssh(rc.ssh_target())
+                } else {
+                    Spec::Local
+                }
+            }
+            other => other,
+        };
         if self.block_proxy(&spec, true, window, cx) {
             return;
         }
@@ -1931,6 +1949,7 @@ impl Root {
             name: None,
             task: None,
             zoomed: None,
+            context_peer: self.active_context.peer_id().map(String::from),
         });
         self.active = self.tabs.len() - 1;
         // A new terminal tab comes to the front, but the settings tab stays open behind it.
@@ -1949,6 +1968,9 @@ impl Root {
     }
     /// SSH target of the focused tab, else of any SSH tab, else the env default target.
     pub(crate) fn ssh_target_for_tools(&self, cx: &App) -> Option<SshTarget> {
+        if let Some(rc) = self.active_context.remote() {
+            return Some(rc.ssh_target());
+        }
         let of = |v: &Entity<TermView>| match &v.read(cx).spec {
             Spec::Ssh(t) => Some(t.clone()),
             _ => None,
@@ -2108,6 +2130,10 @@ impl Root {
             ssh_term_proto::link::Kind::Ssh => self.new_tab(Spec::Ssh(target), window, cx),
             ssh_term_proto::link::Kind::Sftp => {
                 self.open_sftp_tab(Some(target), l.path.clone(), None, window, cx);
+            }
+            ssh_term_proto::link::Kind::ShellaxRemote => {
+                self.tool = activity::Tool::Remote;
+                self.import_shellax_uri(url, window, cx);
             }
         }
         cx.notify();
@@ -2392,6 +2418,7 @@ impl Root {
             name: None,
             task: None,
             zoomed: None,
+            context_peer: self.active_context.peer_id().map(String::from),
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();
@@ -2766,6 +2793,7 @@ impl Root {
             name: None,
             task: None,
             zoomed: None,
+            context_peer: self.active_context.peer_id().map(String::from),
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();
@@ -3368,6 +3396,10 @@ impl Root {
         let mut pane_ids: Vec<Vec<String>> = Vec::with_capacity(self.tabs.len());
         let mut index_map: Vec<Option<usize>> = Vec::with_capacity(self.tabs.len());
         for t in &self.tabs {
+            if t.context_peer.is_some() {
+                index_map.push(None);
+                continue;
+            }
             let is_agent_tab = Self::tab_module(t, cx) == activity::Tool::Agents;
             if is_agent_tab {
                 let has_worktree = t
@@ -3723,6 +3755,7 @@ impl Root {
                 name: l.names.get(i).cloned().flatten(),
                 task,
                 zoomed: None,
+                context_peer: None,
             });
         }
         if self.tabs.len() == base {
@@ -5198,8 +5231,11 @@ impl Root {
             | Action::ToolPorts
             | Action::ToolTools
             | Action::ToolBrew
-            | Action::ToolAgents => {
-                if let Some(t) = activity::Tool::from_action(a) {
+            | Action::ToolAgents
+            | Action::ToolRemote => {
+                if let Some(t) =
+                    activity::Tool::from_action_for_os(a, self.active_context.is_macos())
+                {
                     self.select_tool(t, window, cx);
                 }
             }
@@ -5798,10 +5834,11 @@ impl Render for Root {
         } else {
             (chrome::LIGHTS_W - activity::STRIP_W - CARD_GAP).max(4.)
         };
-        row = if mac && !chrome::NATIVE_LIGHTS && (!show_left_col || !self.sidebar_visible) {
+        let sb_open = self.sidebar_visible && self.tool != activity::Tool::Remote;
+        row = if mac && !chrome::NATIVE_LIGHTS && (!show_left_col || !sb_open) {
             row.child(self.lights(window, cx))
         } else if mac && chrome::NATIVE_LIGHTS {
-            let p_sb = if show_left_col && self.sidebar_visible {
+            let p_sb = if show_left_col && sb_open {
                 self.sb_reveal
                     .as_ref()
                     .map_or(1., |r| r.progress())
@@ -5810,7 +5847,7 @@ impl Render for Root {
                 0.
             };
             row.pl(px(2. + (collapsed_pad - 2.) * (1. - p_sb)))
-        } else if !show_left_col || (hide_left_strip && !self.sidebar_visible) {
+        } else if !show_left_col || (hide_left_strip && !sb_open) {
             row.pl(px(card_layout::EDGE_GAP))
         } else {
             row.pl(px(4.))
@@ -5832,20 +5869,22 @@ impl Render for Root {
                 this.save_layout(cx);
                 cx.notify();
             }));
-        row = row.child(
-            ui::icon_button(
-                "sb-collapse",
-                IconName::PanelLeft,
-                ui::IconBtn::Lg,
-                t("ui.show_hide_sidebar"),
+        row = row
+            .child(
+                ui::icon_button(
+                    "sb-collapse",
+                    IconName::PanelLeft,
+                    ui::IconBtn::Lg,
+                    t("ui.show_hide_sidebar"),
+                )
+                .mr(px(4.))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _w, cx| {
+                    this.toggle_sidebar(cx);
+                    cx.notify();
+                })),
             )
-            .mr(px(4.))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _w, cx| {
-                this.toggle_sidebar(cx);
-                cx.notify();
-            })),
-        );
+            .children(self.render_remote_context_pill(window, cx));
         // base titles first, so identical ones can get a " (2)", " (3)" suffix
         let base_titles: Vec<SharedString> = self
             .tabs
@@ -6570,6 +6609,8 @@ impl Render for Root {
 
         let workspace = if settings_on {
             settings_tab.unwrap().0.into_any_element()
+        } else if self.tool == activity::Tool::Remote {
+            self.render_remote_hub(window, cx)
         } else if self.active_in_ws(cx) {
             let tab = &self.tabs[self.active];
             if let Some(zp) = tab.zoomed_pane() {
@@ -6580,7 +6621,7 @@ impl Render for Root {
         } else {
             self.ws_empty(cx)
         };
-        let cwd_bar = if settings_on {
+        let cwd_bar = if settings_on || self.tool == activity::Tool::Remote {
             None
         } else if self.tool == activity::Tool::Agents {
             (!s.appearance.clean_mode && self.active_in_ws(cx)).then(|| self.agent_center_bar(cx))
@@ -6816,7 +6857,7 @@ impl Render for Root {
             // 宽度跟着进度从 0（隐藏图标栏时）或 STRIP_W 收到面板全宽，内容保持全宽被裁切（不淡入淡出），旁边的内容区一起让位。
             // 展开状态与动画中图标栏结构完全一致，收起且开启隐藏图标栏时连同 36px 活动栏一起让出空间。
             // 「ShellAX」只放在面板上方，随面板一起被裁掉。
-            let open = self.sidebar_visible;
+            let open = self.sidebar_visible && self.tool != activity::Tool::Remote;
             let p = if open {
                 self.sb_reveal
                     .as_ref()
@@ -7685,6 +7726,9 @@ impl Render for Root {
                 root = root.child(el);
             }
         }
+        if let Some(el) = self.render_remote_overlays(window, cx) {
+            root = root.child(el);
+        }
         if self.quit_confirm {
             let summary = self.quit_summary(cx);
             let breakdown = (!summary.by_module.is_empty()).then(|| {
@@ -8082,6 +8126,7 @@ const AGENT_TAB_W: f32 = 224.;
 const AGENT_TAB_MIN_W: f32 = 112.;
 
 fn main() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     ssh_term_proto::platform::init_env();
     ssh_term_proto::platform::init_log_file(&data_dir());
     let prev_hook = std::panic::take_hook();
@@ -8267,6 +8312,13 @@ fn open_main(
                     audit.clone(),
                 ));
                 let mcp = mcp_view::McpState::new(mcp_backend, window, cx);
+                let (remote_ev_tx, remote_ev_rx) = flume::unbounded();
+                let remote_rt = remote_ctx::RemoteRuntime::new(rt.handle().clone(), remote_ev_tx);
+                let remote_state = remote_hub::RemoteHubState::new(window, cx);
+                let remote_cfg = config::get().remote.clone();
+                if remote_cfg.enabled || remote_cfg.host_enabled {
+                    remote_rt.sync_from_config(&remote_cfg);
+                }
                 let mut root = Root {
                     rt,
                     default_target,
@@ -8393,8 +8445,22 @@ fn open_main(
                     toast_seq: 0,
                     agent_hub: Default::default(),
                     pane_waiters: vec![],
+                    active_context: remote_ctx::TargetContext::Local,
+                    remote_state,
+                    remote_rt: Some(remote_rt),
                     _subs: vec![],
                 };
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(ev) = remote_ev_rx.recv_async().await {
+                        if this
+                            .update_in(cx, |r, w, cx| r.handle_remote_event(ev, w, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
                 crate::ctxmenu_view::init(root.rt.handle().clone(), root.prompts.clone());
                 root.apply_theme(window, cx);
                 root.restore_docks(window, cx);
@@ -8853,6 +8919,9 @@ fn open_main(
                                 agents: 0,
                                 waiting: 0,
                                 zh,
+                                remote_host_on: config::get().remote.host_enabled,
+                                remote_guests: 0,
+                                remote_locked: config::get().remote.host_locked,
                                 tx: ttx,
                             })
                             .await,
@@ -8881,6 +8950,12 @@ fn open_main(
                                     ssh_term_proto::tray::TrayCmd::NewLocal => {
                                         w.activate_window();
                                         r.new_tab(Spec::Local, w, cx);
+                                    }
+                                    ssh_term_proto::tray::TrayCmd::ToggleRemoteHost => {
+                                        r.toggle_remote_host_from_tray(cx);
+                                    }
+                                    ssh_term_proto::tray::TrayCmd::LockRemoteHost => {
+                                        r.lock_remote_host_from_tray(cx);
                                     }
                                     ssh_term_proto::tray::TrayCmd::Quit => {
                                         r.log("tray", "quit");
@@ -8989,6 +9064,7 @@ fn open_main(
                         name: None,
                         task: None,
                         zoomed: None,
+                        context_peer: None,
                     });
                     window.focus(&fh, cx);
                 }

@@ -3,7 +3,7 @@
 //! tabs; a module without tabs shows its own empty state. The last active tab of each module
 //! is remembered, and opening a tab from anywhere brings its module to the front.
 use gpui::{div, prelude::*, px, AnyElement, App, Context, EntityId, SharedString, Window};
-use ssh_term_proto::i18n::t;
+use ssh_term_proto::i18n::{t, tf};
 
 use crate::actions::Action;
 use crate::activity::Tool;
@@ -50,11 +50,15 @@ impl Root {
     pub(crate) fn tab_key(tab: &Tab) -> EntityId {
         tab.layout.leaves()[0].entity_id()
     }
-    /// Indexes of the current module's tabs, in order.
+    /// Indexes of the current module's tabs inside the active target context, in order.
     pub(crate) fn ws_tabs(&self, cx: &App) -> Vec<usize> {
         let ws = self.tool.workspace();
+        let peer = self.active_context.peer_id();
         (0..self.tabs.len())
-            .filter(|&i| Self::tab_module(&self.tabs[i], cx) == ws)
+            .filter(|&i| {
+                Self::tab_module(&self.tabs[i], cx) == ws
+                    && self.tabs[i].context_peer.as_deref() == peer
+            })
             .collect()
     }
     /// Is the active tab one of the current module's (false = module empty state is shown)?
@@ -63,15 +67,52 @@ impl Root {
         if ws == Tool::Agents && !self.agent_session_open {
             return false;
         }
-        self.tabs
-            .get(self.active)
-            .is_some_and(|t| Self::tab_module(t, cx) == ws)
+        let peer = self.active_context.peer_id();
+        self.tabs.get(self.active).is_some_and(|t| {
+            Self::tab_module(t, cx) == ws && t.context_peer.as_deref() == peer
+        })
+    }
+
+    /// Switches the entire ShellAX workbench between `TargetContext::Local` and `TargetContext::Remote`.
+    pub(crate) fn switch_context(
+        &mut self,
+        next: crate::remote_ctx::TargetContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_context.is_remote() && !next.is_remote() {
+            self.log("remote.return_local", "");
+        }
+        self.active_context = next;
+        self.ws_seen = None;
+        if !self.tool.is_enabled_for_os(self.active_context.is_macos())
+            || self.tool == Tool::Remote
+        {
+            self.tool = Tool::Hosts;
+            let _ = config::update(|s| s.sidebar.tool = Tool::Hosts.id().into());
+        }
+        let ws = self.tool.workspace();
+        let mine = self.ws_tabs(cx);
+        let last = self.ws_last.get(ws.id()).copied();
+        if let Some(i) = mine
+            .iter()
+            .copied()
+            .find(|&i| Some(Self::tab_key(&self.tabs[i])) == last)
+            .or(mine.last().copied())
+        {
+            self.active = i;
+            self.ws_seen = Some(Self::tab_key(&self.tabs[i]));
+            self.focus_active(window, cx);
+        } else {
+            self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
+        }
+        cx.notify();
     }
 
     /// Called every frame: when code made another tab active (opened a DB tab from the tree, a
     /// container shell, a restored layout …) its module comes to the front.
     pub(crate) fn sync_workspace(&mut self, cx: &mut Context<Self>) {
-        if !self.tool.is_enabled() {
+        if !self.tool.is_enabled_for_os(self.active_context.is_macos()) {
             self.tool = Tool::Hosts;
             let _ = config::update(|s| s.sidebar.tool = "hosts".into());
             self.ws_seen = None;
@@ -104,7 +145,9 @@ impl Root {
             }
             Some(k) if k != key => {
                 self.ws_seen = Some(key);
-                if m != self.tool.workspace() && m.is_enabled() {
+                if m != self.tool.workspace()
+                    && m.is_enabled_for_os(self.active_context.is_macos())
+                {
                     self.tool = m;
                     let _ = config::update(|s| s.sidebar.tool = m.id().into());
                 }
@@ -124,7 +167,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tool.is_enabled() {
+        if self.tool.is_enabled_for_os(self.active_context.is_macos()) {
             return;
         }
         self.tool = Tool::Hosts;
@@ -201,10 +244,12 @@ impl Root {
     /// the welcome page instead of stepping through hidden background tabs; when Agent tabs are
     /// visible, skip un-woken lazy-restore tabs so closing never auto-resumes dormant sessions.
     pub(crate) fn after_close(&mut self, closed_module: Tool, near: usize, cx: &App) {
+        let peer = self.active_context.peer_id();
         if closed_module == Tool::Agents {
             let live_same: Vec<usize> = (0..self.tabs.len())
                 .filter(|&i| {
                     Self::tab_module(&self.tabs[i], cx) == Tool::Agents
+                        && self.tabs[i].context_peer.as_deref() == peer
                         && !Self::tab_has_pending_agent_resume(&self.tabs[i], cx)
                 })
                 .collect();
@@ -222,7 +267,10 @@ impl Root {
             return;
         }
         let same: Vec<usize> = (0..self.tabs.len())
-            .filter(|&i| Self::tab_module(&self.tabs[i], cx) == closed_module)
+            .filter(|&i| {
+                Self::tab_module(&self.tabs[i], cx) == closed_module
+                    && self.tabs[i].context_peer.as_deref() == peer
+            })
             .collect();
         if let Some(&i) = same.iter().rev().find(|&&i| i < near).or(same.first()) {
             self.active = i;
@@ -321,6 +369,9 @@ impl Root {
         let th = cur();
         let tool = self.tool.workspace();
         if tool == Tool::Agents {
+            if let Some(rc) = self.active_context.remote().cloned() {
+                return self.remote_agents_empty(rc, cx);
+            }
             return self.agents_ws_empty(cx);
         }
         let s = config::get();
@@ -379,15 +430,29 @@ impl Root {
                         ),
                 )
         };
-        let (title, hint) = match tool {
-            Tool::Sftp => (t("ws.sftp_title"), t("ws.sftp_hint")),
-            Tool::Database => (t("ws.db_title"), t("ws.db_hint")),
-            Tool::Redis => (t("ws.redis_title"), t("ws.redis_hint")),
-            Tool::Docker => (t("ws.docker_title"), t("ws.docker_hint")),
-            Tool::Tools => (t("ws.tools_title"), t("ws.tools_hint")),
-            Tool::Brew => (t("ws.brew_title"), t("ws.brew_hint")),
-            Tool::Ports => (t("tool.ports"), t("tool.ports_desc")),
-            _ => (t("ui.no_open_terminals"), ""),
+        let (title, hint) = if let Some(rc) = self.active_context.remote() {
+            match tool {
+                Tool::Hosts => (t("remote.empty_hosts_title"), rc.alias.as_str()),
+                Tool::Sftp => (t("remote.empty_sftp_title"), rc.alias.as_str()),
+                Tool::Ports => (t("tool.ports"), rc.alias.as_str()),
+                Tool::Docker => (t("ws.docker_title"), rc.alias.as_str()),
+                Tool::Database => (t("ws.db_title"), t("ws.db_hint")),
+                Tool::Redis => (t("ws.redis_title"), t("ws.redis_hint")),
+                Tool::Tools => (t("ws.tools_title"), t("ws.tools_hint")),
+                Tool::Brew => (t("ws.brew_title"), t("ws.brew_hint")),
+                _ => (t("ui.no_open_terminals"), ""),
+            }
+        } else {
+            match tool {
+                Tool::Sftp => (t("ws.sftp_title"), t("ws.sftp_hint")),
+                Tool::Database => (t("ws.db_title"), t("ws.db_hint")),
+                Tool::Redis => (t("ws.redis_title"), t("ws.redis_hint")),
+                Tool::Docker => (t("ws.docker_title"), t("ws.docker_hint")),
+                Tool::Tools => (t("ws.tools_title"), t("ws.tools_hint")),
+                Tool::Brew => (t("ws.brew_title"), t("ws.brew_hint")),
+                Tool::Ports => (t("tool.ports"), t("tool.ports_desc")),
+                _ => (t("ui.no_open_terminals"), ""),
+            }
         };
         let mut list = div()
             .flex()
@@ -584,9 +649,14 @@ impl Root {
                 }
             }
             _ => {
+                let open_label = if self.active_context.is_remote() {
+                    t("remote.open_remote_terminal")
+                } else {
+                    t("ui.open_local_terminal")
+                };
                 buttons = buttons
                     .child(
-                        ui::button("empty-local", t("ui.open_local_terminal"), 1).on_click(
+                        ui::button("empty-local", open_label, 1).on_click(
                             cx.listener(|this, _, w, cx| {
                                 this.new_tab(crate::termview::Spec::Local, w, cx)
                             }),
@@ -681,6 +751,408 @@ impl Root {
                                 .gap(px(6.))
                                 .child(ui::kbd(&new_bind))
                                 .child(t("ui.new_tab")),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn remote_agents_empty(
+        &mut self,
+        rc: crate::remote_ctx::RemoteSessionCtx,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let th = cur();
+        let clis = rc
+            .capabilities
+            .as_ref()
+            .map(|c| c.installed_agents.clone())
+            .unwrap_or_default();
+        let peer_hex = rc.peer_id.clone();
+        let sessions = rc.running_agents.clone();
+        let history = rc.history_sessions.clone();
+        let approvals = rc.pending_approvals.clone();
+
+        div()
+            .id("remote-agents-scroll")
+            .flex_1()
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(760.))
+                    .mx_auto()
+                    .px(px(ui::SP_6))
+                    .py(px(ui::SP_5))
+                    .flex()
+                    .flex_col()
+                    .gap(px(ui::SP_4))
+                    .when(!approvals.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .rounded(px(ui::R_LG))
+                                .bg(c(th.warning).opacity(0.08))
+                                .border_1()
+                                .border_color(c(th.warning).opacity(0.35))
+                                .p(px(ui::SP_3))
+                                .flex()
+                                .flex_col()
+                                .gap(px(ui::SP_2))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(ui::SP_2))
+                                        .child(icon(IconName::ShieldAlert, ui::IC_SM, c(th.warning)))
+                                        .child(
+                                            div()
+                                                .text_size(px(ui::fs_body()))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child(t("remote.pending_approvals_title")),
+                                        ),
+                                )
+                                .children(approvals.into_iter().enumerate().map(|(i, ap)| {
+                                    let p_once = rc.peer_id.clone();
+                                    let p_sess = rc.peer_id.clone();
+                                    let p_deny = rc.peer_id.clone();
+                                    let aid = ap.approval_id;
+                                    div()
+                                        .id(("remote-ap-row", i))
+                                        .rounded(px(ui::R_MD))
+                                        .bg(c(th.base))
+                                        .border_1()
+                                        .border_color(crate::theme::divider())
+                                        .p(px(ui::SP_2))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(ui::SP_3))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(ui::SP_2))
+                                                        .child(ui::tag(ap.principal, c(th.accent)))
+                                                        .child(ui::tag(ap.risk, c(th.warning)))
+                                                        .child(ui::small(ap.reason)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(ui::mono_family())
+                                                        .text_size(px(ui::fs_mono()))
+                                                        .text_color(c(th.text))
+                                                        .child(ap.command),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(ui::SP_1))
+                                                .child(
+                                                    ui::button_sm(
+                                                        ("ap-deny", i),
+                                                        t("remote.ap_deny"),
+                                                        2,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(rt) = &this.remote_rt {
+                                                            rt.resolve_remote_approval(
+                                                                p_deny.clone(),
+                                                                aid,
+                                                                shellax_p2p_proto::rpc::ApprovalDecisionWire::Deny {
+                                                                    reason: "denied by remote operator".into(),
+                                                                },
+                                                            );
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    ui::button_sm(
+                                                        ("ap-once", i),
+                                                        t("remote.ap_once"),
+                                                        0,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(rt) = &this.remote_rt {
+                                                            rt.resolve_remote_approval(
+                                                                p_once.clone(),
+                                                                aid,
+                                                                shellax_p2p_proto::rpc::ApprovalDecisionWire::Once,
+                                                            );
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    ui::button_sm(
+                                                        ("ap-sess", i),
+                                                        t("remote.ap_session"),
+                                                        1,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(rt) = &this.remote_rt {
+                                                            rt.resolve_remote_approval(
+                                                                p_sess.clone(),
+                                                                aid,
+                                                                shellax_p2p_proto::rpc::ApprovalDecisionWire::Session,
+                                                            );
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                                ),
+                                        )
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(ui::fs_title()))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(c(th.text))
+                                            .child(tf(
+                                                "remote.agents_ws_title",
+                                                &[("alias", &rc.alias)],
+                                            )),
+                                    )
+                                    .child(ui::small(tf(
+                                        "remote.agents_ws_sub",
+                                        &[("os", &rc.os), ("id", &rc.short_id)],
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(ui::SP_2))
+                                    .child(
+                                        ui::button_sm("remote-ag-refresh", t("remote.refresh_ping"), 0)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(rt) = &this.remote_rt {
+                                                    rt.refresh_remote_context(peer_hex.clone());
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        ui::button_sm(
+                                            "remote-ag-shell",
+                                            t("remote.open_remote_terminal"),
+                                            1,
+                                        )
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.new_tab(crate::termview::Spec::Local, w, cx);
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .when(!clis.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .rounded(px(ui::R_LG))
+                                .bg(crate::theme::sub_bg())
+                                .border_1()
+                                .border_color(crate::theme::divider())
+                                .p(px(ui::SP_3))
+                                .flex()
+                                .flex_col()
+                                .gap(px(ui::SP_2))
+                                .child(ui::small(t("remote.quick_launch_agent")))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(ui::SP_2))
+                                        .children(clis.into_iter().enumerate().map(|(i, cli)| {
+                                            let p_hex = rc.peer_id.clone();
+                                            let cli_c = cli.clone();
+                                            ui::button_sm(
+                                                ("remote-launch-cli", i),
+                                                format!("+ {cli}"),
+                                                4,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(rt) = &this.remote_rt {
+                                                    rt.launch_remote_agent(
+                                                        p_hex.clone(),
+                                                        Some(cli_c.clone()),
+                                                        None,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }))
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(if sessions.is_empty() && history.is_empty() {
+                        ui::empty_state(
+                            IconName::Bot,
+                            t("remote.no_running_agents").to_string(),
+                            Some(t("remote.no_running_agents_hint").into()),
+                            vec![],
+                            true,
+                        )
+                        .into_any_element()
+                    } else if sessions.is_empty() {
+                        div().into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(ui::SP_2))
+                            .children(sessions.into_iter().enumerate().map(|(i, sess)| {
+                                let rc_c = rc.clone();
+                                let sid = sess.session_id.clone();
+                                div()
+                                    .id(("remote-sess-row", i))
+                                    .rounded(px(ui::R_SUB))
+                                    .bg(crate::theme::sub_bg())
+                                    .border_1()
+                                    .border_color(crate::theme::divider())
+                                    .px(px(ui::SP_3))
+                                    .py(px(ui::SP_2))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(ui::SP_3))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(ui::SP_2))
+                                                    .child(ui::row_title(sess.title.clone()))
+                                                    .when_some(sess.agent_kind.clone(), |d, k| {
+                                                        d.child(ui::tag(k, c(th.accent)))
+                                                    })
+                                                    .child(ui::tag(
+                                                        if sess.alive {
+                                                            t("remote.sess_alive")
+                                                        } else {
+                                                            t("remote.sess_exited")
+                                                        },
+                                                        if sess.alive {
+                                                            c(th.success)
+                                                        } else {
+                                                            c(th.overlay1)
+                                                        },
+                                                    )),
+                                            )
+                                            .child(ui::small(sess.cwd.clone())),
+                                    )
+                                    .child(
+                                        ui::button_sm(
+                                            ("remote-attach", i),
+                                            t("remote.take_over"),
+                                            1,
+                                        )
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            let tg = rc_c.ssh_target_for_session(Some(sid.clone()));
+                                            this.select_tool(Tool::Hosts, w, cx);
+                                            this.new_tab(crate::termview::Spec::Ssh(tg), w, cx);
+                                        })),
+                                    )
+                            }))
+                            .into_any_element()
+                    })
+                    .when(!history.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(ui::SP_2))
+                                .child(
+                                    div()
+                                        .text_size(px(ui::fs_small()))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(c(th.subtext))
+                                        .child(t("remote.history_title")),
+                                )
+                                .children(history.into_iter().take(20).enumerate().map(
+                                    |(i, h)| {
+                                        let p_hex = rc.peer_id.clone();
+                                        let ag = h.agent_id.clone();
+                                        let sid = h.session_id.clone();
+                                        let cwd = (!h.cwd.is_empty()).then(|| h.cwd.clone());
+                                        div()
+                                            .id(("remote-hist-row", i))
+                                            .rounded(px(ui::R_SUB))
+                                            .bg(crate::theme::sub_bg())
+                                            .border_1()
+                                            .border_color(crate::theme::divider())
+                                            .px(px(ui::SP_3))
+                                            .py(px(ui::SP_2))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(ui::SP_3))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(ui::SP_2))
+                                                            .child(ui::tag(ag.clone(), c(th.accent)))
+                                                            .when_some(h.model.clone(), |d, m| {
+                                                                d.child(ui::tag(m, c(th.overlay1)))
+                                                            })
+                                                            .child(ui::row_title(h.title.clone())),
+                                                    )
+                                                    .when(!h.cwd.is_empty(), |d| {
+                                                        d.child(ui::small(h.cwd.clone()))
+                                                    }),
+                                            )
+                                            .child(
+                                                ui::button_sm(
+                                                    ("remote-resume-hist", i),
+                                                    t("remote.resume_session"),
+                                                    0,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(rt) = &this.remote_rt {
+                                                        rt.resume_remote_session(
+                                                            p_hex.clone(),
+                                                            ag.clone(),
+                                                            sid.clone(),
+                                                            cwd.clone(),
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                            )
+                                    },
+                                )),
                         )
                     }),
             )

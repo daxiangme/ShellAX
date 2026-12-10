@@ -1,0 +1,28 @@
+[package]
+name = "shellax-daemon"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "shellax-daemon"
+path = "src/main.rs"
+
+[dependencies]
+shellax-p2p-proto = { path = "../../server/proto" }
+shellax-p2p = { path = "../shellax-p2p" }
+shellax-host = { path = "../shellax-host" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
+flume = "0.11"
+rand = "0.8"
+hex = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -80,6 +80,7 @@ impl Root {
         self.relink_follow(&layout, cx);
         let focused = layout.leaves()[0].clone();
         let at = at.min(self.tabs.len());
+        let context_peer = self.active_context.peer_id().map(String::from);
         self.tabs.insert(
             at,
             Tab {
@@ -88,6 +89,7 @@ impl Root {
                 name,
                 task: None,
                 zoomed: None,
+                context_peer,
             },
         );
         if Self::tab_module(&self.tabs[at], cx) == crate::activity::Tool::Agents {

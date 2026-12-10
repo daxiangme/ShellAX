@@ -197,6 +197,20 @@ cargo test --release
 ```
 测试账号、端口和密码只用于本机回环环境。
 
+## 自建中继服务端（Docker）
+`shellax-server` 位于 [server/](server/) 目录，用于在个人 VPS 上部署 P2P 信令与中继服务，镜像发布于 `ghcr.io/daxiangme/shellax-server:latest`。
+
+使用预构建镜像启动（先编辑 [server/docker-compose.yml](server/docker-compose.yml) 中的 `SHELLAX_PUBLIC_HOST`）：
+```bash
+cd server && docker compose up -d
+docker logs shellax-server   # 复制控制台输出的 shellax:// 配置串到客户端
+```
+
+或直接在 `server/` 目录内从源码构建镜像：
+```bash
+cd server && docker build -t shellax-server .
+```
+
 ## 社区与致谢
 
 - 感谢 [LINUX DO](https://linux.do/) 社区的技术交流与反馈支持

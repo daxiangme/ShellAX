@@ -67,6 +67,7 @@ pub enum Action {
     ToolTools,
     ToolBrew,
     ToolAgents,
+    ToolRemote,
     AgentNextAttention,
     AgentPrevAttention,
     NewAgentTask,
@@ -148,6 +149,7 @@ impl Action {
         Action::ToolTools,
         Action::ToolBrew,
         Action::ToolAgents,
+        Action::ToolRemote,
         Action::AgentNextAttention,
         Action::AgentPrevAttention,
         Action::NewAgentTask,
@@ -582,6 +584,13 @@ impl Action {
                 "alt-9",
                 I::Bot,
             ),
+            Action::ToolRemote => i(
+                "tool_remote",
+                t("tool.remote"),
+                t("tool.group"),
+                "alt-0",
+                I::Globe,
+            ),
             Action::AgentNextAttention => i(
                 "agent_next_attention",
                 t("act.agent_next_attention"),
@@ -658,6 +667,7 @@ impl Action {
             Action::ToolRedis => Some("redis"),
             Action::ToolDocker => Some("docker"),
             Action::ToolBrew => Some("brew"),
+            Action::ToolRemote => Some("remote"),
             _ => None,
         }
     }

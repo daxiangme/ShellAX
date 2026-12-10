@@ -1,0 +1,33 @@
+services:
+  shellax-server:
+    image: ghcr.io/daxiangme/shellax-server:latest
+    # Uncomment to build locally from ./server:
+    # build: .
+    container_name: shellax-server
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 128m
+    cpus: "0.5"
+    ports:
+      - "443:8443/tcp"
+      - "3478:3478/udp"
+    environment:
+      - SHELLAX_TCP_LISTEN=0.0.0.0:8443
+      - SHELLAX_UDP_LISTEN=0.0.0.0:3478
+      - SHELLAX_PUBLIC_HOST=<YOUR_VPS_IP_OR_DOMAIN>
+      - SHELLAX_SERVER_KEY=
+      # Use "pin" (self-signed ECDSA + SPKI pin) or "ca" (CA/ACME certificate)
+      - SHELLAX_TLS_MODE=pin
+    volumes:
+      # Named volume avoids host permission issues with non-root user 65532:65532.
+      # If switching to a bind mount (e.g. ./data:/data), run: chown 65532:65532 ./data
+      - shellax-data:/data
+
+volumes:
+  shellax-data:

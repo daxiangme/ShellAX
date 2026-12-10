@@ -1,3 +1,8 @@
+[workspace]
+resolver = "2"
+members = [".", "crates/*", "server", "server/proto"]
+exclude = ["extensions"]
+
 [package]
 name = "ssh-term-proto"
 version = "1.5.10"
@@ -105,6 +110,9 @@ digest = "0.10"
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 wasmi = { version = "1", default-features = false, features = ["std"] }
 sqlparser = { version = "0.63.0", features = ["visitor"] }
+shellax-p2p-proto = { path = "server/proto" }
+shellax-p2p = { path = "crates/shellax-p2p" }
+shellax-host = { path = "crates/shellax-host" }
 
 # Distribution build (installer payload): `cargo build --profile dist`.
 # Kept separate from `release` so day-to-day release builds/tests stay fast.

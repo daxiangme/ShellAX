@@ -433,6 +433,7 @@ impl Root {
             name: None,
             task: None,
             zoomed: None,
+            context_peer: self.active_context.peer_id().map(String::from),
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();

@@ -59,6 +59,7 @@ fn opt(args: &mut Vec<String>, name: &str) -> Option<String> {
 }
 
 fn main() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     ssh_term_proto::platform::init_env();
     // behave like other CLI tools when piped into `head` etc. (no EPIPE panic)
     #[cfg(unix)]

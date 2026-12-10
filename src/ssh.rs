@@ -12,6 +12,24 @@ use std::sync::Mutex as StdMutex;
 
 use crate::term::{BackendMsg, Session, Size};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct P2pTarget {
+    pub peer_id: String,
+    pub alias: String,
+}
+
+pub trait P2pSshStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> P2pSshStream for T {}
+
+pub type P2pDialFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(Box<dyn P2pSshStream>, String)>> + Send>,
+>;
+pub type P2pDialer = Arc<dyn Fn(String) -> P2pDialFuture + Send + Sync>;
+
+/// Global dialer registered by the P2P runtime so `ssh::connect()` can tunnel SSH/SFTP/forwards
+/// transparently over authenticated QUIC P2P streams.
+pub static P2P_DIALER: std::sync::OnceLock<P2pDialer> = std::sync::OnceLock::new();
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SshTarget {
@@ -58,6 +76,12 @@ pub struct SshTarget {
     /// Ephemeral local pane identifier injected as `SHELLAX_PANE` on SSH channels.
     #[serde(skip)]
     pub pane_id: Option<String>,
+    /// P2P peer destination when connecting to a remote ShellAX device over QUIC.
+    #[serde(skip)]
+    pub p2p: Option<P2pTarget>,
+    /// Optional remote `ManagedSession` id injected as `SHELLAX_SESSION` for live takeover.
+    #[serde(skip)]
+    pub p2p_session_id: Option<String>,
 }
 impl SshTarget {
     pub fn is_windows(&self) -> bool {
@@ -71,10 +95,16 @@ impl SshTarget {
         })
     }
     pub fn label(&self) -> String {
+        if let Some(p) = &self.p2p {
+            return format!("p2p://{}", p.alias);
+        }
         format!("{}@{}:{}", self.user, self.host, self.port)
     }
     /// Pool key: same user/host/port/jump chain → same connection.
     pub fn pool_key(&self) -> String {
+        if let Some(p) = &self.p2p {
+            return format!("p2p:{}", p.peer_id);
+        }
         let via = if self.use_proxy { "+proxy" } else { "" };
         match &self.jump {
             Some(j) => format!("{}>{}{via}", j.pool_key(), self.label()),
@@ -200,6 +230,8 @@ pub struct Handler {
     forwards: ForwardMap,
     /// "algorithm SHA256:…" of the server key, recorded for "Test connection".
     seen: Arc<std::sync::Mutex<Option<String>>>,
+    /// P2P connections already verify peer identity via QUIC TLS 1.3 + `HostAuthGate`; skip `known_hosts`.
+    p2p_verified: bool,
 }
 impl client::Handler for Handler {
     type Error = anyhow::Error;
@@ -210,6 +242,9 @@ impl client::Handler for Handler {
         let key = k.public_key();
         let fp = key.fingerprint(HashAlg::Sha256).to_string();
         *self.seen.lock().unwrap() = Some(format!("{} {fp}", key.algorithm()));
+        if self.p2p_verified {
+            return Ok(true);
+        }
         match check_known_host(&self.host, self.port, &key, &self.known_hosts)? {
             KnownHost::Match => Ok(true),
             KnownHost::Changed { line } => {
@@ -556,6 +591,50 @@ pub fn connect<'a>(
             ..Default::default()
         });
         let forwards: ForwardMap = Default::default();
+        if let Some(p2p) = &tg.p2p {
+            let dialer = P2P_DIALER
+                .get()
+                .ok_or_else(|| anyhow!("P2P dialer not initialized"))?;
+            let secs = CONNECT_TIMEOUT_SECS.load(Relaxed).max(1);
+            let (stream, ephemeral_token) =
+                tokio::time::timeout(Duration::from_secs(secs), (dialer)(p2p.peer_id.clone()))
+                    .await
+                    .map_err(|_| anyhow!(tf("ssh.connect_timeout", &[("secs", &secs)])))??;
+            let handler = Handler {
+                host: tg.host.clone(),
+                port: tg.port,
+                known_hosts: tg.known_hosts.clone(),
+                prompt: prompts.hostkey.clone(),
+                failure: failure.clone(),
+                forwards: forwards.clone(),
+                seen: Default::default(),
+                p2p_verified: true,
+            };
+            let mut h = tokio::time::timeout(
+                Duration::from_secs(60),
+                client::connect_stream(cfg, stream, handler),
+            )
+            .await
+            .map_err(|_| anyhow!(t("ssh.handshake_timeout")))??;
+            if !h
+                .authenticate_password(&tg.user, ephemeral_token)
+                .await?
+                .success()
+            {
+                return Err(anyhow!("P2P ephemeral SSH authentication failed"));
+            }
+            let os_cache = match tg.os.and_then(|o| o.badge_id()) {
+                Some(id) => tokio::sync::OnceCell::new_with(Some(Some(id.to_string()))),
+                None => tokio::sync::OnceCell::new(),
+            };
+            return Ok(Arc::new(Conn {
+                handle: h,
+                label: tg.label(),
+                forwards,
+                _jump: None,
+                os_cache,
+            }));
+        }
         let handler = Handler {
             host: tg.host.clone(),
             port: tg.port,
@@ -564,6 +643,7 @@ pub fn connect<'a>(
             failure: failure.clone(),
             forwards: forwards.clone(),
             seen: Default::default(),
+            p2p_verified: false,
         };
         let secs = CONNECT_TIMEOUT_SECS.load(Relaxed).max(1);
         let res: Result<(client::Handle<Handler>, Option<Arc<Conn>>)> = async {
@@ -1047,6 +1127,7 @@ pub async fn test_connection(
         failure: failure.clone(),
         forwards: Default::default(),
         seen: seen.clone(),
+        p2p_verified: false,
     };
     // the host-key prompt may wait for the user: allow it beyond the step limit
     let mut h = match tokio::time::timeout(
@@ -1339,6 +1420,9 @@ pub enum ShellLaunch {
 /// Windows OpenSSH targets skip POSIX-only `tmux_command` and `style_shell_command()`,
 /// using a clean `request_shell()` by default (or the explicitly requested Windows shell).
 pub fn shell_launch_mode(target: &SshTarget, is_windows: bool, style: bool) -> ShellLaunch {
+    if target.p2p.is_some() {
+        return ShellLaunch::RequestShell;
+    }
     if is_windows {
         return match target
             .shell
@@ -1578,6 +1662,9 @@ async fn run_shell(
     }
     if let Some(pid) = target.pane_id.as_ref().filter(|s| !s.is_empty()) {
         let _ = ch.set_env(false, "SHELLAX_PANE", pid.clone()).await;
+    }
+    if let Some(sid) = target.p2p_session_id.as_ref().filter(|s| !s.is_empty()) {
+        let _ = ch.set_env(false, "SHELLAX_SESSION", sid.clone()).await;
     }
     let sz = s.size();
     ch.request_pty(

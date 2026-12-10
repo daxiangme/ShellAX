@@ -1,0 +1,30 @@
+[package]
+name = "shellax-p2p"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+flume = "0.11"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hex = "0.4"
+hmac = "0.12"
+iroh = { version = "1.6.0", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
+iroh-relay = { version = "1.6.0", default-features = false, features = ["metrics", "tls-aws-lc-rs"] }
+rand = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+shellax-p2p-proto = { path = "../../server/proto" }
+subtle = "2.6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "__rustls-tls"] }
+toml = "0.8"
+tracing = "0.1"
+webpki-roots = "1"
+
+[dev-dependencies]
+shellax-server = { path = "../../server" }

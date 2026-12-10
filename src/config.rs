@@ -835,7 +835,7 @@ impl Tags {
 }
 
 /// Core sidebar modules that are always enabled and cannot be disabled.
-pub const CORE_MODULES: &[&str] = &["hosts", "sftp", "ports", "tools"];
+pub const CORE_MODULES: &[&str] = &["hosts", "remote", "sftp", "ports", "tools"];
 
 /// Optional sidebar modules that can be toggled per workspace profile or individually in Settings.
 pub const OPTIONAL_MODULES: &[&str] = &["agents", "database", "redis", "docker", "brew"];
@@ -1134,6 +1134,57 @@ impl Default for SyncSettings {
     }
 }
 
+/// P2P remote control & remote Agent workbench configuration.
+/// Secrets (`Server Key`, fixed host access password hash) NEVER live here — they are stored
+/// exclusively in `SecretStore` (`remote:server_key`, `remote:host_pw_hash`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RemoteConfig {
+    pub enabled: bool,
+    pub server_url: String,
+    pub udp_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_pin_sha256: Option<String>,
+    pub tls_mode: String,
+    pub host_enabled: bool,
+    pub host_locked: bool,
+    pub access_mode: String,
+    pub network_mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_dirs: Vec<String>,
+    pub device_alias: String,
+    /// Indicator only (true once host password hash is stored in SecretStore).
+    pub default_password_set: bool,
+}
+
+fn default_device_alias() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ShellAX".into())
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_url: String::new(),
+            udp_port: 3478,
+            cert_pin_sha256: None,
+            tls_mode: "pin".into(),
+            host_enabled: false,
+            host_locked: false,
+            access_mode: "password_and_tofu".into(),
+            network_mode: "auto".into(),
+            allowed_dirs: Vec::new(),
+            device_alias: default_device_alias(),
+            default_password_set: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct Settings {
@@ -1181,6 +1232,9 @@ pub struct Settings {
     /// Zero-server E2EE sync settings (never contains passwords or passphrases).
     #[serde(default)]
     pub sync: SyncSettings,
+    /// P2P remote control & remote Agent workbench settings (never contains secrets).
+    #[serde(default)]
+    pub remote: RemoteConfig,
     /// legacy top-level keys (v0.5 files); folded into sections on load
     #[serde(skip_serializing)]
     pub theme: Option<String>,
@@ -1302,6 +1356,8 @@ impl Settings {
         copy.sync.last_sync_at.clear();
         copy.sync.last_sync_hash.clear();
         copy.sync.device_id.clear();
+        copy.remote.host_locked = false;
+        copy.remote.default_password_set = false;
         copy
     }
 
@@ -2805,6 +2861,36 @@ disabled_modules = ["hosts", "agents", "database", "redis", "docker", "brew"]
 
         let encoded = toml::to_string_pretty(&parsed).unwrap();
         assert_eq!(Settings::parse(&encoded).unwrap(), parsed);
+    }
+
+    #[test]
+    fn remote_config_defaults_and_roundtrip() {
+        let def = Settings::parse("").unwrap();
+        assert!(!def.remote.enabled);
+        assert_eq!(def.remote.udp_port, 3478);
+        assert_eq!(def.remote.access_mode, "password_and_tofu");
+        assert_eq!(def.remote.network_mode, "auto");
+
+        let raw = r#"
+[remote]
+enabled = true
+server_url = "https://1.2.3.4:443"
+udp_port = 3478
+tls_mode = "pin"
+cert_pin_sha256 = "abc"
+host_enabled = true
+access_mode = "password_only"
+network_mode = "relay_only"
+allowed_dirs = ["/tmp"]
+device_alias = "WorkStation"
+"#;
+        let parsed = Settings::parse(raw).unwrap();
+        assert!(parsed.remote.enabled);
+        assert_eq!(parsed.remote.server_url, "https://1.2.3.4:443");
+        assert_eq!(parsed.remote.access_mode, "password_only");
+        assert_eq!(parsed.remote.allowed_dirs, vec!["/tmp"]);
+        let out = toml::to_string_pretty(&parsed).unwrap();
+        assert_eq!(Settings::parse(&out).unwrap(), parsed);
     }
 
     #[test]

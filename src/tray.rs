@@ -7,6 +7,8 @@
 pub enum TrayCmd {
     Show,
     NewLocal,
+    ToggleRemoteHost,
+    LockRemoteHost,
     Quit,
 }
 
@@ -15,12 +17,15 @@ pub struct AppTray {
     pub agents: usize,
     pub waiting: usize,
     pub zh: bool,
+    pub remote_host_on: bool,
+    pub remote_guests: usize,
+    pub remote_locked: bool,
     pub tx: flume::Sender<TrayCmd>,
 }
 
 impl AppTray {
     pub fn summary(&self) -> String {
-        match (self.zh, self.agents, self.waiting) {
+        let base_desc = match (self.zh, self.agents, self.waiting) {
             (true, 0, _) => "ShellAX · 没有运行中的 Agent".into(),
             (true, n, 0) => format!("ShellAX · {n} 个 Agent 运行中"),
             (true, n, w) => format!("ShellAX · {n} 个 Agent 运行中（{w} 个等待输入）"),
@@ -33,6 +38,33 @@ impl AppTray {
                 "ShellAX · {n} agent{} running ({w} waiting for input)",
                 if n == 1 { "" } else { "s" }
             ),
+        };
+        if self.remote_locked {
+            if self.zh {
+                "ShellAX · 远程被控已锁定".into()
+            } else {
+                "ShellAX · remote host locked".into()
+            }
+        } else if self.remote_host_on && self.remote_guests > 0 {
+            if self.zh {
+                format!("ShellAX · 远程被控中（{} 个连接） · {base_desc}", self.remote_guests)
+            } else {
+                format!("ShellAX · remote host active ({}) · {base_desc}", self.remote_guests)
+            }
+        } else {
+            base_desc
+        }
+    }
+    pub fn remote_status_label(&self) -> String {
+        match (self.zh, self.remote_host_on, self.remote_locked, self.remote_guests) {
+            (true, _, true, _) => "远程被控：已锁定".into(),
+            (true, true, false, n) if n > 0 => format!("远程被控：已开启（{n} 个连接）"),
+            (true, true, false, _) => "远程被控：已开启".into(),
+            (true, false, false, _) => "远程被控：未开启".into(),
+            (false, _, true, _) => "Remote host: locked".into(),
+            (false, true, false, n) if n > 0 => format!("Remote host: on ({n} connected)"),
+            (false, true, false, _) => "Remote host: on".into(),
+            (false, false, false, _) => "Remote host: off".into(),
         }
     }
     pub fn labels(&self) -> [&'static str; 3] {
@@ -119,9 +151,27 @@ impl ksni::Tray for AppTray {
                 ..Default::default()
             }
             .into(),
+            StandardItem {
+                label: self.remote_status_label(),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
             ksni::MenuItem::Separator,
             item(a, TrayCmd::Show),
             item(b, TrayCmd::NewLocal),
+            item(
+                if self.zh {
+                    if self.remote_host_on { "关闭远程被控" } else { "开启远程被控" }
+                } else {
+                    if self.remote_host_on { "Disable remote host" } else { "Enable remote host" }
+                },
+                TrayCmd::ToggleRemoteHost,
+            ),
+            item(
+                if self.zh { "一键断开并锁定" } else { "Disconnect & Lock" },
+                TrayCmd::LockRemoteHost,
+            ),
             ksni::MenuItem::Separator,
             item(c, TrayCmd::Quit),
         ]
@@ -164,6 +214,9 @@ mod tests {
             agents: 0,
             waiting: 0,
             zh: true,
+            remote_host_on: false,
+            remote_guests: 0,
+            remote_locked: false,
             tx,
         };
         assert!(t.summary().contains("没有"));

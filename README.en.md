@@ -199,6 +199,20 @@ cargo test --release
 ```
 The test account, port, and password are only for the loopback environment.
 
+## Self-Hosted Relay Server (Docker)
+`shellax-server` lives in [server/](server/) and provides self-hosted P2P signaling and relay services. Prebuilt images are published at `ghcr.io/daxiangme/shellax-server:latest`.
+
+Start with the prebuilt image (set `SHELLAX_PUBLIC_HOST` in [server/docker-compose.yml](server/docker-compose.yml) first):
+```bash
+cd server && docker compose up -d
+docker logs shellax-server   # copy the printed shellax:// URI into the client
+```
+
+Or build the Docker image directly inside `server/`:
+```bash
+cd server && docker build -t shellax-server .
+```
+
 ## Community & Acknowledgements
 
 - Thanks to the [LINUX DO](https://linux.do/) community for feedback and discussion

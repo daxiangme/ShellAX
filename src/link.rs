@@ -6,6 +6,7 @@
 pub enum Kind {
     Ssh,
     Sftp,
+    ShellaxRemote,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +17,7 @@ pub struct Link {
     pub port: Option<u16>,
     pub path: Option<String>,
     pub dropped_password: bool,
+    pub raw_url: Option<String>,
 }
 
 fn pct_decode(s: &str) -> String {
@@ -41,6 +43,18 @@ pub fn parse(url: &str) -> Result<Link, String> {
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| format!("not a link: {url}"))?;
+    if scheme.eq_ignore_ascii_case("shellax") {
+        let parsed = shellax_p2p_proto::uri::ServerUri::parse(url).map_err(|e| format!("{e}"))?;
+        return Ok(Link {
+            kind: Kind::ShellaxRemote,
+            user: None,
+            host: parsed.host,
+            port: Some(parsed.port),
+            path: None,
+            dropped_password: false,
+            raw_url: Some(url.to_string()),
+        });
+    }
     let kind = match scheme.to_ascii_lowercase().as_str() {
         "ssh" => Kind::Ssh,
         "sftp" | "scp" => Kind::Sftp,
@@ -103,6 +117,7 @@ pub fn parse(url: &str) -> Result<Link, String> {
         port,
         path,
         dropped_password: dropped,
+        raw_url: None,
     })
 }
 
@@ -118,7 +133,11 @@ pub fn from_args(args: &[String]) -> Vec<String> {
             continue;
         }
         let l = a.to_ascii_lowercase();
-        if l.starts_with("ssh://") || l.starts_with("sftp://") || l.starts_with("scp://") {
+        if l.starts_with("ssh://")
+            || l.starts_with("sftp://")
+            || l.starts_with("scp://")
+            || l.starts_with("shellax://")
+        {
             out.push(a.clone());
         }
     }
@@ -171,5 +190,13 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(from_args(&args), vec!["ssh://a@b", "sftp://c"]);
+
+        let remote_url = "shellax://v1/1.2.3.4:443?k=aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z&mode=ca";
+        let rl = parse(remote_url).unwrap();
+        assert_eq!(rl.kind, Kind::ShellaxRemote);
+        assert_eq!(rl.host, "1.2.3.4");
+        assert_eq!(rl.port, Some(443));
+        assert_eq!(rl.raw_url.as_deref(), Some(remote_url));
+        assert_eq!(from_args(&[remote_url.to_string()]), vec![remote_url]);
     }
 }

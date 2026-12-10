@@ -474,6 +474,7 @@ impl Root {
                         name: tab_name,
                         task: task_meta,
                         zoomed: None,
+                        context_peer: self.active_context.peer_id().map(String::from),
                     });
                 }
                 send_when_shell_ready(pane.clone(), cli, cx);

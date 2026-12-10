@@ -4019,6 +4019,7 @@ impl Root {
             name: (!tab_title.is_empty()).then_some(tab_title),
             task: task_meta,
             zoomed: None,
+            context_peer: self.active_context.peer_id().map(String::from),
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();
@@ -4157,6 +4158,7 @@ impl Root {
             name: None,
             task: None,
             zoomed: None,
+            context_peer: self.active_context.peer_id().map(String::from),
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();
@@ -4508,6 +4510,7 @@ impl Root {
             name: (!is_auto_name).then_some(raw_name),
             task: Some(task_meta),
             zoomed: None,
+            context_peer: self.active_context.peer_id().map(String::from),
         });
         self.active = self.tabs.len() - 1;
         self.leave_settings();
@@ -10478,6 +10481,7 @@ fn render_running_row_el(
                                     name: None,
                                     task: None,
                                     zoomed: None,
+                                    context_peer: this.active_context.peer_id().map(String::from),
                                 });
                                 this.active = this.tabs.len() - 1;
                                 w.focus(&fh, cx);
@@ -10673,6 +10677,7 @@ fn render_running_row_el(
                                     name: None,
                                     task: None,
                                     zoomed: None,
+                                    context_peer: this.active_context.peer_id().map(String::from),
                                 });
                                 this.active = this.tabs.len() - 1;
                                 w.focus(&fh, cx);
