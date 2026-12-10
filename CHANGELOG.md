@@ -6,6 +6,23 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.6.1
+
+### 新增与优化
+
+- **远程态顶栏归位与上下文隔离**：将远程设备切换器移入左上角 Logo 区（侧栏收起时自动回落至标签栏），配合无边框轻量化切换器与 `Undo2` 返回本机按钮；为标签页、关注队列与右侧卡片补齐 `context_peer` 隔离。
+- **远程主机与 Agent 工作台对齐原生体验**：远程态左侧活动栏收敛为「主机」与「Agent」（设备中心从顶部切换器进入）；远程主机侧栏复用 `hosttree` 展示被控电脑默认终端与多级可折叠分组/主机/目录树；远程 Agent 复用原生项目对话树、欢迎页、历史卡片及完整 Agent 标签页打开流程，与本机操作体验一致。
+
+### 问题修复
+
+- **修复远程顶栏挤压与模块视图不一致**：移除远程态顶栏多余强调色底边线，修正 `drag_spacer` 与远程切换器平分宽度导致的设备名挤压问题，并清理非核心模块的冗余远程 UI 分支。
+
+### English
+
+- **Top-left remote device switcher & context isolation**: Moved the active remote device switcher into the top-left logo slot (falling back to the tab bar when the sidebar collapses) with a borderless native style and `Undo2` return-to-local button, alongside `context_peer` isolation for tabs, attention items, and docks.
+- **Native Hosts & Agent parity in remote mode**: Scoped the remote activity strip to Hosts and Agents (with Device Hub accessible from the top switcher), reused `hosttree` in the remote Hosts sidebar for multi-level collapsible groups, hosts, and places, and unified remote Agents onto the native project/conversation tree, welcome view, history archive dock, and full Agent tab flow.
+- **UI polish & cleanup**: Removed the accent bottom border on the remote header, fixed `drag_spacer` width contention squeezing the device alias, and removed unused non-core remote UI branches.
+
 ## 1.6.0
 
 ### 新增与优化
