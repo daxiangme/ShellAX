@@ -607,6 +607,31 @@ pub fn inject_agy_session_settings(cmd: &str, settings_path: &std::path::Path) -
     format!("{trimmed} --settings {quoted}")
 }
 
+/// Build an inline `OPENCODE_CLI_CONFIG_CONTENT` JSON value that disables OpenCode's built-in
+/// multi-session tab strip (`{"tabs":{"mode":"off"}}`) inside ShellAX Agent Workbench panes,
+/// merging over any existing JSON object in the environment while respecting an explicit
+/// `tabs.mode` / `tabs.enabled` override already present in `existing`.
+pub fn opencode_cli_config_disable_tabs(existing: Option<&str>) -> String {
+    let mut root = existing
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let tabs_val = root
+        .entry("tabs".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !tabs_val.is_object() {
+        *tabs_val = serde_json::json!({});
+    }
+    if let Some(tabs_obj) = tabs_val.as_object_mut() {
+        if !tabs_obj.contains_key("mode") && !tabs_obj.contains_key("enabled") {
+            tabs_obj.insert("mode".to_string(), serde_json::Value::String("off".into()));
+        }
+    }
+    serde_json::Value::Object(root).to_string()
+}
+
 /// Known external coding-agent CLIs: `(agent_id, display_label, executable_name)`.
 pub const KNOWN_AGENT_CLIS: &[(&str, &str, &str)] = &[
     ("claude", "Claude Code", "claude"),
@@ -1651,6 +1676,11 @@ pub fn identify(
         }
     }
     let t = title.to_ascii_lowercase();
+    if t.starts_with("oc |") || t.starts_with("oc|") {
+        if let Some(i) = by_name("opencode") {
+            return Some(i);
+        }
+    }
     manifests.iter().position(|m| {
         m.names().any(|n| {
             t.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
@@ -2923,5 +2953,115 @@ Completed
         assert_eq!(s.short_label, "12%");
         assert_eq!(s.used_tokens, Some(120_000));
         assert_eq!(s.window_tokens, Some(1_000_000));
+    }
+
+    #[test]
+    fn opencode_manifest_detects_v2_working_idle_and_blocked_states() {
+        let all = bundled();
+        let oc = all.iter().find(|m| m.id == "opencode").expect("opencode manifest");
+        fn inp(screen: &str) -> DetectionInput<'_> {
+            DetectionInput {
+                screen,
+                osc_title: "OC | 重启当前服务",
+                osc_progress: "",
+            }
+        }
+
+        // Working with animations disabled (`[⋯] esc interrupt`)
+        let no_anim_working = concat!(
+            "  已调整轻提示圆角...\n",
+            "┃ Ask anything… \"Fix a TODO\"\n",
+            "┃ Build · Gemini 4 Neon · medium\n",
+            "╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n",
+            " [⋯] esc interrupt\n",
+        );
+        assert_eq!(oc.detect(inp(no_anim_working)).state, AgentState::Working);
+
+        // Working with Esc armed (`esc again to interrupt`)
+        let armed_working = concat!(
+            "┃ Build · Gemini 4 Neon\n",
+            "╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n",
+            " [⋯] esc again to interrupt\n",
+        );
+        assert_eq!(oc.detect(inp(armed_working)).state, AgentState::Working);
+
+        // Working with animated block progress bar (even if `esc interrupt` is truncated)
+        let block_working = concat!(
+            "┃ Build · Gemini 4 Neon\n",
+            "╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n",
+            " ■■■■⬝⬝⬝⬝ esc int…\n",
+        );
+        assert_eq!(oc.detect(inp(block_working)).state, AgentState::Working);
+
+        // Idle after turn finishes, even if earlier scrollback mentioned `esc interrupt` or `■■■■`
+        let idle_after_turn = concat!(
+            "  We fixed esc interrupt and ■■■■ detection.\n",
+            "  Line 2\n",
+            "  Line 3\n",
+            "  Line 4\n",
+            "  Line 5\n",
+            "  Line 6\n",
+            "┃ Ask anything… \"Fix a TODO\"\n",
+            "┃ Build · Gemini 4 Neon · medium\n",
+            "╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n",
+            "~/workspace/DXAiFlow:main\n",
+        );
+        assert_eq!(oc.detect(inp(idle_after_turn)).state, AgentState::Idle);
+
+        // Idle with transparent theme (no `╹▀` border) and draft text
+        let idle_transparent = concat!(
+            "┃ 请优化这个组件\n",
+            "┃ Build · Gemini 4 Neon · medium\n",
+            "~/workspace/DXAiFlow:main\n",
+        );
+        assert_eq!(oc.detect(inp(idle_transparent)).state, AgentState::Idle);
+
+        // Blocked on permission prompt and interactive question form
+        assert_eq!(
+            oc.detect(inp("△ Permission required\nRun git push?\nenter allow   esc dismiss\n"))
+                .state,
+            AgentState::Blocked
+        );
+        assert_eq!(
+            oc.detect(inp("Choose mode\n↑↓ select   enter choose   tab next   esc dismiss\n"))
+                .state,
+            AgentState::Blocked
+        );
+        assert_eq!(
+            oc.detect(inp("Enter value\nenter submit   esc dismiss\n")).state,
+            AgentState::Blocked
+        );
+
+        // Identify OpenCode from its `OC | <title>` OSC title prefix
+        let idx = identify(&all, None, None, "OC | 重启当前服务").expect("identify OC title");
+        assert_eq!(all[idx].id, "opencode");
+    }
+
+    #[test]
+    fn opencode_cli_config_disable_tabs_merges_cleanly() {
+        let fresh: serde_json::Value =
+            serde_json::from_str(&opencode_cli_config_disable_tabs(None)).unwrap();
+        assert_eq!(fresh, serde_json::json!({"tabs": {"mode": "off"}}));
+
+        let merged: serde_json::Value = serde_json::from_str(
+            &opencode_cli_config_disable_tabs(Some(
+                r#"{"animations":false,"tabs":{"indicators":"numbers"}}"#,
+            )),
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            serde_json::json!({"animations": false, "tabs": {"indicators": "numbers", "mode": "off"}})
+        );
+
+        let preserved: serde_json::Value = serde_json::from_str(
+            &opencode_cli_config_disable_tabs(Some(r#"{"tabs":{"mode":"on"}}"#)),
+        )
+        .unwrap();
+        assert_eq!(preserved, serde_json::json!({"tabs": {"mode": "on"}}));
+
+        let invalid: serde_json::Value =
+            serde_json::from_str(&opencode_cli_config_disable_tabs(Some("not-json"))).unwrap();
+        assert_eq!(invalid, serde_json::json!({"tabs": {"mode": "off"}}));
     }
 }

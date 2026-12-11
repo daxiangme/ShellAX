@@ -30,6 +30,8 @@ pub struct Req {
     pub pane_id: String,
     pub url: String,
     pub token: String,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -226,6 +228,11 @@ fn spawn(req: &Req, map: Map) -> Result<Arc<Mutex<Pty>>> {
     if !req.token.is_empty() {
         cmd.env("SHELLAX_TOKEN", &req.token);
     }
+    for (k, v) in &req.env {
+        if !k.is_empty() {
+            cmd.env(k, v);
+        }
+    }
     let cwd = if req.cwd.is_empty() {
         std::env::var("HOME").unwrap_or_else(|_| "/".into())
     } else {
@@ -355,6 +362,19 @@ pub fn attach_with_pane(
     cwd: &str,
     pane_id: Option<&str>,
 ) -> Result<Arc<Session>> {
+    attach_with_pane_env(sock, id, size, shell, cwd, pane_id, &[])
+}
+
+/// Attach a terminal Session to daemon PTY `id` with an optional stable `pane_id` and extra env.
+pub fn attach_with_pane_env(
+    sock: &Path,
+    id: &str,
+    size: Size,
+    shell: &str,
+    cwd: &str,
+    pane_id: Option<&str>,
+    extra_env: &[(String, String)],
+) -> Result<Arc<Session>> {
     let (url, token) = crate::ssh::POLICY_ENDPOINT
         .lock()
         .unwrap()
@@ -375,6 +395,7 @@ pub fn attach_with_pane(
             pane_id: pane_id.unwrap_or(id).into(),
             url,
             token,
+            env: extra_env.to_vec(),
         })?
     )?;
     let (session, out_tx, from_ui) = Session::new(size);

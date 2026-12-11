@@ -212,6 +212,17 @@ pub fn spawn_local_with_pane(
     cwd: Option<&std::path::Path>,
     pane_id: Option<&str>,
 ) -> Result<Arc<Session>> {
+    spawn_local_with_pane_env(size, shell, cwd, pane_id, &[])
+}
+
+/// Spawn a local PTY with an optional stable `pane_id` and additional environment overrides.
+pub fn spawn_local_with_pane_env(
+    size: Size,
+    shell: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    pane_id: Option<&str>,
+    extra_env: &[(String, String)],
+) -> Result<Arc<Session>> {
     let (session, out_tx, from_ui) = Session::new(size);
     let pty = native_pty_system();
     let pair = pty.openpty(PtySize {
@@ -297,6 +308,11 @@ pub fn spawn_local_with_pane(
         if let Some((port, token)) = crate::ssh::POLICY_ENDPOINT.lock().unwrap().clone() {
             cmd.env("SHELLAX_URL", format!("http://127.0.0.1:{port}"));
             cmd.env("SHELLAX_TOKEN", token);
+        }
+    }
+    for (k, v) in extra_env {
+        if !k.is_empty() {
+            cmd.env(k, v);
         }
     }
     // Windows PowerShell 5.1 reads the console code page once, at startup, and then encodes

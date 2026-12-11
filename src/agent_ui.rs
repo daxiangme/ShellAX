@@ -4187,6 +4187,7 @@ impl Root {
             Spec::Local,
             PaneInit {
                 cwd: spawn_dir.clone(),
+                agent_workbench: true,
                 ..Default::default()
             },
             window,
@@ -4301,6 +4302,7 @@ impl Root {
             Spec::Local,
             PaneInit {
                 cwd: spawn_dir,
+                agent_workbench: true,
                 ..Default::default()
             },
             window,
@@ -4365,6 +4367,7 @@ impl Root {
             Spec::Local,
             PaneInit {
                 cwd: dir.clone(),
+                agent_workbench: true,
                 ..Default::default()
             },
             window,
@@ -4723,6 +4726,7 @@ impl Root {
                 Spec::Local,
                 PaneInit {
                     cwd: Some(pane_cwd),
+                    agent_workbench: true,
                     ..Default::default()
                 },
                 window,
@@ -4784,6 +4788,7 @@ impl Root {
                 Spec::Local,
                 PaneInit {
                     cwd: Some(comp_cwd),
+                    agent_workbench: true,
                     ..Default::default()
                 },
                 window,
@@ -12343,6 +12348,7 @@ fn render_running_row_el(
                                         Spec::Local,
                                         PaneInit {
                                             cwd: Some(wt.display().to_string()),
+                                            agent_workbench: true,
                                             ..Default::default()
                                         },
                                         w,

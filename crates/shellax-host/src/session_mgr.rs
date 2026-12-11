@@ -224,6 +224,12 @@ impl ManagedSession {
             }
             env.insert(k, v);
         }
+        if opts.agent_kind.is_some() {
+            let merged = opencode_cli_config_disable_tabs(
+                env.get("OPENCODE_CLI_CONFIG_CONTENT").map(String::as_str),
+            );
+            env.insert("OPENCODE_CLI_CONFIG_CONTENT".into(), merged);
+        }
 
         let (out_tx, _) = broadcast::channel(512);
         let initial_state = if opts.agent_kind.is_some() {
@@ -674,6 +680,27 @@ fn now_unix() -> i64 {
         .as_secs() as i64
 }
 
+fn opencode_cli_config_disable_tabs(existing: Option<&str>) -> String {
+    let mut root = existing
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let tabs_val = root
+        .entry("tabs".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !tabs_val.is_object() {
+        *tabs_val = serde_json::json!({});
+    }
+    if let Some(tabs_obj) = tabs_val.as_object_mut() {
+        if !tabs_obj.contains_key("mode") && !tabs_obj.contains_key("enabled") {
+            tabs_obj.insert("mode".to_string(), serde_json::Value::String("off".into()));
+        }
+    }
+    serde_json::Value::Object(root).to_string()
+}
+
 /// Strips terminal query escape sequences (DA1/DA2, XTVERSION, DSR/CPR, DECRQM,
 /// Kitty keyboard query, XTWINOPS size queries, and OSC color queries) from a replayed
 /// ring-buffer snapshot so a newly attached terminal emulator does not emit stale
@@ -828,5 +855,46 @@ mod tests {
         assert!(text.contains("42 137"), "expected 42x137 stty size, got: {text}");
 
         let _ = mgr.kill(&ms.session_id);
+    }
+
+    #[test]
+    fn agent_session_injects_opencode_tabs_off_env_only_for_agents() {
+        let ag = ManagedSession::new_deferred(CreateSessionOpts {
+            agent_kind: Some("opencode".into()),
+            defer_start: true,
+            ..Default::default()
+        });
+        let ag_env = ag
+            .pending_spawn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .env
+            .get("OPENCODE_CLI_CONFIG_CONTENT")
+            .cloned()
+            .expect("agent session should inject OPENCODE_CLI_CONFIG_CONTENT");
+        let parsed: serde_json::Value = serde_json::from_str(&ag_env).unwrap();
+        assert_eq!(parsed["tabs"]["mode"], "off");
+
+        let sh = ManagedSession::new_deferred(CreateSessionOpts {
+            agent_kind: None,
+            defer_start: true,
+            ..Default::default()
+        });
+        let sh_env = sh
+            .pending_spawn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .env
+            .get("OPENCODE_CLI_CONFIG_CONTENT")
+            .cloned();
+        assert_eq!(
+            sh_env,
+            std::env::var("OPENCODE_CLI_CONFIG_CONTENT").ok(),
+            "plain shell session should not override OPENCODE_CLI_CONFIG_CONTENT"
+        );
     }
 }

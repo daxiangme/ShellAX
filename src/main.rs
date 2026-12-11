@@ -245,6 +245,7 @@ pub(crate) struct PaneInit {
     pub(crate) pane_id: Option<String>,
     pub(crate) agent_session: Option<ssh_term_proto::session_store::SavedAgentSession>,
     pub(crate) init_size: Option<ssh_term_proto::term::Size>,
+    pub(crate) agent_workbench: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1867,6 +1868,15 @@ impl Root {
                     .cwd
                     .as_deref()
                     .and_then(ssh_term_proto::session_store::restore_local_dir_fs);
+                let extra_env: Vec<(String, String)> = if pi.agent_workbench {
+                    let existing = std::env::var("OPENCODE_CLI_CONFIG_CONTENT").ok();
+                    vec![(
+                        "OPENCODE_CLI_CONFIG_CONTENT".into(),
+                        agent::opencode_cli_config_disable_tabs(existing.as_deref()),
+                    )]
+                } else {
+                    Vec::new()
+                };
                 #[cfg(unix)]
                 if config::get().session.local_daemon {
                     let id = pi
@@ -1883,13 +1893,14 @@ impl Root {
                         })
                         .unwrap_or_else(|| "shellax-cli".into());
                     match ssh_term_proto::daemon::ensure(&sock, &exe).and_then(|_| {
-                        ssh_term_proto::daemon::attach_with_pane(
+                        ssh_term_proto::daemon::attach_with_pane_env(
                             &sock,
                             &id,
                             init,
                             &shell,
                             spawn_at.as_deref().unwrap_or(""),
                             Some(pid.as_str()),
+                            &extra_env,
                         )
                     }) {
                         Ok(sess) => {
@@ -1909,11 +1920,12 @@ impl Root {
                         }
                     }
                 }
-                let sess = local::spawn_local_with_pane(
+                let sess = local::spawn_local_with_pane_env(
                     init,
                     (!shell.is_empty()).then_some(shell.as_str()),
                     spawn_at.as_deref().map(std::path::Path::new),
                     Some(pid.as_str()),
+                    &extra_env,
                 );
                 let v = cx.new(|cx| TermView::new(&title, Spec::Local, sess, h, m, window, cx));
                 v.update(cx, |v, _| {
@@ -2512,6 +2524,7 @@ impl Root {
             spec,
             PaneInit {
                 cwd,
+                agent_workbench: ws == Some(activity::Tool::Agents),
                 ..Default::default()
             },
             window,
@@ -3579,12 +3592,13 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Node<Entity<TermView>> {
         let mut empty = [].iter();
-        self.build_node_with_ids(n, &mut empty, window, cx)
+        self.build_node_with_ids(n, &mut empty, false, window, cx)
     }
     fn build_node_with_ids(
         &mut self,
         n: &ssh_term_proto::session_store::NodeSave,
         ids: &mut std::slice::Iter<'_, String>,
+        agent_workbench: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Node<Entity<TermView>> {
@@ -3607,6 +3621,7 @@ impl Root {
                         resume,
                         pane_id: next_pid,
                         agent_session,
+                        agent_workbench,
                         ..Default::default()
                     },
                     window,
@@ -3709,8 +3724,8 @@ impl Root {
                     Dir::Horizontal
                 },
                 ratio: *ratio,
-                a: Box::new(r.build_node_with_ids(a, ids, window, cx)),
-                b: Box::new(r.build_node_with_ids(b, ids, window, cx)),
+                a: Box::new(r.build_node_with_ids(a, ids, agent_workbench, window, cx)),
+                b: Box::new(r.build_node_with_ids(b, ids, agent_workbench, window, cx)),
             },
         }
     }
@@ -3762,7 +3777,7 @@ impl Root {
             }
             let saved_ids = l.pane_ids.get(i).map(Vec::as_slice).unwrap_or(&[]);
             let mut id_iter = saved_ids.iter();
-            let layout = self.build_node_with_ids(n, &mut id_iter, window, cx);
+            let layout = self.build_node_with_ids(n, &mut id_iter, is_agent_tab, window, cx);
             if is_agent_tab {
                 let task_agent = task
                     .as_ref()

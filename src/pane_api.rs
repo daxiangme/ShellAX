@@ -426,6 +426,7 @@ impl Root {
                     Spec::Local,
                     PaneInit {
                         cwd: spawn_cwd.clone(),
+                        agent_workbench: true,
                         ..Default::default()
                     },
                     window,
