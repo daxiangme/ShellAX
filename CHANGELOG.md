@@ -6,6 +6,18 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.6.3
+
+### 新增与优化
+
+- **Agent 工作台隐藏 OpenCode 内置标签栏**：在本地（含常驻 daemon 与分屏恢复）及远端 Agent 工作台创建 PTY 时，自动通过进程环境变量合并注入 `OPENCODE_CLI_CONFIG_CONTENT`（`tabs.mode = "off"`），消除 OpenCode 内置标签栏与 ShellAX 左侧会话列表的重叠及状态割裂，同时不影响普通终端标签页与用户显式环境变量覆盖。
+- **OpenCode 处理态动画与状态流转对齐**：更新 `agents/opencode.toml` 检测规则并补充 `OC |` OSC 标题识别，支持 OpenCode v2 的 `esc interrupt` / `esc again to interrupt`、`[⋯]` 非动画占位符、块状进度条以及底部输入框空闲回落与交互表单阻塞态识别，使 OpenCode 对话在处理中、等待输入及后台完成时在侧栏与顶栏展示与其他 CLI 一致的动态状态效果。
+
+### English
+
+- **Hide duplicate OpenCode built-in tabs in Agent Workbench**: Automatically merges `OPENCODE_CLI_CONFIG_CONTENT={"tabs":{"mode":"off"}}` into local (including daemon and restored/split panes) and remote Agent Workbench PTY environments so OpenCode's internal tab strip no longer overlaps or desyncs with ShellAX's sidebar session list, while leaving regular terminal tabs and explicit user env overrides untouched.
+- **OpenCode v2 working/idle/blocked state detection**: Updated `agents/opencode.toml` and added `OC |` OSC title identification to detect OpenCode v2's `esc interrupt` / `esc again to interrupt`, `[⋯]` non-animated indicator, block spinner, bottom prompt-box idle transition, and interactive form prompts, matching the sidebar processing animations and background completion indicators of other coding CLIs.
+
 ## 1.6.2
 
 ### 新增与优化
