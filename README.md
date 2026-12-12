@@ -4,57 +4,57 @@
 
 # ShellAX
 
-**原生 GPU 加速的跨平台终端、AI Agent 工作台与 P2P 远程运维套件**
+**Native GPU-Accelerated Terminal, AI Agent Workbench & P2P Remote Ops Suite**
 
-基于 **Rust + GPUI** 原生渲染（非 Electron / WebView） · 轻量、低占用、本地优先
+Built with **Rust + GPUI** (no Electron, no WebView) · Fast, Lightweight, Local-First
 
 [![Release](https://img.shields.io/github/v/release/daxiangme/ShellAX?style=flat-square)](https://github.com/daxiangme/ShellAX/releases)
 [![License](https://img.shields.io/github/license/daxiangme/ShellAX?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Rust-GPUI-orange?style=flat-square)](https://github.com/daxiangme/ShellAX)
-[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue?style=flat-square)](#快速安装)
+[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue?style=flat-square)](#quick-install)
 
-[English](README.en.md) · [下载最新版](https://github.com/daxiangme/ShellAX/releases) · [快速安装](#快速安装) · [P2P 远程互联](#p2p-远程互联与自建中继) · [界面预览](#界面预览) · [更新记录](CHANGELOG.md) · [LINUX DO](https://linux.do/)
+[中文](README.zh-CN.md) · [Download](https://github.com/daxiangme/ShellAX/releases) · [Quick Install](#quick-install) · [P2P Remote](#p2p-remote-connect--self-hosted-relay) · [Screenshots](#screenshots) · [Changelog](CHANGELOG.md) · [LINUX DO](https://linux.do/)
 
 </div>
 
 ---
 
 <p align="center">
-  <img src="assets/screenshots/agent-workbench.png" alt="ShellAX Agent 工作台" width="100%" />
+  <img src="assets/screenshots/agent-workbench.png" alt="ShellAX Agent Workbench" width="100%" />
 </p>
 
-## 为什么选择 ShellAX？
+## Why ShellAX?
 
-- **原生轻量，拒绝卡顿**：纯 Rust + GPUI 硬件加速渲染，支持默认半透磨砂与 macOS 原生液态玻璃（`NSGlassEffectView`）、9 套主题与一键「纯净模式（`Ctrl+Shift+Z`）」。
-- **AI Coding Agent 一等公民**：深度集成 **Claude Code**、**Codex**、**Antigravity（`agy`）** 与 **OpenCode**，统一追踪 `ctx` 上下文占用与构成拆解、订阅额度与输出速率、Git Worktree 多 Agent 并发编排，并内置 22 种 CLI Agent 状态识别。
-- **P2P 跨设备远程协同**：无需公网 IP 或复杂内网穿透，通过 P2P 直连或自建加密中继，像操作本机一样无缝接管另一台电脑的终端、SFTP、主机树与远程 Agent（实时同步 `ctx` 上下文与构成明细）。
-- **全栈运维一个窗口搞定**：SSH 会话复用与拖入直传、双栏 SFTP、12 种数据库（含达梦）与数据库 MCP、Redis、Docker、Homebrew（macOS）、端口转发、以及 50 个 Wasm 沙箱效率工具。
-- **凭据不出本机，安全可控**：密钥口令与 API Key 存入系统钥匙串（或加密文件），外发 AI 上下文自动脱敏；内置三级权限引擎、SHA-256 哈希链审计日志与组织托管策略。
+- **Native Speed & Polish**: Hardware-accelerated Rust + GPUI rendering with translucent frosted glass (native `NSGlassEffectView` on macOS), 9 built-in themes, and one-click **Clean mode (`Ctrl+Shift+Z`)**.
+- **First-Class AI Agent Workbench**: Deep read-only integration with **Claude Code**, **Codex**, **Antigravity (`agy`)**, and **OpenCode**—tracking live `ctx` context breakdowns, 5h/weekly quotas, token throughput, and parallel Git worktree tasks alongside 22 CLI agent state manifests.
+- **P2P Cross-Device Remote Workflows**: Connect your machines directly over encrypted P2P (or a self-hosted Docker relay) with no public IP required—controlling remote terminals, SFTP, host trees, and live remote AI Agents with synchronized `ctx` usage and breakdowns.
+- **All-in-One Ops Workbench**: Pooled SSH with drag-and-drop uploads, two-pane SFTP, 12 databases (including Dameng) with Database MCP, Redis, Docker, Homebrew (macOS), port forwarding, and 50 sandboxed Wasm utilities in one native window.
+- **Local-First Security**: SSH passphrases and API keys stay in the OS keychain (or encrypted fallback), secrets are redacted before leaving the machine, and actions flow through a 3-mode permission engine with SHA-256 hash-chained audit logs.
 
-| 典型场景 | ShellAX 带来的体验 |
+| Workflow | How ShellAX Helps |
 | --- | --- |
-| **多 AI Agent 并发开发** | 左侧按项目聚合 Claude Code / Codex / Antigravity / OpenCode 会话，Git Worktree 一键隔离并发，实时看 `ctx` 构成与 5h/周额度 |
-| **跨电脑 / 远程继续写代码** | 左上角一键切入远程 P2P 设备，直接复用原生主机树与 Agent 工作台，远程 OpenCode / Claude 同样可见实时上下文与历史恢复 |
-| **日常全栈运维与研发** | 一个原生窗口替代终端 + SFTP + 数据库客户端 + Redis + Docker + 工具箱，告别多软件来回切换 |
+| **Parallel AI Coding Agents** | Group Claude Code, Codex, Antigravity, and OpenCode sessions by project, launch isolated Git worktree tasks, and inspect live `ctx` breakdowns and quotas |
+| **Cross-Device Remote Coding** | Switch into another machine via the top-left P2P switcher to use its native Hosts tree and Agent Workbench—complete with remote `ctx` bars and session resume |
+| **Full-Stack Ops in One App** | Replace separate SSH, SFTP, DB, Redis, Docker, and utility apps with a single native Rust workspace |
 
 ---
 
-## 快速安装
+## Quick Install
 
-> 提供 **Windows x64** 与 **macOS（Apple Silicon）** 开箱安装包；**Linux**（支持 X11 / Wayland 与系统托盘）可通过 `cargo build --release` 从源码构建。应用内支持通过 GitHub Releases 自动检查与校验更新。
+> Ready-to-run installers are provided for **Windows x64** and **macOS (Apple Silicon)**. **Linux** (X11 / Wayland + system tray) builds directly from source via `cargo build --release`. Built-in updater checks GitHub Releases with `SHA256SUMS.txt` verification.
 
-- **Windows**：前往 [Releases](https://github.com/daxiangme/ShellAX/releases) 下载 `ShellAX-v<版本>-Setup-x64.exe`（安装包）或 `ShellAX-v<版本>-portable-x64.zip`（便携版）。
-- **macOS (Apple Silicon)**：前往 [Releases](https://github.com/daxiangme/ShellAX/releases) 下载 `ShellAX-v<版本>-macos-aarch64.dmg`（或 `.zip`），拖入「应用程序」即可。
-- **Linux**：使用 Rust stable 执行 `cargo build --release`。
+- **Windows**: Download `ShellAX-v<version>-Setup-x64.exe` (installer) or `ShellAX-v<version>-portable-x64.zip` (portable) from [Releases](https://github.com/daxiangme/ShellAX/releases).
+- **macOS (Apple Silicon)**: Download `ShellAX-v<version>-macos-aarch64.dmg` (or `.zip`) from [Releases](https://github.com/daxiangme/ShellAX/releases) and drag ShellAX into Applications.
+- **Linux**: Build with Rust stable via `cargo build --release`.
 
 <details>
-<summary>首次打开遇到系统未签名拦截提示？（Windows SmartScreen / macOS 隔离属性）</summary>
+<summary>First-launch unsigned app warning? (Windows SmartScreen / macOS Gatekeeper)</summary>
 
-- **Windows**：安装包暂未做代码签名，若 SmartScreen 提示“已保护你的电脑”，点击 **「更多信息 → 仍要运行」**。
-- **macOS**：应用为 ad-hoc 签名、未经 Apple 公证，首次打开若提示“无法验证开发者”，可任选以下一种方式放行：
-  1. 在「应用程序」中右键 ShellAX → **「打开」**；
-  2. 前往 **「系统设置 → 隐私与安全性」** 点击 **「仍要打开」**；
-  3. 或在终端执行：
+- **Windows**: The installer is unsigned. If SmartScreen appears, choose **More info → Run anyway**.
+- **macOS**: The app is ad-hoc signed and not notarized. To allow the first launch, use any one of:
+  1. Right-click ShellAX in Applications → **Open**;
+  2. **System Settings → Privacy & Security → Open Anyway**;
+  3. Or run in Terminal:
      ```bash
      xattr -dr com.apple.quarantine /Applications/ShellAX.app
      ```
@@ -63,54 +63,54 @@
 
 ---
 
-## 核心能力
+## Core Capabilities
 
-### AI Agent 工作台
+### AI Agent Workbench
 
-- **4 款主流 Agent 深度集成**：原生只读扫描 **Claude Code**、**Codex**、**Antigravity（`agy`）** 与 **OpenCode**（WAL 兼容 SQLite 解析）会话记录；按项目目录吸顶分组，支持状态筛选、关键字搜索、单条/批量归档与永久删除、以及一键恢复历史对话。
-- **精确上下文进度与构成明细（`ctx`）**：底部状态栏与会话列表统一以水平微进度条实时展示上下文占用，准确识别 `/clear` 与 `/compact` 边界；点击 `ctx` 弹出「上下文构成（Context Usage）」彩色分段条，按系统提示词、工具定义、规则与记忆、技能列表、MCP、子 Agent、对话与工具 I/O 拆解占比。
-- **OpenCode 多会话与标题适配**：自动清洗 OpenCode OSC 标题前缀，归并子 Agent 会话（防止列表刷屏与误绑，同时计入 Subagents 构成），支持在同一窗格内通过 `/new`、`/sessions` 等新建或来回切换多个 session 时自动同步标题与 `ctx`。
-- **订阅额度、速率与推理强度**：自动区分订阅模式与 API Key 模式，展示分组 5h / 周剩余额度与重置倒计时、本地 5h / 24h Token 汇总、模型输出速率（`tok/s`），并支持在弹窗中查看和切换推理强度（Effort）。
-- **Git Worktree 并发编排 & 22 种状态识别**：一键基于独立 Git worktree 启动单个或多个 Agent 并发任务，结束前检查未提交变更与 diff 后安全清理；内置 `agents/` 下 **22 种 CLI Agent 状态识别清单**（Claude、Codex、Antigravity、OpenCode、Gemini、Cursor、Grok、Cline、Devin、Kimi、Qwen 等），实时区分空闲 / 工作中 / 等待审批并推送桌面通知。
+- **Deep Integration for 4 Leading Agents**: Automatically scans **Claude Code**, **Codex**, **Antigravity (`agy`)**, and **OpenCode** (read-only WAL-aware SQLite reader); groups sessions by project with sticky headers, filters, search, single/batch archive & permanent deletion, and one-click session resume.
+- **Exact Context Micro-Bars & Breakdown (`ctx`)**: Tracks accurate context occupancy from transcripts/databases (honoring `/clear` and `/compact` boundaries). Click `ctx` to open the segmented **Context Usage** popover breaking down system prompt, tool definitions, rules & memory, skills, MCP tools, subagents, and conversation/tool I/O.
+- **OpenCode Multi-Session & Title Support**: Strips OpenCode OSC title prefixes (`OC | ...`), groups subagent child sessions cleanly out of the top-level list (while counting them in Subagents breakdown), and supports bidirectional re-binding when creating or switching sessions (`/new`, `/sessions`) inside the same pane.
+- **Quotas, Throughput & Reasoning Effort**: Distinguishes subscription vs. API billing, displays 5h / weekly quota countdowns and rolling 5h / 24h local token usage, reports output speed (`tok/s`), and lets you inspect/switch reasoning effort in-place.
+- **Parallel Git Worktrees & 22 State Manifests**: Spin up isolated Git worktree tasks (with multi-agent fan-out and safe dirty-state cleanup), plus real-time idle / working / waiting-for-approval detection and desktop notifications across **22 CLI agents** (`agents/`).
 
 ---
 
-### P2P 远程互联与自建中继
+### P2P Remote Connect & Self-Hosted Relay
 
-通过去中心化 P2P 互联（直连优先、自动回落加密中继）将你的多台电脑连为一体：
+Link your machines over decentralized P2P (direct QUIC first, seamless fallback to encrypted relay):
 
-- **原生一致的远程体验**：左上角设备切换器一键进入远程电脑，支持 `context_peer` 上下文隔离；远程态复用原生主机树、延迟按精确视口挂载的持久 PTY（断线重连自动防重回放），以及完整的远程 Agent 工作台。
-- **远程 Agent 实时上下文同步**：两端均运行桌面版 ShellAX 时，远程 OpenCode / Claude Code / Codex / Antigravity 同样支持实时 `ctx` 进度条、点击查看远端「上下文构成明细」、标题同步与历史会话恢复；亦支持在无桌面 Linux 服务器部署轻量守护进程 `shellax-daemon`。
-- **安全与代理兼容**：支持 `shellax://` 一键导入连接串、TLS SPKI 证书指纹固定、TOFU 设备信任与密码鉴权，并支持直连 / 系统代理 / 手动 HTTP·SOCKS5 代理（自动过滤 Clash Fake-IP 与虚拟网卡）。
+- **Native Remote Parity**: Switch peers from the top-left switcher with full `context_peer` isolation; remote mode reuses the native Hosts tree, deferred exact-viewport PTY attach (with deduplicated reattach replay), and the full Agent Workbench.
+- **Remote Live Agent Context**: When both ends run desktop ShellAX, remote OpenCode, Claude Code, Codex, and Antigravity sessions stream live `ctx` bars, on-demand remote Context Usage breakdowns, auto-updating titles, and session resume. A lightweight headless `shellax-daemon` is also available for Linux servers.
+- **Security & Proxy Friendly**: Supports one-paste `shellax://` URIs, TLS SPKI certificate pinning, TOFU trust & password auth, plus Direct / System / manual HTTP & SOCKS5 proxy modes (filtering Clash Fake-IP and virtual NICs).
 
-#### 自建中继服务端（Docker）
+#### Self-Hosted Relay Server (Docker)
 
-`shellax-server` 位于 [server/](server/)，多架构镜像（`linux/amd64` / `linux/arm64`）发布于 `ghcr.io/daxiangme/shellax-server:latest`。无需自行配置 Nginx 或 SSL 证书。
+`shellax-server` lives in [server/](server/), with multi-arch images (`linux/amd64` / `linux/arm64`) at `ghcr.io/daxiangme/shellax-server:latest`. Built-in TLS & SPKI pinning—no Nginx or external SSL setup required.
 
 <details open>
-<summary><strong>发给 AI 一键部署（复制下方提示词给 OpenCode / Claude Code / Codex / Gemini CLI 等）</strong></summary>
+<summary><strong>Deploy with an AI Agent (Copy & Paste to OpenCode / Claude Code / Codex / Gemini CLI)</strong></summary>
 
 ```text
-请帮我在这台 Linux 服务器上使用 Docker 部署 ShellAX 自建中继服务端（ghcr.io/daxiangme/shellax-server:latest），按以下步骤执行：
-1. 检查是否已安装并运行 Docker，若未安装请先安装并启动 Docker 服务。
-2. 自动获取当前服务器公网 IPv4（如 curl -4s ifconfig.me）；如果我已提供域名则优先使用域名，记为 PUBLIC_HOST。
-3. 检查 443/tcp 和 3478/udp 是否被占用：
-   - 若 443/tcp 空闲，映射 -p 443:8443/tcp；
-   - 若 443/tcp 已被其他服务占用，不要停止现有服务，改用空闲端口（如 8443），映射 -p <端口>:8443/tcp 并增加环境变量 -e SHELLAX_PUBLIC_TCP_PORT=<端口>。
-4. 按系统防火墙类型（ufw / firewalld）放行上述 TCP 端口与 3478/udp（不要影响其他规则），并提醒我在云厂商安全组同步放行。
-5. 运行容器（镜像内置 non-root 运行、自动生成密钥与自签 TLS 证书及 SPKI 指纹固定，无需额外配置 SSL 或 Nginx）：
+Please deploy the ShellAX self-hosted relay server (ghcr.io/daxiangme/shellax-server:latest) on this Linux server using Docker by following these steps:
+1. Check if Docker is installed and running; install and start it if missing.
+2. Detect this server's public IPv4 address (e.g. curl -4s ifconfig.me), or use my domain if provided, as PUBLIC_HOST.
+3. Check if 443/tcp and 3478/udp are in use:
+   - If 443/tcp is free, map -p 443:8443/tcp.
+   - If 443/tcp is already in use, do NOT stop existing services; pick a free port (e.g. 8443), map -p <PORT>:8443/tcp, and pass -e SHELLAX_PUBLIC_TCP_PORT=<PORT>.
+4. Allow the chosen TCP port and 3478/udp in the local firewall (ufw / firewalld) without disturbing other rules, and remind me to open them in my cloud security group.
+5. Start the container (runs non-root with built-in TLS, SPKI certificate pinning, and auto-generated keys—no extra SSL or Nginx reverse proxy needed):
    docker run -d --name shellax-server --restart unless-stopped \
-     -p <TCP端口>:8443/tcp -p 3478:3478/udp -v shellax-data:/data \
+     -p <TCP_PORT>:8443/tcp -p 3478:3478/udp -v shellax-data:/data \
      -e SHELLAX_PUBLIC_HOST=<PUBLIC_HOST> \
-     [-e SHELLAX_PUBLIC_TCP_PORT=<非443时的TCP端口>] \
+     [-e SHELLAX_PUBLIC_TCP_PORT=<TCP_PORT if not 443>] \
      ghcr.io/daxiangme/shellax-server:latest
-6. 等待容器启动后执行 docker logs shellax-server，将输出的完整 shellax://v1/... 连接串直接发给我，让我粘贴到 ShellAX「远程」页完成连接。
+6. Run `docker logs shellax-server` and return the full `shellax://v1/...` URI so I can paste it into ShellAX -> Remote.
 ```
 
 </details>
 
 <details>
-<summary>手动 Docker 部署或从源码构建</summary>
+<summary>Manual Docker deploy or build from source</summary>
 
 ```bash
 docker run -d --name shellax-server --restart unless-stopped \
@@ -118,127 +118,129 @@ docker run -d --name shellax-server --restart unless-stopped \
   -e SHELLAX_PUBLIC_HOST=<YOUR_VPS_IP> \
   ghcr.io/daxiangme/shellax-server:latest
 
-docker logs shellax-server   # 复制控制台输出的 shellax:// 配置串到客户端
+docker logs shellax-server   # copy the printed shellax:// URI into the client
 ```
 
-也可使用 [server/docker-compose.yml](server/docker-compose.yml)，或进入 `server/` 目录从源码构建：`cd server && docker build -t shellax-server .`。
+You can also use [server/docker-compose.yml](server/docker-compose.yml), or build from source in `server/`: `cd server && docker build -t shellax-server .`.
 
 </details>
 
 ---
 
-### 终端、SSH 与双栏 SFTP
+### Terminal, SSH & Two-Pane SFTP
 
-- **现代终端体验**：多标签与拖边分屏、正则搜索、矩形选择、URL 识别、OSC 52、Sixel / Kitty 图形协议、asciicast v2 脱敏录制回放、生产主机确认的广播输入、布局快照与重启恢复、以及宽字符 / CJK 精确对齐。
-- **目录上下文命令推荐**：按当前目录历史优先 + 当前目录脚本补位，屏蔽跨目录相对脚本噪音；`Tab` 留给 Shell 原生补全，`→` 接受行内灰字建议，光标下方提供可筛选历史下拉，敏感命令自动过滤。
-- **开箱即用的提示符主题**：纯只读检测 Starship / Oh My Posh / Oh My Zsh / Powerlevel10k；未配置时内置 **Pure / Capsule / DevOps / Classic** 4 套零依赖 ANSI 16 色提示符（不改写本地配置文件，自动读取 `.git/HEAD` 分支）。
-- **SSH 与主机管理**：支持公钥 / 密码 / ssh-agent / 2FA、ProxyJump、HTTP/SOCKS5 代理、连接复用、断线重连与远端 `tmux` 持久会话；支持从 `~/.ssh/config` 导入、嵌套分组、生产主机标记、底部实时路径/CPU/内存/磁盘/负载/延迟条，以及**直接拖入本地文件上传到远程 `cwd`**。
-- **双栏 SFTP**：支持本机 ↔ 远端及远端 ↔ 远端互传、拖放至具体子文件夹、冲突处理策略（覆盖 / 跳过 / 保留副本）、队列断点续传、带冲突检测的内置文本编辑与双向目录同步。
+- **Modern Terminal**: Multi-tab & drag-to-split panes, regex search, rectangular selection, URL detection, OSC 52, Sixel / Kitty graphics, redacted asciicast v2 recording & playback, production-confirmed broadcast input, layout snapshots, and accurate CJK / wide-character rendering.
+- **Directory-Aware Suggestions**: Prioritizes history from the current working directory plus matching scripts in `cwd`, suppresses cross-directory relative script noise, keeps `Tab` for native shell completion (`→` accepts ghost suggestions), and filters sensitive commands automatically.
+- **Zero-Dependency Prompt Themes**: Read-only detection of Starship / Oh My Posh / Oh My Zsh / Powerlevel10k; ships with 4 zero-dependency ANSI-16 presets (**Pure / Capsule / DevOps / Classic**) that read `.git/HEAD` without modifying dotfiles.
+- **SSH & Host Management**: Public key, password, ssh-agent, 2FA, ProxyJump, HTTP/SOCKS5 proxy, connection pooling, auto-reconnect, optional remote `tmux`, `~/.ssh/config` import, live path/CPU/memory/disk/load/latency strip, and **drag-and-drop file upload straight to remote `cwd`**.
+- **Two-Pane SFTP**: Local ↔ remote and remote ↔ remote transfers, drag-and-drop directly onto subfolders, conflict resolution (overwrite / skip / keep both), resumable transfer queue, built-in text editor with conflict detection, and one-way / two-way directory sync.
 
 ---
 
-### 全栈运维套件与内置工具
+### Full-Stack Ops Suite & Built-in Utilities
 
-| 模块 | 核心能力 |
+| Module | Highlights |
 | --- | --- |
-| **数据库（12 种）& DB MCP** | 支持 **MySQL、MariaDB、StarRocks、OceanBase、PostgreSQL、openGauss、Kingbase、达梦、SQLite、SQL Server、ClickHouse、MongoDB**（DuckDB 为可选编译特性）。具备服务端分页筛选、暂存编辑、多选/条件删除模式（`SELECT COUNT(*)` 预校验）、结构/DDL 与字段名快捷复制、光标锚定 SQL 智能补全、SQL 转储与执行、CSV/JSON/SQL 导入导出；内置本机 **数据库 MCP**（MySQL / 达梦，按库表细粒度授权与审计，一键复制到 Claude Code / Cursor / Codex）。 |
-| **Redis** | 支持单机 / 哨兵 / 集群、ACL、TLS 与 SSH 隧道；基于 `SCAN` 的键树、`dbN` 快捷切换、按类型查看编辑、TTL 预设、慢日志与高危命令提示控制台。 |
-| **Docker** | 支持本机与 SSH 远端引擎；容器按 Compose 项目分组，支持启停/重启/日志（语义着色）/ `exec`、Compose 操作及镜像/卷/网络管理。 |
-| **端口转发** | 按 SSH 主机分组的一级模块，支持 `-L` / `-R` / `-D` 转发、常用预设、随连接自动启动与实时流量/连接数监控。 |
-| **Homebrew（macOS）** | 顶置可更新条目与本地服务状态，支持 Formulae / Casks 筛选、搜索安装与批量/单项升级。 |
-| **内置工具箱（50 个）** | 覆盖 10 大分类（正则、时间戳仪表盘、Cron 拆解、色彩对比、加解密、延迟测试、WebSocket、图片/条码、PDF 等）；重型工具以 Wasm 沙箱扩展包按需加载（源码见 [extensions/](extensions/)）。 |
-| **右侧 6 张效率卡片** | **主机工具**（系统监控/进程/systemd/容器）、**内置 AI 助手**（自带 Key，支持 `# 需求` 与一键解释失败）、**常用命令**（支持 `{{变量}}`）、**历史命令**、**目录浏览器**（一键前往与拖入上传）、**数据库 MCP**。 |
+| **Database (12 engines) & DB MCP** | Supports **MySQL, MariaDB, StarRocks, OceanBase, PostgreSQL, openGauss, Kingbase, Dameng, SQLite, SQL Server, ClickHouse, and MongoDB** (DuckDB optional). Server-side paging/filter/sort, staged edits, batch/conditional delete mode with `SELECT COUNT(*)` preview, structure/DDL + quick column-name copy, caret-anchored SQL completion, SQL dump & script runner, CSV/JSON/SQL import/export, and a local **Database MCP** server (MySQL & Dameng) with per-database/table grants for Claude Code / Cursor / Codex. |
+| **Redis** | Standalone, sentinel, and cluster over TLS / ACL / SSH tunnel; `SCAN`-based key tree, inline `dbN` switcher, typed editors, TTL presets, slow log, and risk-aware console. |
+| **Docker** | Local or SSH-tunneled engine; Compose-grouped containers, live filtering, semantic-colored logs, `exec` tabs, Compose actions, images, volumes, and networks. |
+| **Port Forwarding** | Dedicated top-level module grouped by SSH host supporting `-L` / `-R` / `-D`, presets, auto-start on connect, and live connection/traffic metrics. |
+| **Homebrew (macOS)** | Pinned outdated packages and service status with All / Formulae / Casks filtering, search & install, and batch/single upgrades. |
+| **Built-in Toolbox (50 tools)** | 10 categories with dedicated workbenches (regex, live timestamp, Cron, color contrast, crypto, latency probe, WebSocket, QR/barcode, PDF, etc.); heavy packs run in sandboxed Wasm ([extensions/](extensions/)). |
+| **6 Right-Hand Utility Cards** | **Host tools** (monitoring/processes/systemd/Docker), **AI assistant** (BYOK, `# request`, one-click failure explain), **Snippets** (`{{variables}}`), **History**, **Directory** (one-click `cd` & drag-drop upload), and **Database MCP**. |
 
 ---
 
-## 界面预览
+## Screenshots
 
-<img src="assets/screenshots/terminal.png" alt="主机与 SSH 终端" width="100%" />
+> Screenshots show the Chinese UI; switch between English and Chinese anytime in **Settings → General**.
 
-**主机管理与 SSH 终端**：左侧多级主机树，中间终端与底部实时系统状态栏（支持拖入上传），右侧「主机工具」实时监控与进程管理。
+<img src="assets/screenshots/terminal.png" alt="Hosts and SSH terminal" width="100%" />
 
-<img src="assets/screenshots/database.png" alt="数据库与数据库 MCP" width="100%" />
+**Hosts & SSH Terminal**: nested host tree on the left, SSH terminal with live system telemetry and drag-drop upload, and **Host tools** live monitoring on the right.
 
-**数据库与数据库 MCP**：左侧对象树，中间数据网格浏览/筛选/编辑，右侧「数据库 MCP」库表级权限管理。
+<img src="assets/screenshots/database.png" alt="Database and Database MCP" width="100%" />
 
-<img src="assets/screenshots/sftp.png" alt="SFTP 双栏文件管理" width="100%" />
+**Database & Database MCP**: schema/table tree on the left, paged data grid in the center, and **Database MCP** per-table access control on the right.
 
-**双栏 SFTP**：左右任意选择本机或远端主机，支持拖拽上传至子文件夹与底部断点续传队列。
+<img src="assets/screenshots/sftp.png" alt="Two-pane SFTP" width="100%" />
+
+**Two-Pane SFTP**: local or remote on either side, subfolder drag-and-drop, and resumable transfer queue.
 
 <details>
-<summary>展开更多截图（内置工具箱、macOS Homebrew、终端提示符设置）</summary>
+<summary>More screenshots (Built-in Toolbox, macOS Homebrew, Terminal Prompt Settings)</summary>
 
 <br />
 
-<img src="assets/screenshots/toolbox.png" alt="内置工具箱" width="100%" />
+<img src="assets/screenshots/toolbox.png" alt="Built-in Toolbox" width="100%" />
 
-**内置工具箱**：50 个内置效率工具按 10 类筛选，提供专属工作台与一键复制。
+**Built-in Toolbox**: 50 utilities across 10 categories with dedicated workbenches and one-click row copy.
 
 <img src="assets/screenshots/homebrew.png" alt="Homebrew" width="100%" />
 
-**Homebrew（仅 macOS）**：顶置可更新条目与本地服务状态，支持批量或单项升级。
+**Homebrew (macOS only)**: pinned outdated packages and service status with single or batch upgrades.
 
-<img src="assets/screenshots/settings-terminal.png" alt="终端提示符设置" width="100%" />
+<img src="assets/screenshots/settings-terminal.png" alt="Terminal prompt settings" width="100%" />
 
-**设置（18 项分类）**：内置 4 套零依赖本地终端提示符样式，支持实时预览与 9 套主题切换。
+**Settings (18 categories)**: 4 zero-dependency local prompt styles with live preview and 9 built-in themes.
 
 </details>
 
 ---
 
-## 安全、隐私与管控
+## Security, Privacy & Governance
 
-- **本地凭据隔离**：SSH 密钥口令、主机密码与 AI API Key 存入操作系统钥匙串（不可用时退回加密文件），绝不写入明文配置文件。
-- **外发上下文脱敏**：内置 AI 与 `shellax-cli` 外发终端内容前自动脱敏密钥与令牌；支持按主机名模式禁止外发输出，首次发送明确提示。
-- **三级权限引擎与审计**：询问 / 只读计划 / 自动三种模式（`Ctrl+Shift+M` 切换），生产主机写操作与危险命令强制二次确认；所有敏感操作写入带 SHA-256 哈希链的追加式 JSONL 审计日志（`Ctrl+Shift+L` 查看）。
-- **组织托管策略**：支持只读最高优先级的 `/etc/shellax/managed-policy.yaml`，统一强制拒绝规则、权限模式上限与审计保留期限。
+- **Keychain-Backed Credentials**: SSH passphrases, host passwords, and API keys stay in the OS keychain (with encrypted-file fallback), never in plain config files.
+- **Automatic Redaction**: Secrets and tokens are scrubbed before context leaves the machine; configure per-host output blocks and review first-send consent notices.
+- **Permission Engine & Hash-Chained Audit**: Three modes (`ask` / `read-only plan` / `auto`, `Ctrl+Shift+M`), forced confirmation for production writes and dangerous commands, and append-only JSONL audit logs with a SHA-256 hash chain (`Ctrl+Shift+L`).
+- **Managed Policy**: Optional read-only `/etc/shellax/managed-policy.yaml` enforces organization-wide hard denies, mode caps, and minimum audit retention.
 
 ---
 
-## CLI 与开发构建
+## CLI & Developer Guide
 
-### 源码构建
-使用 Rust stable 工具链：
+### Build from Source
+Requires Rust stable:
 ```bash
 cargo build --release
-cargo build --profile dist        # 发布构建：LTO + strip
+cargo build --profile dist        # release build: LTO + strip
 ```
 
 <details>
-<summary>展开：<code>shellax-cli</code> 子命令、配置目录、环境变量与本地测试说明</summary>
+<summary>Expand: <code>shellax-cli</code> subcommands, paths, environment variables & tests</summary>
 
-#### 程序与 `shellax-cli`
-- **GUI**：`shellax`（Windows 为 `shellax.exe`）
-- **无头远程守护进程**：`shellax-daemon`（用于无图形界面的 Linux 服务器接入 P2P 远程互联）
-- **CLI（`shellax-cli`）**：
-  - `status` / `check` / `serve`：本地策略服务状态、单条命令权限判定（0 允许 / 1 询问 / 2 拒绝）与无界面启动
-  - `hook` / `install` / `agy-telemetry`：外部 Agent 命令钩子、安装卸载与状态采集
-  - `hosts` / `exec` / `upload` / `download`：在已保存主机上代理执行命令与传输文件（凭据留在 ShellAX 内）
-  - `pane` / `agent` / `skill`：跨窗格检查/分屏/读写、子 Agent 编排与内置 `SKILL.md` 技能输出
-  - `play` / `daemon`：asciicast 录制回放、本地 Shell 后台保活（Linux / macOS）
+#### Binaries & `shellax-cli`
+- **GUI**: `shellax` (`shellax.exe` on Windows)
+- **Headless Remote Host**: `shellax-daemon` (for headless Linux servers joining P2P remote workspaces)
+- **CLI (`shellax-cli`)**:
+  - `status` / `check` / `serve`: policy server status, single-command permission check (`0` allow / `1` ask / `2` deny), and headless server
+  - `hook` / `install` / `agy-telemetry`: external agent hooks, installer/uninstaller, and telemetry collection
+  - `hosts` / `exec` / `upload` / `download`: run commands and transfer files on saved hosts while keeping credentials inside ShellAX
+  - `pane` / `agent` / `skill`: inspect/split/read panes, orchestrate child agents, and print the built-in `SKILL.md`
+  - `play` / `daemon`: replay asciicast recordings and keep local shells alive in the background (Linux / macOS)
 
-#### 目录与环境变量
-- 配置目录：`~/.config/shellax/config.toml`（Windows：`%APPDATA%\ShellAX`）
-- 数据目录：`~/.local/share/shellax`（Windows：`%LOCALAPPDATA%\shellax`）
-- 环境变量：`SHELLAX_CONFIG`（自定义配置路径）、`SHELLAX_NO_ANIM=1`（关闭动画）、`SHELLAX_SERVER_DECORATIONS=1`（使用系统标题栏）、`SHELLAX_UPDATE_URL`（自定义更新清单）
+#### Directories & Environment
+- Config: `~/.config/shellax/config.toml` (Windows: `%APPDATA%\ShellAX`)
+- Data: `~/.local/share/shellax` (Windows: `%LOCALAPPDATA%\shellax`)
+- Env vars: `SHELLAX_CONFIG`, `SHELLAX_NO_ANIM=1`, `SHELLAX_SERVER_DECORATIONS=1`, `SHELLAX_UPDATE_URL`
 
-#### Wasm 扩展包
-源码位于独立工作区 [extensions/](extensions/)，运行时下载到 `<配置目录>/ext/<id>/` 并在无导入、限指令与内存的 Wasm 沙箱中执行：
+#### Wasm Extension Packs
+Source lives in [extensions/](extensions/). Packs are downloaded to `<config dir>/ext/<id>/` and executed in a sandboxed Wasm runtime (no imports, bounded instructions & memory):
 
-| 扩展包 | 包含工具 |
+| Pack | Tools |
 | --- | --- |
-| `lang-zh` | 汉字转拼音、简繁转换 |
-| `worldtime` | 世界时钟、时区换算 |
-| `image` | 二维码生成 / 识别、条形码、图片压缩、图片水印 |
-| `pdf` | PDF 合并、拆分、旋转、删页、重排、水印、页码、图片转 PDF、提取文本、清理元数据 |
-| `pdf-render` | PDF 转图片 |
+| `lang-zh` | Pinyin, simplified / traditional Chinese |
+| `worldtime` | World clock, time-zone conversion |
+| `image` | QR codes, barcodes, image compression, watermarks |
+| `pdf` | Merge, split, rotate, delete pages, reorder, watermark, page numbers, images to PDF, extract text, strip metadata |
+| `pdf-render` | PDF to images |
 
-#### 打包与本地测试
-- Windows 安装包：`tools/package_win.ps1`（本机）或 `tools/package_win.sh`（交叉编译）
-- 回环测试：
+#### Packaging & Tests
+- Windows packages: `tools/package_win.ps1` (native) or `tools/package_win.sh` (cross-compile)
+- Loopback integration tests:
   ```bash
-  testenv/setup.sh                              # 生成本地测试用一次性密钥
-  /usr/sbin/sshd -f $PWD/testenv/sshd_config    # 回环测试 sshd（127.0.0.1:2222）
+  testenv/setup.sh                              # one-off local keys and paths
+  /usr/sbin/sshd -f $PWD/testenv/sshd_config    # loopback sshd (127.0.0.1:2222)
   source testenv/test.env
   cargo test --release
   ```
@@ -247,11 +249,11 @@ cargo build --profile dist        # 发布构建：LTO + strip
 
 ---
 
-## 社区与致谢
+## Community & Acknowledgements
 
-- 感谢 [LINUX DO](https://linux.do/) 社区的技术交流与反馈支持
-- 欢迎通过 [GitHub Issues](https://github.com/daxiangme/ShellAX/issues) 提交 Bug 反馈或功能建议；如果这个项目对你有帮助，欢迎点一个 Star 支持
+- Thanks to the [LINUX DO](https://linux.do/) community for feedback and discussion
+- Bug reports and feature requests are welcome via [GitHub Issues](https://github.com/daxiangme/ShellAX/issues); if you find ShellAX useful, consider leaving a Star
 
-## 许可证
+## License
 
-ShellAX 以 **AGPL-3.0** 协议开源，详见 [LICENSE](LICENSE)。第三方组件许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [licenses/](licenses/)。
+ShellAX is licensed under **AGPL-3.0**. See [LICENSE](LICENSE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [licenses/](licenses/).
