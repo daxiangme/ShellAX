@@ -826,12 +826,13 @@ async fn authenticate(
                         continue;
                     }
                 };
-                let pp = tg.passphrase_override.clone().or_else(|| {
-                    SECRETS
-                        .get()
-                        .and_then(|s| s.get(&passphrase_secret(kp)))
-                        .map(|x| x.0)
-                });
+                let pp = match tg.passphrase_override.clone() {
+                    Some(p) => Some(p),
+                    None => match SECRETS.get() {
+                        Some(s) => s.get_async(passphrase_secret(kp)).await.map(|x| x.0),
+                        None => None,
+                    },
+                };
                 let key = match load_secret_key(kp, pp.as_deref()) {
                     Ok(k) => k,
                     Err(e) => {
@@ -858,12 +859,13 @@ async fn authenticate(
                     let key = match load_secret_key(kp, None) {
                         Ok(k) => k,
                         Err(russh::keys::Error::KeyIsEncrypted) => {
-                            let saved = tg.passphrase_override.clone().or_else(|| {
-                                SECRETS
-                                    .get()
-                                    .and_then(|s| s.get(&passphrase_secret(kp)))
-                                    .map(|x| x.0)
-                            });
+                            let saved = match tg.passphrase_override.clone() {
+                                Some(p) => Some(p),
+                                None => match SECRETS.get() {
+                                    Some(s) => s.get_async(passphrase_secret(kp)).await.map(|x| x.0),
+                                    None => None,
+                                },
+                            };
                             let mut loaded = None;
                             if let Some(p) = saved {
                                 loaded = load_secret_key(kp, Some(&p)).ok();
@@ -883,7 +885,7 @@ async fn authenticate(
                                 if let Ok(k) = load_secret_key(kp, Some(&p)) {
                                     if save {
                                         if let Some(s) = SECRETS.get() {
-                                            let _ = s.set(&passphrase_secret(kp), &p);
+                                            let _ = s.set_async(passphrase_secret(kp), p).await;
                                         }
                                     }
                                     loaded = Some(k);
@@ -927,7 +929,11 @@ async fn authenticate(
                     errors.push(t("ssh.password_rejected").into());
                     continue;
                 }
-                if let Some((pw, _)) = SECRETS.get().and_then(|s| s.get(&name)) {
+                let saved_pw = match SECRETS.get() {
+                    Some(s) => s.get_async(name.clone()).await.map(|x| x.0),
+                    None => None,
+                };
+                if let Some(pw) = saved_pw {
                     if h.authenticate_password(&tg.user, pw).await?.success() {
                         return Ok(());
                     }
@@ -944,7 +950,7 @@ async fn authenticate(
                     {
                         if save {
                             if let Some(s) = SECRETS.get() {
-                                let _ = s.set(&name, &pw);
+                                let _ = s.set_async(name.clone(), pw).await;
                             }
                         }
                         return Ok(());

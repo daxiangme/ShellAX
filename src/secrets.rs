@@ -23,6 +23,7 @@ pub enum Location {
     File(PathBuf),
 }
 
+#[derive(Clone)]
 pub struct SecretStore {
     dir: PathBuf,
     use_keyring: bool,
@@ -197,6 +198,37 @@ impl SecretStore {
         }
         let _ = self.file_delete(name);
     }
+
+    /// Async variant of [`Self::get`] that runs blocking keychain/file I/O on Tokio's blocking pool.
+    pub async fn get_async(&self, name: impl Into<String>) -> Option<(String, Location)> {
+        let store = self.clone();
+        let name = name.into();
+        tokio::task::spawn_blocking(move || store.get(&name))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Async variant of [`Self::set`] that runs blocking keychain/file I/O on Tokio's blocking pool.
+    pub async fn set_async(
+        &self,
+        name: impl Into<String>,
+        secret: impl Into<String>,
+    ) -> Result<(Location, Option<String>)> {
+        let store = self.clone();
+        let name = name.into();
+        let secret = secret.into();
+        tokio::task::spawn_blocking(move || store.set(&name, &secret))
+            .await
+            .context("secret store task failed")?
+    }
+
+    /// Async variant of [`Self::delete`] that runs blocking keychain/file I/O on Tokio's blocking pool.
+    pub async fn delete_async(&self, name: impl Into<String>) {
+        let store = self.clone();
+        let name = name.into();
+        let _ = tokio::task::spawn_blocking(move || store.delete(&name)).await;
+    }
 }
 
 /// "sk-abc…wxyz" -> "••••••••wxyz" (only the last 4 characters are ever shown).
@@ -213,6 +245,28 @@ pub fn mask(secret: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     // Isolate the bus address from parallel tests and the user's desktop keyring.
     #[cfg(target_os = "linux")]
     #[test]
@@ -220,7 +274,7 @@ mod tests {
         const BUS: &str = "unix:path=/dev/null/shellax-test-bus";
         if std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref() != Ok(BUS) {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .arg("keyring_inside_tokio_worker")
+                .args(["--exact", "secrets::tests::keyring_inside_tokio_worker"])
                 .env("DBUS_SESSION_BUS_ADDRESS", BUS)
                 .status()
                 .unwrap();
@@ -235,10 +289,9 @@ mod tests {
             .unwrap();
         runtime
             .block_on(runtime.spawn(async {
-                let dir = std::env::temp_dir().join(format!("shellax-bus-{}", std::process::id()));
-                std::fs::create_dir(&dir).unwrap();
+                let dir = TempDirGuard::new("shellax-bus");
                 let store = SecretStore {
-                    dir: dir.clone(),
+                    dir: dir.path().to_path_buf(),
                     use_keyring: true,
                 };
                 let name = "ssh:test";
@@ -249,7 +302,36 @@ mod tests {
                 assert_eq!(store.get(name).unwrap().0, "test");
                 store.delete(name);
                 assert!(store.get(name).is_none());
-                std::fs::remove_dir_all(dir).unwrap();
+
+                assert!(store.get_async(name).await.is_none());
+                let (location, reason) = store.set_async(name, "test-async").await.unwrap();
+                assert!(matches!(location, Location::File(_)));
+                assert!(reason.is_some());
+                assert_eq!(store.get_async(name).await.unwrap().0, "test-async");
+                store.delete_async(name).await;
+                assert!(store.get_async(name).await.is_none());
+            }))
+            .unwrap();
+    }
+
+    #[test]
+    fn async_file_backend_roundtrip_on_tokio_worker() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(runtime.spawn(async {
+                let dir = TempDirGuard::new("as-secret-async");
+                let store = SecretStore::file_only(dir.path());
+                let name = "ssh:async-demo";
+                assert!(store.get_async(name).await.is_none());
+                let (location, _) = store.set_async(name, "async-secret-1234").await.unwrap();
+                assert_eq!(location, Location::File(dir.path().join("secrets.enc")));
+                assert_eq!(store.get_async(name).await.unwrap().0, "async-secret-1234");
+                store.delete_async(name).await;
+                assert!(store.get_async(name).await.is_none());
             }))
             .unwrap();
     }

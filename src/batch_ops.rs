@@ -562,11 +562,12 @@ async fn execute_one_host(
                     error: Some("preset not applicable to Windows host".into()),
                 };
             };
-            let winrm_target =
-                resolve_winrm_target(&target.entry, &opts.credentials, ssh::SECRETS.get());
+            let entry = target.entry.clone();
+            let creds = opts.credentials.clone();
             let timeout_secs = opts.per_host_timeout.as_secs().max(5);
             let cancel_client = client.clone();
             let mut join = tokio::task::spawn_blocking(move || {
+                let winrm_target = resolve_winrm_target(&entry, &creds, ssh::SECRETS.get());
                 client.winrm_exec(&winrm_target, &ps_cmd, "powershell", timeout_secs)
             });
             let res = tokio::select! {
@@ -646,18 +647,28 @@ async fn execute_one_host(
         };
     }
 
-    let mut ssh_target = hosts::resolve(
+    let ssh_target = hosts::resolve(
         &target.entry,
         &opts.known_hosts,
         &opts.all_hosts,
         &opts.ssh_opts,
     );
-    apply_credentials_to_target(
-        &target.entry,
-        &mut ssh_target,
-        &opts.credentials,
-        ssh::SECRETS.get(),
-    );
+    let entry = target.entry.clone();
+    let creds = opts.credentials.clone();
+    let ssh_target = tokio::task::spawn_blocking(move || {
+        let mut ssh_target = ssh_target;
+        apply_credentials_to_target(&entry, &mut ssh_target, &creds, ssh::SECRETS.get());
+        ssh_target
+    })
+    .await
+    .unwrap_or_else(|_| {
+        hosts::resolve(
+            &target.entry,
+            &opts.known_hosts,
+            &opts.all_hosts,
+            &opts.ssh_opts,
+        )
+    });
 
     let timeout = opts.per_host_timeout.max(Duration::from_secs(1));
     let conn = match tokio::time::timeout(timeout, ssh::connect_shared(&ssh_target, prompts)).await
