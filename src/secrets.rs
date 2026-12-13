@@ -213,6 +213,47 @@ pub fn mask(secret: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Isolate the bus address from parallel tests and the user's desktop keyring.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keyring_inside_tokio_worker() {
+        const BUS: &str = "unix:path=/dev/null/shellax-test-bus";
+        if std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref() != Ok(BUS) {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("keyring_inside_tokio_worker")
+                .env("DBUS_SESSION_BUS_ADDRESS", BUS)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(runtime.spawn(async {
+                let dir = std::env::temp_dir().join(format!("shellax-bus-{}", std::process::id()));
+                std::fs::create_dir(&dir).unwrap();
+                let store = SecretStore {
+                    dir: dir.clone(),
+                    use_keyring: true,
+                };
+                let name = "ssh:test";
+                assert!(store.get(name).is_none());
+                let (location, reason) = store.set(name, "test").unwrap();
+                assert!(matches!(location, Location::File(_)));
+                assert!(reason.is_some());
+                assert_eq!(store.get(name).unwrap().0, "test");
+                store.delete(name);
+                assert!(store.get(name).is_none());
+                std::fs::remove_dir_all(dir).unwrap();
+            }))
+            .unwrap();
+    }
+
     #[test]
     fn file_backend_roundtrip_encrypted_and_private() {
         let dir = std::env::temp_dir().join(format!("as-secret-{}", std::process::id()));

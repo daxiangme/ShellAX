@@ -13314,7 +13314,6 @@ dependencies = [
  "serde_repr",
  "sha1 0.10.7",
  "static_assertions",
- "tokio",
  "tracing",
  "uds_windows",
  "windows-sys 0.52.0",
