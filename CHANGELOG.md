@@ -6,6 +6,23 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.6.4
+
+### 问题修复
+
+- **修复 Linux 发起 SSH 连接访问密钥环时的运行时嵌套崩溃**（#8 / #9）：将 `keyring` 的 Linux D-Bus 运行时特性从 `tokio` 切换为 `async-io`，避免 `zbus` 在 Tokio 工作线程中嵌套调用 `Runtime::block_on` 导致 `SIGABRT` 闪退，完整保留 Secret Service 兼容与加密文件回退，并补充隔离 D-Bus 的 Linux 回归测试。
+
+### 新增与优化
+
+- **异步密钥环读写卸载至阻塞线程池**：为 `SecretStore` 新增 `get_async` / `set_async` / `delete_async`，将 SSH 异步认证与批量任务凭据解析中的密钥环及加密文件 I/O 迁移至 `tokio::task::spawn_blocking`，避免阻塞 Tokio 工作线程。
+- **默认文档切换为英文**：将根目录 `README.md` 切换为英文，并将中文说明迁移至 `README.zh-CN.md`。
+
+### English
+
+- **Fix Linux crash on SSH authentication when accessing the system keyring** (#8, #9): Switched `keyring`'s Linux runtime feature from `tokio` to `async-io` so `zbus` no longer nests `Runtime::block_on` inside Tokio worker threads (which triggered `SIGABRT` in `dist` builds), preserving Secret Service compatibility and encrypted-file fallback, with an isolated D-Bus Linux regression test.
+- **Offload async keyring I/O to Tokio's blocking pool**: Added `SecretStore::get_async` / `set_async` / `delete_async` backed by `tokio::task::spawn_blocking` and migrated SSH authentication and batch-ops credential resolution off Tokio worker threads.
+- **Default README switched to English**: Updated the root `README.md` to English and moved the Chinese README to `README.zh-CN.md`.
+
 ## 1.6.3
 
 ### 新增与优化
