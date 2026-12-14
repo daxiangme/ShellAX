@@ -6,6 +6,21 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.6.5
+
+### 新增与优化
+
+- **编码 Agent CLI 一键安装与本地工具链检测**：新增跨平台安装目录（覆盖 Claude Code、Codex、OpenCode、Gemini CLI、Cursor CLI、Grok、Copilot、Amp、Qwen Code、Kimi Code、Droid、Cline、Kilo、Pi、Antigravity、Aider、Goose 共 17 款编码 Agent），按本机系统（macOS / Linux / Windows 及 PowerShell / Cmd）与已就绪工具链（`curl` / `brew` / `npm` / `winget` / `uv` / `python` / `powershell`）自动推荐安装方式并提示前置依赖安装；在「设置 → Agent」中支持预览/复制命令及一键在本地终端交互安装并自动轮询刷新检测状态，未检测到任何本地 Agent CLI 时在 Agent 欢迎页展示安装引导入口，同时扩展了各 CLI 常见本地安装路径扫描。
+
+### 问题修复
+
+- **修复 Agent 模块与设置页切换时的上下文会话状态恢复**：将 Agent 会话打开状态与各模块最近活跃标签页按本机/远端 `context_peer` 隔离，切出再切回 Agent 时保留原会话视图并跳过懒恢复休眠标签页的误唤醒；修复在设置页点击当前或其它活动栏模块时未正确退出设置页并恢复焦点的交互问题。
+
+### English
+
+- **Built-in Agent CLI one-click installer & toolchain detection**: Added an OS-aware installation catalog covering 17 coding-agent CLIs (Claude Code, Codex, OpenCode, Gemini CLI, Cursor CLI, Grok, Copilot, Amp, Qwen Code, Kimi Code, Droid, Cline, Kilo, Pi, Antigravity, Aider, Goose) that detects the local OS, Windows shell flavor (PowerShell/Cmd), and available toolchains (`curl`, `brew`, `npm`, `winget`, `uv`, `python`, `powershell`) to prioritize ready methods and offer prerequisite installs. Settings → Agents now provides an inline install drawer to preview/copy commands or run them interactively in a local terminal tab with automatic detection polling; the Agent welcome card shows an install banner when no local CLI is found, and CLI path scanning covers additional per-tool install directories.
+- **Fix Agent & Settings module switching and context session restoration**: Isolated Agent open-session state and per-module last-active tabs by `context_peer` (local vs. remote), preserving the active session when switching back while skipping dormant lazy-restored Agent tabs; fixed clicking the active or another activity-bar icon while in Settings to properly leave Settings and restore focus.
+
 ## 1.6.4
 
 ### 问题修复
