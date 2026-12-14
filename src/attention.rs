@@ -245,7 +245,8 @@ impl Root {
             let _ = crate::config::update(|s| s.sidebar.tool = module.id().into());
         }
         if module == crate::activity::Tool::Agents {
-            self.agent_session_open = true;
+            let tab_peer = self.tabs[ti].context_peer.clone();
+            self.set_agent_session_open_for(tab_peer, true);
         }
         self.active = ti;
         self.tabs[ti].set_focused(pane.clone());

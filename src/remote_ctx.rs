@@ -1640,7 +1640,7 @@ impl Root {
         });
         let fh = pane.read(cx).focus.clone();
         self.tool = Tool::Agents;
-        self.agent_session_open = true;
+        self.set_agent_session_open_for(Some(cur_ctx.peer_id.clone()), true);
         let _ = config::update(|s| s.sidebar.tool = Tool::Agents.id().into());
         self.tabs.push(crate::Tab {
             layout: ssh_term_proto::layout::Node::Leaf(pane.clone()),

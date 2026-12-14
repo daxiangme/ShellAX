@@ -416,14 +416,21 @@ impl Root {
             return;
         }
         if tool == self.tool {
-            self.toggle_sidebar(cx);
+            if self.settings_active() {
+                self.leave_settings();
+                if self.active_in_ws(cx) {
+                    self.focus_active(window, cx);
+                }
+            } else {
+                self.toggle_sidebar(cx);
+            }
         } else {
+            self.leave_settings();
             self.tool = tool;
             if !self.sidebar_visible {
                 self.toggle_sidebar(cx);
             }
             if tool == Tool::Agents {
-                self.agent_session_open = false;
                 self.ensure_agent_hub_started(cx);
             }
             // Persist active tool only after the switched module completes its first frame,

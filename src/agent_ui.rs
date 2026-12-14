@@ -4223,7 +4223,7 @@ impl Root {
         }
         let fh = pane.read(cx).focus.clone();
         self.tool = Tool::Agents;
-        self.agent_session_open = true;
+        self.set_agent_session_open(true);
         let _ = config::update(|s| s.sidebar.tool = Tool::Agents.id().into());
         self.tabs.push(Tab {
             layout: Node::Leaf(pane.clone()),
@@ -4384,7 +4384,7 @@ impl Root {
         });
         let fh = pane.read(cx).focus.clone();
         self.tool = Tool::Agents;
-        self.agent_session_open = true;
+        self.set_agent_session_open(true);
         let _ = config::update(|s| s.sidebar.tool = Tool::Agents.id().into());
         self.tabs.push(Tab {
             layout: Node::Leaf(pane.clone()),
@@ -4812,7 +4812,7 @@ impl Root {
         let fh = first_pane.read(cx).focus.clone();
         self.agent_hub.new_task = None;
         self.tool = Tool::Agents;
-        self.agent_session_open = true;
+        self.set_agent_session_open(true);
         let _ = config::update(|s| s.sidebar.tool = Tool::Agents.id().into());
         self.tabs.push(Tab {
             layout,

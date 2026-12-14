@@ -61,10 +61,55 @@ impl Root {
             })
             .collect()
     }
+    pub(crate) fn active_peer_key(&self) -> Option<String> {
+        self.active_context.peer_id().map(String::from)
+    }
+    pub(crate) fn agent_session_open(&self) -> bool {
+        self.agent_session_open_contexts.contains(&self.active_peer_key())
+    }
+    pub(crate) fn set_agent_session_open(&mut self, open: bool) {
+        let key = self.active_peer_key();
+        self.set_agent_session_open_for(key, open);
+    }
+    pub(crate) fn set_agent_session_open_for(&mut self, peer: Option<String>, open: bool) {
+        if open {
+            self.agent_session_open_contexts.insert(peer);
+        } else {
+            self.agent_session_open_contexts.remove(&peer);
+        }
+    }
+    pub(crate) fn ws_last_get(&self, ws_id: &'static str) -> Option<EntityId> {
+        self.ws_last.get(&(self.active_peer_key(), ws_id)).copied()
+    }
+    pub(crate) fn ws_last_set(&mut self, ws_id: &'static str, key: EntityId) {
+        self.ws_last.insert((self.active_peer_key(), ws_id), key);
+    }
+    /// Pick the tab index to show for `ws` in the active context, respecting `ws_last`,
+    /// `agent_session_open`, and skipping dormant lazy-restored Agent tabs.
+    pub(crate) fn pick_ws_tab(&self, ws: Tool, cx: &App) -> Option<usize> {
+        let peer = self.active_context.peer_id();
+        let candidates: Vec<(usize, EntityId, bool)> = (0..self.tabs.len())
+            .filter(|&i| {
+                Self::tab_module(&self.tabs[i], cx) == ws
+                    && self.tabs[i].context_peer.as_deref() == peer
+            })
+            .map(|i| {
+                let pending =
+                    ws == Tool::Agents && Self::tab_has_pending_agent_resume(&self.tabs[i], cx);
+                (i, Self::tab_key(&self.tabs[i]), pending)
+            })
+            .collect();
+        select_module_tab(
+            ws == Tool::Agents,
+            self.agent_session_open(),
+            &candidates,
+            self.ws_last_get(ws.id()),
+        )
+    }
     /// Is the active tab one of the current module's (false = module empty state is shown)?
     pub(crate) fn active_in_ws(&self, cx: &App) -> bool {
         let ws = self.tool.workspace();
-        if ws == Tool::Agents && !self.agent_session_open {
+        if ws == Tool::Agents && !self.agent_session_open() {
             return false;
         }
         let peer = self.active_context.peer_id();
@@ -89,7 +134,6 @@ impl Root {
         }
         self.active_context = next;
         self.ws_seen = None;
-        self.agent_session_open = false;
         self.dir_pick = None;
         self.remote_state.context_menu_open = false;
         self.remote_state.context_menu_closed_at = None;
@@ -101,19 +145,16 @@ impl Root {
             let _ = config::update(|s| s.sidebar.tool = Tool::Hosts.id().into());
         }
         let ws = self.tool.workspace();
-        let mine = self.ws_tabs(cx);
-        let last = self.ws_last.get(ws.id()).copied();
-        if let Some(i) = mine
-            .iter()
-            .copied()
-            .find(|&i| Some(Self::tab_key(&self.tabs[i])) == last)
-            .or(mine.last().copied())
-        {
+        if let Some(i) = self.pick_ws_tab(ws, cx) {
             self.active = i;
             self.ws_seen = Some(Self::tab_key(&self.tabs[i]));
             self.focus_active(window, cx);
         } else {
+            if ws == Tool::Agents {
+                self.set_agent_session_open(false);
+            }
             self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
+            window.blur(cx);
         }
         *self.dir_feed.borrow_mut() = self.dir_feed_now(cx);
         self.refresh_host_dock_for_context(window, cx);
@@ -138,15 +179,8 @@ impl Root {
                 // (except Agent, which stays on its landing view until the user clicks a session).
                 self.ws_seen = Some(key);
                 let ws = self.tool.workspace();
-                if m != ws && !(ws == Tool::Agents && !self.agent_session_open) {
-                    let mine = self.ws_tabs(cx);
-                    let last = self.ws_last.get(ws.id()).copied();
-                    let pick = mine
-                        .iter()
-                        .copied()
-                        .find(|&i| Some(Self::tab_key(&self.tabs[i])) == last)
-                        .or(mine.last().copied());
-                    if let Some(i) = pick {
+                if m != ws {
+                    if let Some(i) = self.pick_ws_tab(ws, cx) {
                         self.active = i;
                         key = Self::tab_key(&self.tabs[i]);
                         m = Self::tab_module(&self.tabs[i], cx);
@@ -164,7 +198,7 @@ impl Root {
             _ => {}
         }
         if self.active_in_ws(cx) {
-            self.ws_last.insert(m.id(), key);
+            self.ws_last_set(m.id(), key);
         }
         self.wake_active_agent_tab_if_needed(cx);
     }
@@ -182,14 +216,7 @@ impl Root {
         self.tool = Tool::Hosts;
         let _ = config::update(|s| s.sidebar.tool = "hosts".into());
         if self.settings_active() {
-            let mine = self.ws_tabs(cx);
-            let last = self.ws_last.get("hosts").copied();
-            if let Some(i) = mine
-                .iter()
-                .copied()
-                .find(|&i| Some(Self::tab_key(&self.tabs[i])) == last)
-                .or(mine.last().copied())
-            {
+            if let Some(i) = self.pick_ws_tab(Tool::Hosts, cx) {
                 self.active = i;
             }
             self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
@@ -203,28 +230,28 @@ impl Root {
     pub(crate) fn show_module(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ws = self.tool.workspace();
         if self.active_in_ws(cx) {
+            self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
+            self.leave_settings();
+            self.focus_active(window, cx);
+            cx.notify();
             return;
         }
-        if ws == Tool::Agents && !self.agent_session_open {
+        if ws == Tool::Agents && !self.agent_session_open() {
             // Keep Agent on its landing view until the user explicitly clicks a session.
             self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
             window.blur(cx);
             cx.notify();
             return;
         }
-        let mine = self.ws_tabs(cx);
-        let last = self.ws_last.get(ws.id()).copied();
-        let pick = mine
-            .iter()
-            .copied()
-            .find(|&i| Some(Self::tab_key(&self.tabs[i])) == last)
-            .or(mine.last().copied());
-        if let Some(i) = pick {
+        if let Some(i) = self.pick_ws_tab(ws, cx) {
             self.active = i;
             self.ws_seen = Some(Self::tab_key(&self.tabs[i]));
             self.leave_settings();
             self.focus_active(window, cx);
         } else {
+            if ws == Tool::Agents {
+                self.set_agent_session_open(false);
+            }
             // keep the hidden tab active but do not let it pull its module back
             self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
             window.blur(cx);
@@ -270,7 +297,7 @@ impl Root {
             ) {
                 self.active = i;
             } else {
-                self.agent_session_open = false;
+                self.set_agent_session_open(false);
             }
             self.ws_seen = self.tabs.get(self.active).map(Self::tab_key);
             return;
@@ -368,7 +395,7 @@ impl Root {
             }
         };
         if self.tool.workspace() == Tool::Agents {
-            self.agent_session_open = true;
+            self.set_agent_session_open(true);
         }
         self.active = mine[next];
     }
@@ -757,6 +784,30 @@ impl Root {
     }
 }
 
+fn select_module_tab<K: Copy + PartialEq>(
+    is_agents: bool,
+    agent_session_open: bool,
+    tabs: &[(usize, K, bool)],
+    last_key: Option<K>,
+) -> Option<usize> {
+    if is_agents && !agent_session_open {
+        return None;
+    }
+    let eligible = |pending: bool| !is_agents || !pending;
+    if let Some(last) = last_key {
+        if let Some(&(idx, _, _)) = tabs
+            .iter()
+            .find(|&&(_, key, pending)| eligible(pending) && key == last)
+        {
+            return Some(idx);
+        }
+    }
+    tabs.iter()
+        .rev()
+        .find(|&&(_, _, pending)| eligible(pending))
+        .map(|&(idx, _, _)| idx)
+}
+
 fn select_after_close_agent_tab(
     in_agents_ws: bool,
     nav_tabs_hidden: bool,
@@ -776,7 +827,44 @@ fn select_after_close_agent_tab(
 
 #[cfg(test)]
 mod tests {
-    use super::select_after_close_agent_tab;
+    use super::{select_after_close_agent_tab, select_module_tab};
+
+    #[test]
+    fn agents_stays_on_welcome_when_session_not_open() {
+        let tabs = [(0, 100u64, false), (1, 101u64, true)];
+        assert_eq!(select_module_tab(true, false, &tabs, Some(100)), None);
+        assert_eq!(select_module_tab(true, false, &tabs, None), None);
+    }
+
+    #[test]
+    fn agents_restores_last_active_live_session() {
+        let tabs = [(0, 100u64, false), (2, 102u64, false), (3, 103u64, true)];
+        assert_eq!(select_module_tab(true, true, &tabs, Some(100)), Some(0));
+    }
+
+    #[test]
+    fn agents_skips_dormant_pending_resume_tabs_on_fallback() {
+        let tabs_with_live = [(0, 100u64, false), (1, 101u64, true)];
+        assert_eq!(
+            select_module_tab(true, true, &tabs_with_live, Some(101)),
+            Some(0)
+        );
+        assert_eq!(
+            select_module_tab(true, true, &tabs_with_live, Some(999)),
+            Some(0)
+        );
+
+        let only_pending = [(0, 100u64, true), (1, 101u64, true)];
+        assert_eq!(select_module_tab(true, true, &only_pending, Some(100)), None);
+        assert_eq!(select_module_tab(true, true, &only_pending, None), None);
+    }
+
+    #[test]
+    fn non_agent_module_restores_last_or_latest_tab() {
+        let tabs = [(0, 100u64, true), (1, 101u64, false)];
+        assert_eq!(select_module_tab(false, false, &tabs, Some(100)), Some(0));
+        assert_eq!(select_module_tab(false, false, &tabs, None), Some(1));
+    }
 
     #[test]
     fn breadcrumb_mode_returns_to_welcome_even_with_background_agent_tabs() {

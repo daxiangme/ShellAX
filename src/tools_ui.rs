@@ -901,7 +901,7 @@ impl Root {
         if line.is_empty() {
             return;
         }
-        let last = self.ws_last.get("hosts").copied();
+        let last = self.ws_last_get("hosts");
         let is_term = |p: &Entity<crate::termview::TermView>, cx: &gpui::App| {
             let v = p.read(cx);
             !v.embedded() && v.session.is_some()

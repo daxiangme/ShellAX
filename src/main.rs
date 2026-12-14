@@ -450,9 +450,9 @@ pub(crate) struct Root {
     dock_hist: bool,
     /// Agent 模块右侧「历史会话」卡片。
     dock_agent_hist: bool,
-    /// Agent 模块中间内容区是否已由用户显式点选/打开某个会话。
-    /// 启动或从其他模块切入 Agent 时默认保持 `false`，不自动打开或唤醒历史/后台会话，直到点击后再打开。
-    agent_session_open: bool,
+    /// Agent 模块中间内容区是否已由用户显式点选/打开某个会话（按上下文 `context_peer` 隔离：`None` = 本地，`Some(peer_id)` = 对应远端设备）。
+    /// 启动或首次进入某上下文的 Agent 模块时默认不在集合中，不自动唤醒懒恢复历史会话；切走再切回时保留切走前的界面状态。
+    agent_session_open_contexts: HashSet<Option<String>>,
     /// 当前右侧栏状态所属的模块（切换模块时自动按模块恢复对应卡片）。
     dock_tool_loaded: Option<activity::Tool>,
     /// 目录卡片：浏览当前选中终端的工作目录。
@@ -553,7 +553,7 @@ pub(crate) struct Root {
     sb_reveal: Option<motion::Reveal>,
     /// Active tab last seen by `sync_workspace`, and the last active tab of each module.
     ws_seen: Option<gpui::EntityId>,
-    ws_last: HashMap<&'static str, gpui::EntityId>,
+    ws_last: HashMap<(Option<String>, &'static str), gpui::EntityId>,
     audit: Arc<AuditLog>,
     pub(crate) audit_verify: Option<Result<usize, (usize, String)>>,
     pub(crate) audit_filter: ssh_term_proto::audit::Filter,
@@ -3509,14 +3509,17 @@ impl Root {
             }
         }
         let mut active_by_module = HashMap::new();
-        for (&mod_id, &key) in &self.ws_last {
+        for ((peer, mod_id), &key) in &self.ws_last {
+            if peer.is_some() {
+                continue;
+            }
             if let Some(orig_idx) = self.tabs.iter().position(|t| Self::tab_key(t) == key) {
                 if let Some(new_idx) = index_map.get(orig_idx).copied().flatten() {
-                    active_by_module.insert(mod_id.to_string(), new_idx);
+                    active_by_module.insert((*mod_id).to_string(), new_idx);
                 }
             }
         }
-        if self.active_in_ws(cx) {
+        if self.active_context.peer_id().is_none() && self.active_in_ws(cx) {
             if let Some(new_idx) = index_map.get(self.active).copied().flatten() {
                 active_by_module.insert(self.tool.workspace().id().to_string(), new_idx);
             }
@@ -3844,7 +3847,7 @@ impl Root {
             let ws_id = activity::Tool::from_id(mod_id).workspace().id();
             if let Some(new_idx) = index_map.get(*idx).copied().flatten() {
                 if let Some(tab) = self.tabs.get(base + new_idx) {
-                    self.ws_last.insert(ws_id, Self::tab_key(tab));
+                    self.ws_last.insert((None, ws_id), Self::tab_key(tab));
                 }
             }
         }
@@ -3852,17 +3855,8 @@ impl Root {
         self.active = (base + remapped_active).min(self.tabs.len() - 1);
         if !self.active_in_ws(cx) {
             let ws = self.tool.workspace();
-            if !(ws == activity::Tool::Agents && !self.agent_session_open) {
-                let mine = self.ws_tabs(cx);
-                let last = self.ws_last.get(ws.id()).copied();
-                if let Some(i) = mine
-                    .iter()
-                    .copied()
-                    .find(|&i| Some(Self::tab_key(&self.tabs[i])) == last)
-                    .or(mine.last().copied())
-                {
-                    self.active = i;
-                }
+            if let Some(i) = self.pick_ws_tab(ws, cx) {
+                self.active = i;
             }
         }
         self.leave_settings();
@@ -4207,7 +4201,7 @@ impl Root {
     }
 
     pub(crate) fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tool.workspace() == activity::Tool::Agents && !self.agent_session_open {
+        if self.tool.workspace() == activity::Tool::Agents && !self.agent_session_open() {
             return;
         }
         if let Some(tab) = self.tabs.get(self.active) {
@@ -6118,7 +6112,7 @@ impl Render for Root {
                             .get(i)
                             .is_some_and(|t| Self::tab_module(t, cx) == activity::Tool::Agents)
                         {
-                            this.agent_session_open = true;
+                            this.set_agent_session_open(true);
                         }
                         this.active = i;
                         // Switching to a terminal tab only puts it in front; the settings tab stays open.
@@ -8515,7 +8509,7 @@ fn open_main(
                     dock_snip: false,
                     dock_hist: false,
                     dock_agent_hist: false,
-                    agent_session_open: false,
+                    agent_session_open_contexts: HashSet::new(),
                     dock_tool_loaded: None,
                     dock_dir: false,
                     dock_mcp: false,
