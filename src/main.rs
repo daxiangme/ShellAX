@@ -4561,6 +4561,87 @@ impl Root {
         .detach();
     }
 
+    fn install_agent_cli_in_terminal(
+        &mut self,
+        agent_id: String,
+        label: String,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_context.is_remote() {
+            self.switch_context(crate::remote_ctx::TargetContext::Local, window, cx);
+        }
+        self.tool = activity::Tool::Hosts;
+        let _ = config::update(|s| s.sidebar.tool = activity::Tool::Hosts.id().into());
+        let pane = self.open_pane(Spec::Local, window, cx);
+        let fh = pane.read(cx).focus.clone();
+        self.tabs.push(Tab {
+            layout: Node::Leaf(pane.clone()),
+            focused: pane.clone(),
+            name: Some(tf("ag.install_tab_title", &[("name", &label)])),
+            task: None,
+            zoomed: None,
+            context_peer: None,
+        });
+        self.active = self.tabs.len() - 1;
+        self.leave_settings();
+        self.overlay = Overlay::None;
+        window.focus(&fh, cx);
+        cx.notify();
+
+        crate::pane_api::send_when_shell_ready(pane.clone(), command, cx);
+
+        let pane_weak = pane.downgrade();
+        let target_norm = (!agent_id.is_empty()).then(|| agent::normalize_id(&agent_id));
+        cx.spawn(async move |this, cx| {
+            for _ in 0..60 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(3))
+                    .await;
+                let exited = pane_weak
+                    .read_with(cx, |v, _| {
+                        v.session
+                            .as_ref()
+                            .is_some_and(|s| s.exited.load(Ordering::Acquire))
+                    })
+                    .unwrap_or(true);
+                let found = cx
+                    .background_executor()
+                    .spawn(async move { agent::refresh_installed_agent_clis() })
+                    .await;
+                let detected = target_norm.as_ref().is_some_and(|norm| {
+                    found
+                        .iter()
+                        .any(|(fid, _, _)| agent::normalize_id(fid) == *norm)
+                });
+                let alive = this
+                    .update(cx, |r, cx| {
+                        if let Some((sv, _)) = &r.settings {
+                            sv.update(cx, |s, cx| {
+                                s.refresh_agent_install_env();
+                                cx.notify();
+                            });
+                        }
+                        if detected {
+                            r.agent_hub.invalidate_sessions();
+                            r.toast_kind(
+                                ToastKind::Success,
+                                tf("ag.install_detected", &[("name", &label)]),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive || detected || exited {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn open_settings(&mut self, cat: Cat, window: &mut Window, cx: &mut Context<Self>) {
         // Already a tab: bring it to the front and switch category, keeping search and edits.
         if let Some((v, on)) = &mut self.settings {
@@ -4593,6 +4674,15 @@ impl Root {
                 |this, _, ev: &SettingsEvent, window, cx| match ev {
                     SettingsEvent::Close => this.close_settings(window, cx),
                     SettingsEvent::ApplyUpdate(rec) => this.apply_update(rec, window, cx),
+                    SettingsEvent::InstallAgentCli { id, label, command } => {
+                        this.install_agent_cli_in_terminal(
+                            id.clone(),
+                            label.clone(),
+                            command.clone(),
+                            window,
+                            cx,
+                        );
+                    }
                     SettingsEvent::Toast { key, kind, msg } => match key {
                         Some(k) => this.toast_upsert(k, *kind, msg.clone(), vec![], cx),
                         None => this.toast_kind(*kind, msg.clone(), cx),

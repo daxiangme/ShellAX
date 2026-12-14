@@ -706,7 +706,7 @@ fn read_win_reg_path(hkey: windows_sys::Win32::System::Registry::HKEY, sub: &str
     Some(String::from_utf16_lossy(&buf[..n]))
 }
 
-fn agent_cli_search_dirs() -> Vec<std::path::PathBuf> {
+pub(crate) fn agent_cli_search_dirs() -> Vec<std::path::PathBuf> {
     use std::collections::HashSet;
     use std::path::PathBuf;
 
@@ -765,6 +765,8 @@ fn agent_cli_search_dirs() -> Vec<std::path::PathBuf> {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             let ld = PathBuf::from(local);
             push(ld.join("pnpm"));
+            push(ld.join("agy").join("bin"));
+            push(ld.join("Microsoft").join("WinGet").join("Links"));
             if let Ok(rd) = std::fs::read_dir(ld.join("Programs").join("Python")) {
                 for ent in rd.flatten() {
                     push(ent.path().join("Scripts"));
@@ -787,6 +789,13 @@ fn agent_cli_search_dirs() -> Vec<std::path::PathBuf> {
             ".local/share/pnpm",
             ".fnm/aliases/default/bin",
             ".antigravity/antigravity/bin",
+            ".claude/local",
+            ".claude/local/bin",
+            ".opencode/bin",
+            ".amp/bin",
+            ".cursor/bin",
+            ".kilo/bin",
+            ".factory/bin",
         ] {
             push(h.join(rel));
         }
@@ -820,6 +829,22 @@ fn agent_cli_search_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
+pub(crate) fn has_cli_in_dirs(dirs: &[std::path::PathBuf], bin: &str) -> bool {
+    dirs.iter().any(|d| {
+        let p = d.join(bin);
+        if p.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        for ext in ["exe", "cmd", "bat", "ps1"] {
+            if d.join(format!("{bin}.{ext}")).is_file() {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 fn scan_installed_agent_clis(force: bool) -> Vec<(&'static str, &'static str, &'static str)> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -838,25 +863,10 @@ fn scan_installed_agent_clis(force: bool) -> Vec<(&'static str, &'static str, &'
     }
 
     let dirs = agent_cli_search_dirs();
-    let has_bin = |bin: &str| -> bool {
-        dirs.iter().any(|d| {
-            let p = d.join(bin);
-            if p.is_file() {
-                return true;
-            }
-            #[cfg(windows)]
-            for ext in ["exe", "cmd", "bat", "ps1"] {
-                if d.join(format!("{bin}.{ext}")).is_file() {
-                    return true;
-                }
-            }
-            false
-        })
-    };
     let found: Vec<CliTuple> = KNOWN_AGENT_CLIS
         .iter()
         .copied()
-        .filter(|(_, _, bin)| has_bin(bin))
+        .filter(|(_, _, bin)| has_cli_in_dirs(&dirs, bin))
         .collect();
     if let Ok(mut g) = cache.lock() {
         *g = Some((Instant::now(), found.clone()));

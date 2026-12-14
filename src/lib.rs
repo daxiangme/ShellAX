@@ -2,6 +2,7 @@
 //! fed by either a local PTY (portable-pty) or an SSH channel (russh).
 pub mod agent;
 pub mod agent_history;
+pub mod agent_install;
 pub mod agent_resume;
 pub mod ai;
 pub mod asciicast;

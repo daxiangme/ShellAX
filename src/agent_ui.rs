@@ -8513,6 +8513,8 @@ fn render_running_row_el(
             );
         }
 
+        let no_local_clis = !is_remote && agent::installed_agent_clis().is_empty();
+
         let launch_card = div()
             .w_full()
             .p(px(ui::SP_4))
@@ -8523,6 +8525,38 @@ fn render_running_row_el(
             .flex()
             .flex_col()
             .gap(px(ui::SP_3))
+            .when(no_local_clis, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .px(px(ui::SP_3))
+                        .py(px(ui::SP_2))
+                        .rounded(px(ui::R_MD))
+                        .bg(c(th.warning).opacity(0.10))
+                        .border_1()
+                        .border_color(c(th.warning).opacity(0.28))
+                        .flex()
+                        .items_center()
+                        .gap(px(ui::SP_2))
+                        .child(icon(IconName::Download, ui::IC_SM, c(th.warning)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(ui::fs_small()))
+                                .text_color(c(th.text))
+                                .child(t("ag.no_cli_installed_hint")),
+                        )
+                        .child(
+                            ui::button_sm("ag-empty-install-cli", t("ag.install_cli_cta"), 1)
+                                .gap_1()
+                                .child(icon(IconName::Download, ui::IC_XS, c(th.base)))
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.open_settings(Cat::Agents, w, cx);
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()

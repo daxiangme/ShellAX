@@ -275,6 +275,11 @@ pub enum SettingsEvent {
     OpenAudit,
     ThemesChanged,
     ApplyUpdate(ssh_term_proto::updater::Record),
+    InstallAgentCli {
+        id: String,
+        label: String,
+        command: String,
+    },
     Toast {
         key: Option<&'static str>,
         kind: crate::ToastKind,
@@ -409,6 +414,9 @@ pub struct SettingsView {
     scanned_keys: Vec<(String, String, String)>,
     scanned_keys_loaded: bool,
     prompt_detection: ssh_term_proto::prompt::PromptDetection,
+    agent_install_open: Option<String>,
+    agent_install_method: HashMap<String, usize>,
+    agent_install_env: ssh_term_proto::agent_install::InstallEnv,
     _subs: Vec<Subscription>,
 }
 
@@ -516,6 +524,8 @@ impl SettingsView {
             ssh_term_proto::platform::detect_system_terminal_font(&installed_fonts);
         let prompt_detection =
             ssh_term_proto::prompt::detect_default_shell(&config::get().terminal.shell);
+        let agent_install_env =
+            ssh_term_proto::agent_install::InstallEnv::detect(&config::get().terminal.shell);
         let saved = ssh_term_proto::proxy::parse(config::get().ssh.proxy.trim()).ok();
         let proxy_http = matches!(
             saved.as_ref().map(|p| &p.kind),
@@ -773,6 +783,9 @@ impl SettingsView {
             scanned_keys: Vec::new(),
             scanned_keys_loaded: false,
             prompt_detection,
+            agent_install_open: None,
+            agent_install_method: HashMap::new(),
+            agent_install_env,
             _subs: subs,
         };
         if let Some(id) = me.ai_sel.clone() {
@@ -789,7 +802,16 @@ impl SettingsView {
         if cat == Cat::Sync {
             me.ensure_sync_loaded(window, cx);
         }
+        if cat == Cat::Agents {
+            ssh_term_proto::agent::refresh_installed_agent_clis();
+            me.refresh_agent_install_env();
+        }
         me
+    }
+
+    pub fn refresh_agent_install_env(&mut self) {
+        self.agent_install_env =
+            ssh_term_proto::agent_install::InstallEnv::detect(&config::get().terminal.shell);
     }
 
     fn refresh_scanned_keys(&mut self, cx: &mut Context<Self>) {
@@ -995,6 +1017,10 @@ impl SettingsView {
         }
         if self.cat == Cat::Sync {
             self.ensure_sync_loaded(window, cx);
+        }
+        if self.cat == Cat::Agents {
+            ssh_term_proto::agent::refresh_installed_agent_clis();
+            self.refresh_agent_install_env();
         }
         self.focus_search(window, cx);
         cx.notify();
@@ -4188,10 +4214,16 @@ impl SettingsView {
             .border_color(crate::theme::divider());
         for (mi, row) in rows.into_iter().enumerate() {
             let id = row.id;
+            let label_for_install = row.label.clone();
             let enabled = cfg.agents.is_detect_enabled(&id);
             let is_pinned = pinned_set.contains(&id.to_ascii_lowercase());
             let id_pin = id.clone();
             let id_toggle = id.clone();
+            let install_spec = ssh_term_proto::agent_install::spec_for(&id);
+            let can_install = !row.installed && !row.custom && install_spec.is_some();
+            let install_open =
+                can_install && self.agent_install_open.as_deref() == Some(id.as_str());
+            let id_inst_toggle = id.clone();
             let status_tag = if row.installed {
                 ui::tag(t("ag.cli_installed"), c(th.success))
             } else if row.custom {
@@ -4199,153 +4231,424 @@ impl SettingsView {
             } else {
                 ui::tag(t("ag.cli_not_found"), c(th.overlay1))
             };
-            detect_box = detect_box.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py(px(7.))
-                    .when(mi > 0, |d| {
-                        d.border_t_1().border_color(crate::theme::divider())
-                    })
-                    .child(crate::file_icon::agent_color_icon(&id, 16.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_2()
+            let mut item = div()
+                .flex()
+                .flex_col()
+                .when(mi > 0, |d| {
+                    d.border_t_1().border_color(crate::theme::divider())
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py(px(7.))
+                        .child(crate::file_icon::agent_color_icon(&id, 16.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(ui::fs_body()))
+                                        .text_color(c(th.text))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(row.label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(ui::fs_caption()))
+                                        .font_family(ui::mono_family())
+                                        .text_color(c(th.overlay1))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(row.cmd),
+                                ),
+                        )
+                        .child(status_tag)
+                        .when(can_install, |d| {
+                            d.child(
+                                ui::button_sm(
+                                    ("ag-inst", mi),
+                                    t("ag.cli_install"),
+                                    if install_open { 4 } else { 0 },
+                                )
+                                .gap_1()
+                                .tooltip(ui::tip(t("ag.cli_install_tip")))
+                                .child(icon(
+                                    IconName::Download,
+                                    ui::IC_XS,
+                                    if install_open {
+                                        c(th.accent)
+                                    } else {
+                                        c(th.subtext)
+                                    },
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.agent_install_open.as_deref()
+                                        == Some(id_inst_toggle.as_str())
+                                    {
+                                        this.agent_install_open = None;
+                                    } else {
+                                        this.refresh_agent_install_env();
+                                        this.agent_install_open = Some(id_inst_toggle.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(("ag-pin", mi))
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(ui::R_MD))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .bg(if is_pinned {
+                                    crate::theme::selected_bg()
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .border_1()
+                                .border_color(if is_pinned {
+                                    crate::theme::active_border()
+                                } else {
+                                    crate::theme::divider()
+                                })
+                                .text_size(px(ui::fs_caption()))
+                                .text_color(if is_pinned {
+                                    c(th.accent)
+                                } else {
+                                    c(th.subtext)
+                                })
+                                .when(is_pinned, |d| d.font_weight(gpui::FontWeight::MEDIUM))
+                                .hover(move |s| {
+                                    s.bg(if is_pinned {
+                                        crate::theme::selected_bg()
+                                    } else {
+                                        crate::theme::hover_bg()
+                                    })
+                                    .text_color(if is_pinned {
+                                        c(cur().accent)
+                                    } else {
+                                        c(cur().text)
+                                    })
+                                })
+                                .tooltip(ui::tip(if is_pinned {
+                                    t("ag.cli_unpin_tip")
+                                } else {
+                                    t("ag.cli_pin_tip")
+                                }))
+                                .child(icon(
+                                    if is_pinned {
+                                        IconName::StarFill
+                                    } else {
+                                        IconName::Star
+                                    },
+                                    12.,
+                                    if is_pinned {
+                                        c(th.accent)
+                                    } else {
+                                        c(th.overlay1)
+                                    },
+                                ))
+                                .child(if is_pinned {
+                                    t("ag.cli_pinned")
+                                } else {
+                                    t("ag.cli_pin")
+                                })
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    let id_c = id_pin.clone();
+                                    let _ = config::update(|s| {
+                                        if let Some(pos) = s
+                                            .agents
+                                            .pinned_clis
+                                            .iter()
+                                            .position(|x| x.eq_ignore_ascii_case(&id_c))
+                                        {
+                                            s.agents.pinned_clis.remove(pos);
+                                        } else {
+                                            s.agents.pinned_clis.push(id_c.clone());
+                                        }
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                        .when(row.has_detect, |d| {
+                            d.child(
+                                div()
+                                    .id(("ag-det-wrap", mi))
+                                    .tooltip(ui::tip(t("ag.detect_toggle_tip")))
+                                    .child(
+                                        gpui_component::switch::Switch::new(("ag-det", mi))
+                                            .checked(enabled)
+                                            .on_click(cx.listener(move |_, checked: &bool, _, cx| {
+                                                let on = *checked;
+                                                let id_c = id_toggle.clone();
+                                                let _ = config::update(|s| {
+                                                    s.agents.detect.insert(id_c.clone(), on);
+                                                    match id_c.as_str() {
+                                                        "claude" => s.agents.detect_claude = on,
+                                                        "codex" => s.agents.detect_codex = on,
+                                                        "grok" => s.agents.detect_grok = on,
+                                                        _ => {}
+                                                    }
+                                                });
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        }),
+                );
+
+            if install_open {
+                if let Some(spec) = install_spec {
+                    let resolved =
+                        ssh_term_proto::agent_install::resolve_methods(&id, &self.agent_install_env);
+                    let sel_idx = self
+                        .agent_install_method
+                        .get(&id)
+                        .copied()
+                        .filter(|&idx| idx < resolved.len())
+                        .unwrap_or(0);
+                    let selected = resolved.get(sel_idx).cloned();
+                    let os_label = self.agent_install_env.os.label();
+
+                    let mut drawer = div()
+                        .mx_3()
+                        .mb(px(8.))
+                        .p(px(10.))
+                        .rounded(px(ui::R_MD))
+                        .bg(crate::theme::sub_bg())
+                        .border_1()
+                        .border_color(crate::theme::divider())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.));
+
+                    let mut top_bar = div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(ui::tag(
+                            tf("ag.install_local_os", &[("os", &os_label)]),
+                            c(th.accent),
+                        ));
+                    if let Some(ref sel) = selected {
+                        if let Some(req_tool) = sel.method.requires {
+                            if sel.prereq_met {
+                                top_bar = top_bar.child(ui::tag(
+                                    tf("ag.install_prereq_ok", &[("tool", &req_tool)]),
+                                    c(th.success),
+                                ));
+                            } else {
+                                top_bar = top_bar.child(ui::tag(
+                                    tf("ag.install_prereq_missing", &[("tool", &req_tool)]),
+                                    c(th.warning),
+                                ));
+                                if let Some(ref pre) = sel.prereq_install {
+                                    if let Some(ref pre_cmd) = pre.command {
+                                        let pre_cmd_c = pre_cmd.clone();
+                                        let pre_name = pre.display_name.to_string();
+                                        top_bar = top_bar.child(
+                                            ui::button_sm(
+                                                ("ag-inst-pre", mi),
+                                                tf("ag.install_prereq_btn", &[("name", &pre_name)]),
+                                                0,
+                                            )
+                                            .gap_1()
+                                            .child(icon(IconName::Terminal, ui::IC_XS, c(th.warning)))
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(SettingsEvent::InstallAgentCli {
+                                                    id: String::new(),
+                                                    label: pre_name.clone(),
+                                                    command: pre_cmd_c.clone(),
+                                                });
+                                            })),
+                                        );
+                                    } else {
+                                        let pre_docs = pre.docs_url;
+                                        let pre_name = pre.display_name.to_string();
+                                        top_bar = top_bar.child(
+                                            ui::button_sm(
+                                                ("ag-inst-pre-doc", mi),
+                                                tf("ag.install_prereq_btn", &[("name", &pre_name)]),
+                                                0,
+                                            )
+                                            .gap_1()
+                                            .child(icon(
+                                                IconName::ExternalLink,
+                                                ui::IC_XS,
+                                                c(th.subtext),
+                                            ))
+                                            .on_click(move |_, _, cx| cx.open_url(pre_docs)),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    top_bar = top_bar.child(div().flex_1()).child(
+                        ui::icon_button(
+                            ("ag-inst-close", mi),
+                            IconName::X,
+                            ui::IconBtn::Sm,
+                            t("ui.close"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.agent_install_open = None;
+                            cx.notify();
+                        })),
+                    );
+                    drawer = drawer.child(top_bar);
+
+                    if resolved.len() > 1 {
+                        let mut tabs_row = div().flex().items_center().flex_wrap().gap(px(4.));
+                        for (m_idx, m) in resolved.iter().enumerate() {
+                            let is_sel = m_idx == sel_idx;
+                            let id_m = id.clone();
+                            let base_lbl = t(m.method.kind.label_key());
+                            let pill_lbl = if m_idx == 0 && m.prereq_met {
+                                format!("{base_lbl} · {}", t("ag.install_recommended"))
+                            } else {
+                                base_lbl.to_string()
+                            };
+                            tabs_row = tabs_row.child(
+                                ui::button_sm(
+                                    ("ag-inst-m", mi * 16 + m_idx),
+                                    pill_lbl,
+                                    if is_sel { 4 } else { 0 },
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.agent_install_method.insert(id_m.clone(), m_idx);
+                                    cx.notify();
+                                })),
+                            );
+                        }
+                        drawer = drawer.child(tabs_row);
+                    }
+
+                    if let Some(ref sel) = selected {
+                        let cmd_text = sel.shell_command.clone();
+                        drawer = drawer
                             .child(
                                 div()
-                                    .text_size(px(ui::fs_body()))
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .rounded(px(ui::R_SM))
+                                    .bg(crate::theme::card_bg())
+                                    .border_1()
+                                    .border_color(crate::theme::divider())
+                                    .text_size(px(ui::fs_small()))
+                                    .font_family(ui::mono_family())
                                     .text_color(c(th.text))
-                                    .whitespace_nowrap()
                                     .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(row.label),
+                                    .child(cmd_text.clone()),
                             )
                             .child(
                                 div()
                                     .text_size(px(ui::fs_caption()))
-                                    .font_family(ui::mono_family())
                                     .text_color(c(th.overlay1))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(row.cmd),
-                            ),
-                    )
-                    .child(status_tag)
-                    .child(
-                        div()
-                            .id(("ag-pin", mi))
-                            .h(px(24.))
-                            .px(px(8.))
-                            .rounded(px(ui::R_MD))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .bg(if is_pinned {
-                                crate::theme::selected_bg()
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .border_1()
-                            .border_color(if is_pinned {
-                                crate::theme::active_border()
-                            } else {
-                                crate::theme::divider()
-                            })
-                            .text_size(px(ui::fs_caption()))
-                            .text_color(if is_pinned {
-                                c(th.accent)
-                            } else {
-                                c(th.subtext)
-                            })
-                            .when(is_pinned, |d| d.font_weight(gpui::FontWeight::MEDIUM))
-                            .hover(move |s| {
-                                s.bg(if is_pinned {
-                                    crate::theme::selected_bg()
-                                } else {
-                                    crate::theme::hover_bg()
-                                })
-                                .text_color(if is_pinned {
-                                    c(cur().accent)
-                                } else {
-                                    c(cur().text)
-                                })
-                            })
-                            .tooltip(ui::tip(if is_pinned {
-                                t("ag.cli_unpin_tip")
-                            } else {
-                                t("ag.cli_pin_tip")
-                            }))
-                            .child(icon(
-                                if is_pinned {
-                                    IconName::StarFill
-                                } else {
-                                    IconName::Star
-                                },
-                                12.,
-                                if is_pinned {
-                                    c(th.accent)
-                                } else {
-                                    c(th.overlay1)
-                                },
-                            ))
-                            .child(if is_pinned {
-                                t("ag.cli_pinned")
-                            } else {
-                                t("ag.cli_pin")
-                            })
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                let id_c = id_pin.clone();
-                                let _ = config::update(|s| {
-                                    if let Some(pos) = s
-                                        .agents
-                                        .pinned_clis
-                                        .iter()
-                                        .position(|x| x.eq_ignore_ascii_case(&id_c))
-                                    {
-                                        s.agents.pinned_clis.remove(pos);
-                                    } else {
-                                        s.agents.pinned_clis.push(id_c.clone());
-                                    }
-                                });
-                                cx.notify();
-                            })),
-                    )
-                    .when(row.has_detect, |d| {
-                        d.child(
+                                    .child(t("ag.install_terminal_hint")),
+                            );
+
+                        let id_run = id.clone();
+                        let lbl_run = label_for_install.clone();
+                        let cmd_run = cmd_text.clone();
+                        let cmd_copy = cmd_text;
+                        let docs_url = spec.docs_url;
+                        drawer = drawer.child(
                             div()
-                                .id(("ag-det-wrap", mi))
-                                .tooltip(ui::tip(t("ag.detect_toggle_tip")))
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.))
                                 .child(
-                                    gpui_component::switch::Switch::new(("ag-det", mi))
-                                        .checked(enabled)
-                                        .on_click(cx.listener(move |_, checked: &bool, _, cx| {
-                                            let on = *checked;
-                                            let id_c = id_toggle.clone();
-                                            let _ = config::update(|s| {
-                                                s.agents.detect.insert(id_c.clone(), on);
-                                                match id_c.as_str() {
-                                                    "claude" => s.agents.detect_claude = on,
-                                                    "codex" => s.agents.detect_codex = on,
-                                                    "grok" => s.agents.detect_grok = on,
-                                                    _ => {}
-                                                }
-                                            });
-                                            cx.notify();
-                                        })),
+                                    ui::button_sm(
+                                        ("ag-inst-run", mi),
+                                        t("ag.install_in_terminal"),
+                                        1,
+                                    )
+                                    .gap_1()
+                                    .child(icon(IconName::Terminal, ui::IC_XS, c(th.base)))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(SettingsEvent::InstallAgentCli {
+                                            id: id_run.clone(),
+                                            label: lbl_run.clone(),
+                                            command: cmd_run.clone(),
+                                        });
+                                    })),
+                                )
+                                .child(
+                                    ui::button_sm(
+                                        ("ag-inst-copy", mi),
+                                        t("ag.install_copy_cmd"),
+                                        0,
+                                    )
+                                    .gap_1()
+                                    .child(icon(IconName::Copy, ui::IC_XS, c(th.subtext)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            cmd_copy.clone(),
+                                        ));
+                                        this.notice = Some(t("ag.install_copied_cmd").to_string());
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    ui::button_sm(("ag-inst-doc", mi), t("ag.install_docs"), 0)
+                                        .gap_1()
+                                        .child(icon(
+                                            IconName::ExternalLink,
+                                            ui::IC_XS,
+                                            c(th.subtext),
+                                        ))
+                                        .on_click(move |_, _, cx| cx.open_url(docs_url)),
                                 ),
-                        )
-                    }),
-            );
+                        );
+                    } else {
+                        let docs_url = spec.docs_url;
+                        drawer = drawer
+                            .child(
+                                div()
+                                    .text_size(px(ui::fs_small()))
+                                    .text_color(c(th.subtext))
+                                    .child(tf("ag.install_no_os_method", &[("os", &os_label)])),
+                            )
+                            .child(
+                                div().flex().items_center().gap(px(6.)).child(
+                                    ui::button_sm(("ag-inst-doc", mi), t("ag.install_docs"), 0)
+                                        .gap_1()
+                                        .child(icon(
+                                            IconName::ExternalLink,
+                                            ui::IC_XS,
+                                            c(th.subtext),
+                                        ))
+                                        .on_click(move |_, _, cx| cx.open_url(docs_url)),
+                                ),
+                            );
+                    }
+
+                    item = item.child(drawer);
+                }
+            }
+
+            detect_box = detect_box.child(item);
         }
         div()
             .flex()
@@ -4384,6 +4687,7 @@ impl SettingsView {
                     .child(icon(IconName::RefreshCw, ui::IC_XS, c(th.overlay1)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let found = ssh_term_proto::agent::refresh_installed_agent_clis();
+                        this.refresh_agent_install_env();
                         this.notice = Some(tf(
                             "ag.rescan_done",
                             &[("n", &found.len().to_string())],
@@ -9425,7 +9729,7 @@ impl Render for SettingsView {
                     Cat::Audit => "audit log history export 审计 日志",
                     Cat::Suggest => "suggest autocomplete completion 补全 建议",
                     Cat::ContextMenu => "context menu right click 右键菜单",
-                    Cat::Agents => "agents claude codex cli 代理 智能体",
+                    Cat::Agents => "agents claude codex cli install 代理 智能体 安装",
                     Cat::About => "about version license update 关于 版本 更新",
                     _ => "",
                 }
