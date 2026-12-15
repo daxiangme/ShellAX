@@ -5286,8 +5286,12 @@ impl Root {
         }
 
         if targets.is_empty() {
+            self.agent_hub.menu = None;
+            self.agent_hub.agent_menu = false;
             if single_request && skipped_live {
                 self.toast_kind(ToastKind::Info, t("ag.del_running_disabled"), cx);
+            } else {
+                cx.notify();
             }
             return;
         }
@@ -10878,7 +10882,14 @@ fn render_running_row_el(
             }
         }
 
-        let menu = ui::popover().w(px(230.)).p(px(ui::SP_1)).child(list);
+        let menu = ui::popover()
+            .id("ag-af-menu")
+            .occlude()
+            .w(px(230.))
+            .p(px(ui::SP_1))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(list);
 
         div()
             .id("ag-af-backdrop")
@@ -10894,11 +10905,21 @@ fn render_running_row_el(
                     cx.notify();
                 }),
             )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.agent_hub.agent_menu = false;
+                    cx.notify();
+                }),
+            )
             .child(
-                gpui::anchored()
-                    .snap_to_window_with_margin(px(ui::EDGE_MARGIN))
-                    .position(pos)
-                    .child(crate::chrome::pop_in("ag-af-pop", menu)),
+                gpui::deferred(
+                    gpui::anchored()
+                        .snap_to_window_with_margin(px(ui::EDGE_MARGIN))
+                        .position(pos)
+                        .child(crate::chrome::pop_in("ag-af-pop", menu)),
+                )
+                .with_priority(4),
             )
             .into_any_element()
     }
@@ -10910,7 +10931,15 @@ fn render_running_row_el(
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_remote = self.active_context.is_remote();
-        let mut menu = ui::popover().w(px(230.)).p(px(ui::SP_1)).flex().flex_col();
+        let mut menu = ui::popover()
+            .id("ag-ctx-menu")
+            .occlude()
+            .w(px(230.))
+            .p(px(ui::SP_1))
+            .flex()
+            .flex_col()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation());
         match target {
             AgentMenuTarget::History(meta) => {
                 let is_archived = !is_remote && self.is_meta_archived(&meta);
@@ -11084,6 +11113,7 @@ fn render_running_row_el(
                                 true,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.agent_hub.menu = None;
                                 this.open_delete_sessions_dialog(
                                     vec![archive_key(&m9.agent, &m9.id)],
                                     cx,
@@ -11351,9 +11381,13 @@ fn render_running_row_el(
                 }),
             )
             .child(
-                gpui::anchored().snap_to_window_with_margin(px(ui::EDGE_MARGIN))
-                    .position(pos)
-                    .child(crate::chrome::pop_in("ag-ctx-pop", menu)),
+                gpui::deferred(
+                    gpui::anchored()
+                        .snap_to_window_with_margin(px(ui::EDGE_MARGIN))
+                        .position(pos)
+                        .child(crate::chrome::pop_in("ag-ctx-pop", menu)),
+                )
+                .with_priority(4),
             )
             .into_any_element()
     }
