@@ -128,6 +128,57 @@ pub fn strip_comments(sql: &str) -> String {
     out
 }
 
+/// Byte offset of the first non-whitespace, non-comment character inside `stmt`.
+/// Returns `stmt.len()` if the statement only contains whitespace or comments.
+pub fn first_code_offset(stmt: &str) -> usize {
+    let b = stmt.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'-' && b.get(i + 1) == Some(&b'-') {
+            i = skip_line(b, i);
+        } else if b[i] == b'#' {
+            i = skip_line(b, i);
+        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            i = skip_block(b, i);
+        } else {
+            let ch = stmt[i..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                i += ch.len_utf8();
+            } else {
+                return i;
+            }
+        }
+    }
+    b.len()
+}
+
+fn clamp_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// 1-based `(start_line, end_line)` for byte range `start..end` inside `text`.
+pub fn line_span(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let s = clamp_boundary(text, start);
+    let e = clamp_boundary(text, end.max(s));
+    let start_line = text[..s].bytes().filter(|&b| b == b'\n').count() + 1;
+    let trimmed_end = s + text[s..e].trim_end().len();
+    let end_line = text[..trimmed_end].bytes().filter(|&b| b == b'\n').count() + 1;
+    (start_line, end_line.max(start_line))
+}
+
+/// Byte range of the first line inside `start..end` in `text`.
+pub fn first_line_range(text: &str, start: usize, end: usize) -> std::ops::Range<usize> {
+    let s = clamp_boundary(text, start);
+    let e = clamp_boundary(text, end.max(s));
+    let line_end = text[s..e].find('\n').map(|p| s + p).unwrap_or(e);
+    let line_end = s + text[s..line_end].trim_end().len();
+    s..line_end.max(s)
+}
+
 /// The statement containing byte offset `cursor` (or the nearest one before it).
 pub fn at_cursor(sql: &str, cursor: usize) -> Option<Stmt> {
     let v = split(sql);
@@ -289,5 +340,19 @@ mod tests {
                 && !returns_rows("insert into t values(1)")
                 && returns_rows("insert into t values(1) returning id")
         );
+    }
+
+    #[test]
+    fn code_offset_and_line_span_skip_leading_comments() {
+        let sql = "SELECT 1;\n\n-- 流程知会通知\n/* block */\nMERGE INTO t\nUSING DUAL\nON (1=1);";
+        let stmts = split(sql);
+        assert_eq!(stmts.len(), 2);
+
+        let st = &stmts[1];
+        let code_start = st.start + first_code_offset(&st.text);
+        assert!(sql[code_start..].starts_with("MERGE INTO t"));
+        assert_eq!(line_span(sql, code_start, st.end), (5, 7));
+        let fl = first_line_range(sql, code_start, st.end);
+        assert_eq!(&sql[fl], "MERGE INTO t");
     }
 }

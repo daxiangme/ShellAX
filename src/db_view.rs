@@ -12,8 +12,10 @@ use gpui::{
 };
 use gpui_component::date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateTime};
 use gpui_component::time_field::{TimeField, TimeFieldEvent, TimeFieldState, TimePrecision};
+use gpui_component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_component::input::{
     Editor, EditorState, Enter, Escape, IndentInline, InputEvent, InputState, MoveDown, MoveUp,
+    RopeExt,
 };
 use gpui_component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState};
 use ssh_term_proto::db::{
@@ -414,7 +416,11 @@ enum Ask {
     /// Structure change statements.
     Alter(Vec<String>),
     /// User SQL with a dangerous / production write; `stmt` is the one shown.
-    Run { sql: String, stmt: String },
+    Run {
+        sql: String,
+        stmt: String,
+        base_offset: usize,
+    },
     /// Staged grid changes.
     Commit(Vec<String>),
     /// Rows from a file.
@@ -435,6 +441,72 @@ enum Ask {
         has_cond: bool,
         after: DeleteExitNext,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResultLoc {
+    /// 1-based statement index within the executed batch.
+    stmt_no: usize,
+    /// Total statements in the executed batch.
+    stmt_total: usize,
+    /// Byte range of the statement's SQL body (skipping leading comments) in the editor snapshot.
+    byte_range: std::ops::Range<usize>,
+    /// Byte range of the first SQL code line (used for editor error underline / diagnostic).
+    diag_range: std::ops::Range<usize>,
+    /// 1-based `(start_line, end_line)` in the editor snapshot.
+    line_range: (usize, usize),
+}
+
+fn build_exec_plan(editor_text: &str, sql: &str, base_offset: usize) -> Vec<(String, ResultLoc)> {
+    let stmts = split::split(sql);
+    let total = stmts.len();
+    let matches_editor =
+        editor_text.get(base_offset..base_offset.saturating_add(sql.len())) == Some(sql);
+    stmts
+        .into_iter()
+        .enumerate()
+        .map(|(i, st)| {
+            let code_rel = split::first_code_offset(&st.text);
+            let (src, rel_base) = if matches_editor {
+                (editor_text, base_offset)
+            } else {
+                (sql, 0)
+            };
+            let code_start = (rel_base + st.start + code_rel).min(src.len());
+            let code_end = (rel_base + st.end).clamp(code_start, src.len());
+            let line_range = split::line_span(src, code_start, code_end);
+            let diag_range = split::first_line_range(src, code_start, code_end);
+            let loc = ResultLoc {
+                stmt_no: i + 1,
+                stmt_total: total,
+                byte_range: code_start..code_end,
+                diag_range,
+                line_range,
+            };
+            (st.text, loc)
+        })
+        .collect()
+}
+
+fn align_result_locs(sets: &[ResultSet], plan: &[(String, ResultLoc)]) -> Vec<Option<ResultLoc>> {
+    if sets.len() == plan.len() && sets.iter().zip(plan).all(|(r, (s, _))| r.sql == *s) {
+        return plan.iter().map(|(_, loc)| Some(loc.clone())).collect();
+    }
+    let mut out = Vec::with_capacity(sets.len());
+    let mut pi = 0usize;
+    for (idx, rs) in sets.iter().enumerate() {
+        if pi < plan.len() && rs.sql == plan[pi].0 {
+            out.push(Some(plan[pi].1.clone()));
+            let same_next_set = sets.get(idx + 1).is_some_and(|n| n.sql == plan[pi].0);
+            let same_next_plan = plan.get(pi + 1).is_some_and(|n| n.0 == plan[pi].0);
+            if !same_next_set || same_next_plan {
+                pi += 1;
+            }
+        } else {
+            out.push(None);
+        }
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -594,7 +666,10 @@ pub struct DbView {
     hist_in: Entity<InputState>,
     save_in: Entity<InputState>,
     results: Vec<ResultSet>,
+    result_locs: Vec<Option<ResultLoc>>,
     result_ix: usize,
+    locs_stale: bool,
+    edit_seq: u64,
     pop: Option<Pop>,
     /// Popover just closed by a click outside: a click on its own button then must not reopen it.
     pop_closed: Option<(Pop, Instant)>,
@@ -711,7 +786,13 @@ impl DbView {
             &editor,
             window,
             |this: &mut Self, _, ev: &InputEvent, w, cx| match ev {
-                InputEvent::Change => this.on_comp_change(CompTarget::Sql, false, w, cx),
+                InputEvent::Change => {
+                    this.edit_seq = this.edit_seq.wrapping_add(1);
+                    if !this.result_locs.is_empty() {
+                        this.locs_stale = true;
+                    }
+                    this.on_comp_change(CompTarget::Sql, false, w, cx);
+                }
                 InputEvent::Blur => {
                     if this
                         .comp_menu
@@ -887,7 +968,10 @@ impl DbView {
             hist_in,
             save_in,
             results: vec![],
+            result_locs: vec![],
             result_ix: 0,
+            locs_stale: false,
+            edit_seq: 0,
             pop: None,
             pop_closed: None,
             pending_sql: None,
@@ -1568,35 +1652,35 @@ impl DbView {
     }
 
     // ---- query mode
-    /// The SQL to run: the selection, else the statement under the cursor (`all` = whole text).
-    fn pick_sql(&self, all: bool, cx: &App) -> String {
+    /// The SQL to run and its byte offset in the editor: the selection, else the statement under the cursor (`all` = whole text).
+    fn pick_sql(&self, all: bool, cx: &App) -> (String, usize) {
         let ed = self.editor.read(cx);
         let text = ed.value().to_string();
         let sel = ed.selected_range();
         if !all && sel.start < sel.end {
             if let Some(s) = text.get(sel.clone()) {
-                return s.to_string();
+                return (s.to_string(), sel.start);
             }
         }
         if all {
-            return text;
+            return (text, 0);
         }
         split::at_cursor(&text, ed.cursor())
-            .map(|s| s.text)
-            .unwrap_or(text)
+            .map(|s| (s.text, s.start))
+            .unwrap_or((text, 0))
     }
 
     pub fn run_sql(&mut self, all: bool, cx: &mut Context<Self>) {
         self.close_comp(cx);
-        let sql = self.pick_sql(all, cx);
+        let (sql, base_offset) = self.pick_sql(all, cx);
         if sql.trim().is_empty() {
             return;
         }
-        self.run_text(sql, cx);
+        self.run_text(sql, base_offset, cx);
     }
 
     /// 运行给定文本（可含多条语句），按只读 / 生产 / 危险语句规则确认。
-    fn run_text(&mut self, sql: String, cx: &mut Context<Self>) {
+    fn run_text(&mut self, sql: String, base_offset: usize, cx: &mut Context<Self>) {
         let stmts = split::split(&sql);
         let danger = stmts
             .iter()
@@ -1610,11 +1694,15 @@ impl DbView {
             _ => None,
         };
         if let (Some(stmt), false) = (ask, self.read_only) {
-            self.ask = Some(Ask::Run { sql, stmt });
+            self.ask = Some(Ask::Run {
+                sql,
+                stmt,
+                base_offset,
+            });
             cx.notify();
             return;
         }
-        self.execute(sql, cx);
+        self.execute(sql, base_offset, cx);
     }
 
     /// 每条语句首行左侧的「运行」图标：点击只运行这一条。
@@ -1640,6 +1728,7 @@ impl DbView {
                 continue;
             }
             let sql = st.text.clone();
+            let base_offset = st.start;
             out.push(
                 div()
                     .id(SharedString::from(format!("dbv-run-{n}")))
@@ -1656,7 +1745,7 @@ impl DbView {
                     .tooltip(ui::tip(t("db.run_stmt")))
                     .on_click(cx.listener(move |v, _, _w, cx| {
                         cx.stop_propagation();
-                        v.run_text(sql.clone(), cx);
+                        v.run_text(sql.clone(), base_offset, cx);
                     }))
                     .child(icon(IconName::Play, 10., c(th.accent)))
                     .into_any_element(),
@@ -1665,7 +1754,67 @@ impl DbView {
         out
     }
 
-    fn execute(&mut self, sql: String, cx: &mut Context<Self>) {
+    fn clear_editor_diagnostics(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |ed, cx| {
+            if let Some(set) = ed.diagnostics_mut() {
+                if !set.is_empty() {
+                    set.clear();
+                    cx.notify();
+                }
+            }
+        });
+    }
+
+    fn apply_error_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if self.locs_stale {
+            return;
+        }
+        let items: Vec<(std::ops::Range<usize>, String)> = self
+            .results
+            .iter()
+            .zip(self.result_locs.iter())
+            .filter_map(|(rs, loc)| {
+                let msg = rs.error.as_ref()?.clone();
+                let loc = loc.as_ref()?;
+                Some((loc.diag_range.clone(), msg))
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        self.editor.update(cx, |ed, cx| {
+            let rope = ed.text().clone();
+            if let Some(set) = ed.diagnostics_mut() {
+                set.reset(&rope);
+                for (range, msg) in items {
+                    let s = rope.offset_to_position(range.start.min(rope.len()));
+                    let e = rope.offset_to_position(range.end.min(rope.len()));
+                    set.push(
+                        Diagnostic::new(s..e, msg).with_severity(DiagnosticSeverity::Error),
+                    );
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    fn locate_result_sql(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.locs_stale {
+            return;
+        }
+        let Some(loc) = self.result_locs.get(ix).and_then(|x| x.as_ref()) else {
+            return;
+        };
+        let offset = loc.byte_range.start;
+        self.editor.update(cx, |ed, cx| {
+            let clamped = offset.min(ed.text().len());
+            let pos = ed.text().offset_to_position(clamped);
+            ed.set_cursor_position(pos, window, cx);
+            cx.notify();
+        });
+    }
+
+    fn execute(&mut self, sql: String, base_offset: usize, cx: &mut Context<Self>) {
         let Some(live) = self.live.clone() else {
             self.error = Some(
                 self.conn_err
@@ -1678,6 +1827,10 @@ impl DbView {
         self.ask = None;
         self.gen += 1;
         let gen = self.gen;
+        let edit_seq = self.edit_seq;
+        let editor_snapshot = self.editor.read(cx).value().to_string();
+        let plan = build_exec_plan(&editor_snapshot, &sql, base_offset);
+        self.clear_editor_diagnostics(cx);
         self.busy = true;
         self.error = None;
         self.status = t("db.running").into();
@@ -1746,7 +1899,10 @@ impl DbView {
                         {
                             v.animate_editor_h(0.5, cx);
                         }
+                        v.result_locs = align_result_locs(&sets, &plan);
+                        v.locs_stale = v.edit_seq != edit_seq;
                         v.results = sets;
+                        v.apply_error_diagnostics(cx);
                         v.show_result(cx);
                     }
                     Err(e) => {
@@ -5166,8 +5322,17 @@ impl DbView {
             .overflow_x_scroll();
         for (i, rs) in self.results.iter().enumerate() {
             let active = i == self.result_ix;
+            let loc = (!self.locs_stale)
+                .then(|| self.result_locs.get(i).and_then(|x| x.as_ref()))
+                .flatten();
             let label = match (&rs.error, rs.returns_rows) {
-                (Some(_), _) => tf("db.result_err", &[("n", &(i + 1))]),
+                (Some(_), _) => match loc {
+                    Some(l) => tf(
+                        "db.result_err_line",
+                        &[("n", &(i + 1)), ("line", &l.line_range.0)],
+                    ),
+                    None => tf("db.result_err", &[("n", &(i + 1))]),
+                },
                 (None, true) => tf(
                     "db.result_rows",
                     &[("n", &(i + 1)), ("rows", &rs.rows.len())],
@@ -5177,6 +5342,16 @@ impl DbView {
                     &[("n", &(i + 1)), ("rows", &rs.affected)],
                 ),
             };
+            let err_tip = rs.error.is_some().then(|| {
+                let code = &rs.sql[split::first_code_offset(&rs.sql)..];
+                let preview = one_line(if code.is_empty() { &rs.sql } else { code });
+                match (loc, preview.is_empty()) {
+                    (Some(l), false) => format!("L{} · {preview}", l.line_range.0),
+                    (Some(l), true) => format!("L{}", l.line_range.0),
+                    (None, false) => preview,
+                    (None, true) => rs.error.clone().unwrap_or_default(),
+                }
+            });
             row = row.child(
                 div()
                     .id(("dbv-rt", i))
@@ -5201,6 +5376,7 @@ impl DbView {
                         c(th.overlay1)
                     })
                     .hover(|d| d.bg(crate::theme::hover_bg()))
+                    .when_some(err_tip, |d, tip| d.tooltip(ui::tip(tip)))
                     .on_click(cx.listener(move |v, _, _w, cx| {
                         v.result_ix = i;
                         v.show_result(cx);
@@ -5250,8 +5426,11 @@ impl DbView {
                 .hover(|d| d.bg(crate::theme::hover_bg()))
                 .on_click(cx.listener(|v, _, _w, cx| {
                     v.results.clear();
+                    v.result_locs.clear();
+                    v.locs_stale = false;
                     v.result_ix = 0;
                     v.error = None;
+                    v.clear_editor_diagnostics(cx);
                     v.show_result(cx);
                     if !v.editor_h_manual {
                         v.animate_editor_h(EDITOR_RATIO, cx);
@@ -5264,7 +5443,7 @@ impl DbView {
         Some(row)
     }
 
-    fn result_body(&self) -> gpui::AnyElement {
+    fn result_body(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let th = cur();
         let msg = |s: String, err: bool| {
             div()
@@ -5279,7 +5458,157 @@ impl DbView {
             return msg(e.clone(), true);
         }
         match self.results.get(self.result_ix) {
-            Some(rs) if rs.error.is_some() => msg(rs.error.clone().unwrap_or_default(), true),
+            Some(rs) if rs.error.is_some() => {
+                let err_text = rs.error.clone().unwrap_or_default();
+                let ix = self.result_ix;
+                let loc = (!self.locs_stale)
+                    .then(|| self.result_locs.get(ix).and_then(|x| x.as_ref()))
+                    .flatten()
+                    .cloned();
+                let sql_text = rs.sql.clone();
+                let has_sql = !sql_text.trim().is_empty();
+                let stmt_no = loc.as_ref().map(|l| l.stmt_no).unwrap_or(ix + 1);
+                let where_label = if has_sql || loc.is_some() {
+                    Some(match loc.as_ref() {
+                        Some(l) if l.line_range.0 == l.line_range.1 => tf(
+                            "db.err_stmt_at_line",
+                            &[("n", &stmt_no), ("line", &l.line_range.0)],
+                        ),
+                        Some(l) => tf(
+                            "db.err_stmt_at_lines",
+                            &[
+                                ("n", &stmt_no),
+                                ("start", &l.line_range.0),
+                                ("end", &l.line_range.1),
+                            ],
+                        ),
+                        None => tf("db.err_stmt_only", &[("n", &stmt_no)]),
+                    })
+                } else {
+                    None
+                };
+                let sql_for_copy = sql_text.clone();
+                div()
+                    .id("dbv-err-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(where_label.is_some() || has_sql || loc.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(icon(IconName::CircleAlert, ui::IC_SM, c(th.error)))
+                                .when_some(where_label, |d, lbl| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(ui::fs_small()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(th.text))
+                                            .child(lbl),
+                                    )
+                                })
+                                .child(div().flex_1())
+                                .when_some(loc, |d, _| {
+                                    d.child(
+                                        div()
+                                            .id("dbv-err-locate")
+                                            .h(px(22.))
+                                            .px_2()
+                                            .rounded(px(ui::R_MD))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .cursor_pointer()
+                                            .text_size(px(ui::fs_small()))
+                                            .text_color(c(th.accent))
+                                            .bg(c(th.accent).opacity(0.12))
+                                            .hover(|d| d.bg(c(th.accent).opacity(0.20)))
+                                            .on_click(cx.listener(move |v, _, window, cx| {
+                                                v.locate_result_sql(ix, window, cx);
+                                            }))
+                                            .child(icon(
+                                                IconName::ChevronUp,
+                                                ui::IC_XS,
+                                                c(th.accent),
+                                            ))
+                                            .child(t("db.locate_sql")),
+                                    )
+                                })
+                                .when(has_sql, |d| {
+                                    d.child(
+                                        div()
+                                            .id("dbv-err-copy-sql")
+                                            .h(px(22.))
+                                            .px_2()
+                                            .rounded(px(ui::R_MD))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .cursor_pointer()
+                                            .text_size(px(ui::fs_small()))
+                                            .text_color(c(th.overlay1))
+                                            .hover(|d| d.bg(crate::theme::hover_bg()))
+                                            .on_click(cx.listener(move |v, _, _w, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        sql_for_copy.clone(),
+                                                    ),
+                                                );
+                                                v.flash_status(t("db.copied").into(), cx);
+                                            }))
+                                            .child(icon(IconName::Copy, ui::IC_XS, c(th.overlay1)))
+                                            .child(t("db.copy_sql")),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(ui::fs_small()))
+                            .text_color(c(th.error))
+                            .whitespace_normal()
+                            .child(err_text),
+                    )
+                    .when(has_sql, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(ui::fs_small()))
+                                        .text_color(c(th.overlay1))
+                                        .child(t("db.err_sql_label")),
+                                )
+                                .child(
+                                    div()
+                                        .id("dbv-err-sql")
+                                        .w_full()
+                                        .max_h(px(220.))
+                                        .overflow_y_scroll()
+                                        .p_2()
+                                        .rounded(px(ui::R_MD))
+                                        .bg(crate::theme::sub_bg())
+                                        .border_1()
+                                        .border_color(crate::theme::divider())
+                                        .font_family(ui::mono_family())
+                                        .text_size(px(ui::fs_mono()))
+                                        .text_color(c(th.text))
+                                        .whitespace_normal()
+                                        .child(sql_text),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
             Some(rs) if !rs.returns_rows => msg(
                 tf(
                     "db.affected_ms",
@@ -5471,7 +5800,9 @@ impl DbView {
                             .into_any_element(),
                         ui::button("dbv-cf-yes", ok_label, 2)
                             .on_click(cx.listener(|v, _, w, cx| match v.ask.take() {
-                                Some(Ask::Run { sql, .. }) => v.execute(sql, cx),
+                                Some(Ask::Run {
+                                    sql, base_offset, ..
+                                }) => v.execute(sql, base_offset, cx),
                                 Some(Ask::Commit(stmts)) | Some(Ask::Import { stmts, .. }) => {
                                     v.apply(stmts, cx)
                                 }
@@ -5641,6 +5972,10 @@ impl Render for DbView {
         }
         if let Some(s) = self.pending_sql.take() {
             self.close_comp(cx);
+            self.edit_seq = self.edit_seq.wrapping_add(1);
+            if !self.result_locs.is_empty() {
+                self.locs_stale = true;
+            }
             self.comp_lens[CompTarget::Sql as usize] = s.len();
             self.editor.update(cx, |e, cx| {
                 e.set_value(s, window, cx);
@@ -5831,7 +6166,7 @@ impl Render for DbView {
                         .flex()
                         .flex_col()
                         .children(self.result_tabs(cx))
-                        .child(self.result_body()),
+                        .child(self.result_body(cx)),
                 );
             root = root.child(body);
         }
@@ -5989,5 +6324,46 @@ mod split_tests {
         assert_eq!(step_match_index(0, 3, 1), 1);
         assert_eq!(step_match_index(2, 3, 1), 0);
         assert_eq!(step_match_index(0, 3, -1), 2);
+    }
+
+    #[test]
+    fn exec_plan_and_alignment_track_lines_and_skip_leading_comments() {
+        let editor = "SELECT 1;\nSELECT 2;\n\n-- 流程知会通知\nMERGE INTO t\nUSING DUAL\nON (1=1);\nSELECT 4;";
+        // Run whole script
+        let plan = build_exec_plan(editor, editor, 0);
+        assert_eq!(plan.len(), 4);
+        assert_eq!(plan[2].1.stmt_no, 3);
+        assert_eq!(plan[2].1.stmt_total, 4);
+        assert_eq!(plan[2].1.line_range, (5, 7));
+        assert_eq!(&editor[plan[2].1.diag_range.clone()], "MERGE INTO t");
+
+        // Stop on 3rd statement with error
+        let sets = vec![
+            ResultSet {
+                sql: plan[0].0.clone(),
+                ..Default::default()
+            },
+            ResultSet {
+                sql: plan[1].0.clone(),
+                ..Default::default()
+            },
+            ResultSet {
+                sql: plan[2].0.clone(),
+                error: Some("DM error -6169".into()),
+                ..Default::default()
+            },
+        ];
+        let locs = align_result_locs(&sets, &plan);
+        assert_eq!(locs.len(), 3);
+        assert_eq!(locs[2].as_ref().unwrap().line_range, (5, 7));
+
+        // Selection offset run (only statement 3 & 4)
+        let sel_start = editor.find("-- 流程知会通知").unwrap();
+        let sel_sql = &editor[sel_start..];
+        let sel_plan = build_exec_plan(editor, sel_sql, sel_start);
+        assert_eq!(sel_plan.len(), 2);
+        assert_eq!(sel_plan[0].1.stmt_no, 1);
+        assert_eq!(sel_plan[0].1.line_range, (5, 7));
+        assert_eq!(sel_plan[1].1.line_range, (8, 8));
     }
 }
