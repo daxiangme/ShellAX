@@ -6,6 +6,20 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.6.7
+
+### 新增与优化
+
+- **Windows 资源管理器地址栏、右键菜单与命令行按路径启动**：支持在 Windows 资源管理器地址栏直接输入 `shellax` 回车，或在终端使用 `shellax .` / `shellax <目录>` / `--cwd <目录>`（以及右键文件夹「Open in ShellAX」）直接进入对应路径打开本地终端；已运行实例时通过本地 `/v1/open` 自动复用主窗口新建对应目录标签页并置顶激活，冷启动时直接在该目录打开终端；自动区分快捷方式与系统目录启动，并修正资源管理器盘符根目录 `"C:\"` 传参转义问题。
+- **「设置 → 通用」新增 Windows 系统集成管理**：提供「注册 `shellax` 命令与资源管理器地址栏（`App Paths` + 用户 `PATH`）」及「添加到资源管理器右键菜单（Open in ShellAX）」两个独立开关（无需管理员权限，安装版与便携版通用），实时探测注册表与路径一致性并支持一键更新旧路径；NSIS 安装器采用无长度截断方式维护用户 `PATH`，并在静默自动更新时尊重用户手动关闭的偏好。
+- **Agent 侧栏运行态视觉与耗时展示增强**：为运行中的 Agent 会话行新增旋转状态胶囊与实时运行耗时展示，强化运行态行背景与文本层级区分；项目分组在折叠或展开截断隐藏了运行中会话时均展示运行中旋转指示图标。
+
+### English
+
+- **Windows Explorer address bar, context menu & CLI directory launch**: Type `shellax` directly in Windows File Explorer's address bar, right-click any folder/background to **Open in ShellAX**, or run `shellax .` / `shellax <dir>` / `--cwd <dir>` from any terminal to open ShellAX directly in that folder. When an instance is already running, local `/v1/open` forwards the directory to the existing window (activating it and opening a new local tab in that folder); on cold start it launches straight into the target directory, while ignoring shortcut/system-directory launches and fixing Windows `"%V"` drive-root quoting (`C:\`).
+- **Windows System Integration settings & upgrade preference preservation**: Added two independent per-user (no-admin) toggles under **Settings → General** on Windows—**Register `shellax` command & Explorer address bar** (`App Paths` + user `PATH`) and **Add “Open in ShellAX” to Explorer context menu**—supporting both installed and portable builds with stale-path detection and one-click path refresh. The NSIS installer updates user `PATH` safely without string-length truncation and respects opt-out flags during silent auto-updates.
+- **Agent sidebar working status pill & hidden-running indicator**: Replaced the subtle working dots on active Agent rows with an accented spinner pill showing elapsed working time, refined row emphasis for active vs. idle sessions, and extended the project header spinner indicator to appear both when collapsed and when running sessions are hidden past the row truncation limit.
+
 ## 1.6.6
 
 ### 新增与优化
