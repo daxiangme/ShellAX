@@ -14,6 +14,9 @@ SetCompressorDictSize 64
   !define EDITION "full"
 !endif
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ShellAX"
+!define APP_PATHS_KEY "Software\Microsoft\Windows\CurrentVersion\App Paths\shellax.exe"
+!define CTX_BG_KEY "Software\Classes\Directory\Background\shell\ShellAX"
+!define CTX_DIR_KEY "Software\Classes\Directory\shell\ShellAX"
 
 Name "${APP} ${VER}"
 OutFile "${OUT}"
@@ -24,6 +27,7 @@ InstallDirRegKey HKCU "Software\${APP}" "InstallDir"
 !define MUI_ICON "shellax.ico"
 !define MUI_UNICON "shellax.ico"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\shellax.exe"
+!define MUI_FINISHPAGE_RUN_PARAMETERS "--from-shortcut"
 !define MUI_COMPONENTSPAGE_SMALLDESC
 
 !insertmacro MUI_PAGE_WELCOME
@@ -146,9 +150,9 @@ Section "ShellAX 核心程序 (Core)" SecCore
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateDirectory "$SMPROGRAMS\${APP}"
-  CreateShortcut "$SMPROGRAMS\${APP}\${APP}.lnk" "$INSTDIR\shellax.exe" "" "$INSTDIR\shellax.exe" 0
+  CreateShortcut "$SMPROGRAMS\${APP}\${APP}.lnk" "$INSTDIR\shellax.exe" "--from-shortcut" "$INSTDIR\shellax.exe" 0
   CreateShortcut "$SMPROGRAMS\${APP}\Uninstall ${APP}.lnk" "$INSTDIR\Uninstall.exe"
-  CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\shellax.exe" "" "$INSTDIR\shellax.exe" 0
+  CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\shellax.exe" "--from-shortcut" "$INSTDIR\shellax.exe" 0
 
   WriteRegStr HKCU "Software\${APP}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\${APP}" "Edition" "${EDITION}"
@@ -160,6 +164,35 @@ Section "ShellAX 核心程序 (Core)" SecCore
   WriteRegStr HKCU "${UNKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "${UNKEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNKEY}" "NoRepair" 1
+
+  ; Per-user App Paths & Explorer context menu (works without admin; respect Settings opt-out on upgrades)
+  StrCpy $0 0
+  ClearErrors
+  ReadRegDWORD $0 HKCU "Software\${APP}" "OptOutPath"
+  ${If} ${Errors}
+    StrCpy $0 0
+  ${EndIf}
+  ${If} $0 != 1
+    WriteRegStr HKCU "${APP_PATHS_KEY}" "" "$INSTDIR\shellax.exe"
+    WriteRegStr HKCU "${APP_PATHS_KEY}" "Path" "$INSTDIR"
+    ; Safely append $INSTDIR to HKCU\Environment\Path without NSIS string-length truncation
+    ExecWait '"$INSTDIR\shellax.exe" --register-path'
+  ${EndIf}
+
+  StrCpy $0 0
+  ClearErrors
+  ReadRegDWORD $0 HKCU "Software\${APP}" "OptOutCtxMenu"
+  ${If} ${Errors}
+    StrCpy $0 0
+  ${EndIf}
+  ${If} $0 != 1
+    WriteRegStr HKCU "${CTX_BG_KEY}" "" "Open in ShellAX"
+    WriteRegStr HKCU "${CTX_BG_KEY}" "Icon" "$INSTDIR\shellax.exe,0"
+    WriteRegStr HKCU "${CTX_BG_KEY}\command" "" '"$INSTDIR\shellax.exe" --cwd "%V"'
+    WriteRegStr HKCU "${CTX_DIR_KEY}" "" "Open in ShellAX"
+    WriteRegStr HKCU "${CTX_DIR_KEY}" "Icon" "$INSTDIR\shellax.exe,0"
+    WriteRegStr HKCU "${CTX_DIR_KEY}\command" "" '"$INSTDIR\shellax.exe" --cwd "%V"'
+  ${EndIf}
 SectionEnd
 
 Section "Windows 运维套件 (WinRM / RDP)" SecWinOps
@@ -235,7 +268,7 @@ Section "-PostInstall"
   ClearErrors
   ${GetOptions} $0 "/RESTART" $2
   IfErrors +2 0
-    Exec '"$INSTDIR\shellax.exe"'
+    Exec '"$INSTDIR\shellax.exe" --from-shortcut'
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
@@ -247,6 +280,8 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
+  IfFileExists "$INSTDIR\shellax.exe" 0 +2
+    ExecWait '"$INSTDIR\shellax.exe" --unregister-path'
   Delete "$INSTDIR\shellax.exe"
   Delete "$INSTDIR\shellax-cli.exe"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
@@ -261,5 +296,8 @@ Section "Uninstall"
   Delete "$DESKTOP\${APP}.lnk"
   DeleteRegKey HKCU "${UNKEY}"
   DeleteRegKey HKCU "Software\${APP}"
+  DeleteRegKey HKCU "${APP_PATHS_KEY}"
+  DeleteRegKey HKCU "${CTX_BG_KEY}"
+  DeleteRegKey HKCU "${CTX_DIR_KEY}"
   ; user config (%APPDATA%\ShellAX) and data (%LOCALAPPDATA%\shellax, including user-installed extensions) are kept on purpose
 SectionEnd

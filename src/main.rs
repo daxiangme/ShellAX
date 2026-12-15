@@ -2159,6 +2159,37 @@ impl Root {
     }
     /// Open an ssh:// or sftp:// link: a configured host when one matches (keeps its auth,
     /// jump host and production flag), else an ad-hoc target. Host keys are verified as usual.
+    pub(crate) fn open_local_dir(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_context.is_remote() {
+            self.switch_context(crate::remote_ctx::TargetContext::Local, window, cx);
+        }
+        self.tool = activity::Tool::Hosts;
+        let _ = config::update(|s| s.sidebar.tool = activity::Tool::Hosts.id().into());
+        let pane = self.open_pane_with(
+            Spec::Local,
+            PaneInit {
+                cwd: Some(dir.to_string()),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+        let fh = pane.read(cx).focus.clone();
+        self.tabs.push(Tab {
+            layout: Node::Leaf(pane.clone()),
+            focused: pane,
+            name: None,
+            task: None,
+            zoomed: None,
+            context_peer: None,
+        });
+        self.active = self.tabs.len() - 1;
+        self.leave_settings();
+        self.overlay = Overlay::None;
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
     pub(crate) fn open_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let l = match ssh_term_proto::link::parse(url) {
             Ok(l) => l,
@@ -8354,6 +8385,21 @@ const AGENT_TAB_MIN_W: f32 = 112.;
 fn main() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     ssh_term_proto::platform::init_env();
+    let (links, open_dir) = match ssh_term_proto::launch::resolve_launch_action_from_env() {
+        ssh_term_proto::launch::LaunchAction::RegisterPath(dir) => {
+            if let Err(e) = ssh_term_proto::platform::register_user_path(dir.as_deref()) {
+                eprintln!("register-path: {e:#}");
+            }
+            return;
+        }
+        ssh_term_proto::launch::LaunchAction::UnregisterPath(dir) => {
+            if let Err(e) = ssh_term_proto::platform::unregister_user_path(dir.as_deref()) {
+                eprintln!("unregister-path: {e:#}");
+            }
+            return;
+        }
+        ssh_term_proto::launch::LaunchAction::Run { links, open_dir } => (links, open_dir),
+    };
     ssh_term_proto::platform::init_log_file(&data_dir());
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -8377,20 +8423,26 @@ fn main() {
         eprintln!("{e}");
     }
     config::install(settings);
-    // ssh:// / sftp:// links (and -url): hand them to a running instance if there is one
-    let links = ssh_term_proto::link::from_args(&std::env::args().collect::<Vec<_>>());
-    if !links.is_empty() {
+    // ssh:// / sftp:// links (and -url) or local directory launch: hand them to a running instance if there is one
+    if !links.is_empty() || open_dir.is_some() {
         if let Some(ep) =
             ssh_term_proto::policy_server::read_endpoint(&data_dir()).filter(|e| e.host.is_empty())
         {
-            let ok = links.iter().all(|u| {
+            let mut payloads: Vec<String> = links
+                .iter()
+                .map(|u| serde_json::json!({"url": u}).to_string())
+                .collect();
+            if let Some(ref d) = open_dir {
+                payloads.push(serde_json::json!({"dir": d}).to_string());
+            }
+            let ok = payloads.iter().all(|body| {
                 matches!(
                     ssh_term_proto::policy_server::post(
                         &ep.url,
                         "/v1/open",
                         &ep.token,
                         None,
-                        &serde_json::json!({"url": u}).to_string(),
+                        body,
                         std::time::Duration::from_secs(5)
                     ),
                     Ok((200, _, _))
@@ -8488,10 +8540,10 @@ fn main() {
         // First launch: the setup window is the only window until it closes, so the main window
         // never flashes behind it. Closing setup (finished, skipped, or the window button) continues.
         if show_setup {
-            open_setup(themes.clone(), installed.clone(), cx, rt, themes, schemes, default_target, links, load_err);
+            open_setup(themes.clone(), installed.clone(), cx, rt, themes, schemes, default_target, links, open_dir, load_err);
             return;
         }
-        open_main(cx, rt, themes, schemes, default_target, links, load_err);
+        open_main(cx, rt, themes, schemes, default_target, links, open_dir, load_err);
     });
 }
 
@@ -8502,6 +8554,7 @@ fn open_main(
     schemes: Vec<Arc<Scheme>>,
     default_target: Option<SshTarget>,
     links: Vec<String>,
+    open_dir: Option<String>,
     load_err: Option<String>,
 ) {
     let bounds = Bounds::centered(None, size(px(1440.), px(860.)), cx);
@@ -9007,18 +9060,25 @@ fn open_main(
                     })
                     .detach();
                 }
-                // links: from this launch's command line and from later launches (/v1/open)
-                let (otx, orx) = flume::unbounded::<String>();
+                // links & directories: from this launch's command line and from later launches (/v1/open)
+                let (otx, orx) = flume::unbounded::<ssh_term_proto::policy_server::OpenTarget>();
                 let _ = ssh_term_proto::policy_server::OPEN_TX.set(otx.clone());
                 for u in &links {
-                    let _ = otx.send(u.clone());
+                    let _ = otx.send(ssh_term_proto::policy_server::OpenTarget::Link(u.clone()));
                 }
                 cx.spawn_in(window, async move |this, cx| {
-                    while let Ok(u) = orx.recv_async().await {
+                    while let Ok(target) = orx.recv_async().await {
                         if this
                             .update_in(cx, |r, w, cx| {
                                 w.activate_window();
-                                r.open_link(&u, w, cx);
+                                match target {
+                                    ssh_term_proto::policy_server::OpenTarget::Link(u) => {
+                                        r.open_link(&u, w, cx);
+                                    }
+                                    ssh_term_proto::policy_server::OpenTarget::Dir(d) => {
+                                        r.open_local_dir(&d, w, cx);
+                                    }
+                                }
                             })
                             .is_err()
                         {
@@ -9274,7 +9334,34 @@ fn open_main(
                 window.on_window_should_close(cx, move |w, cx| {
                     me.update(cx, |r, cx| r.should_close(w, cx)).unwrap_or(true)
                 });
-                if !restored && config::get().general.startup != "blank" {
+                if let Some(dir) = open_dir {
+                    if restored {
+                        root.open_local_dir(&dir, window, cx);
+                    } else {
+                        root.tool = activity::Tool::Hosts;
+                        let _ = config::update(|s| s.sidebar.tool = activity::Tool::Hosts.id().into());
+                        let l = root.open_pane_with(
+                            Spec::Local,
+                            PaneInit {
+                                cwd: Some(dir),
+                                ..Default::default()
+                            },
+                            window,
+                            cx,
+                        );
+                        let fh = l.read(cx).focus.clone();
+                        root.tabs.push(Tab {
+                            layout: Node::Leaf(l.clone()),
+                            focused: l,
+                            name: None,
+                            task: None,
+                            zoomed: None,
+                            context_peer: None,
+                        });
+                        root.active = root.tabs.len() - 1;
+                        window.focus(&fh, cx);
+                    }
+                } else if !restored && config::get().general.startup != "blank" {
                     let l = root.open_pane(Spec::Local, window, cx);
                     let mut layout = Node::Leaf(l.clone());
                     if let Some(t) = root.default_target.clone() {
@@ -9347,6 +9434,7 @@ fn open_setup(
     schemes: Vec<Arc<Scheme>>,
     default_target: Option<SshTarget>,
     links: Vec<String>,
+    open_dir: Option<String>,
     load_err: Option<String>,
 ) {
     let bounds = Bounds::centered(None, size(px(760.), px(600.)), cx);
@@ -9380,10 +9468,11 @@ fn open_setup(
                     schemes,
                     default_target,
                     links,
+                    open_dir,
                     load_err,
                 ))));
                 let continue_to_main = move |completed: bool, w: &mut Window, cx: &mut App| {
-                    if let Some((rt, themes, schemes, default_target, links, load_err)) =
+                    if let Some((rt, themes, schemes, default_target, links, open_dir, load_err)) =
                         pending.borrow_mut().take()
                     {
                         // Reaching the main window at all counts as having seen setup, including the
@@ -9397,7 +9486,7 @@ fn open_setup(
                             crate::theme::set_scheme(std::sync::Arc::new(th.to_scheme()));
                             crate::sync_component_theme(&th, cx);
                         }
-                        open_main(cx, rt, themes, schemes, default_target, links, load_err);
+                        open_main(cx, rt, themes, schemes, default_target, links, open_dir, load_err);
                     }
                     w.remove_window();
                 };

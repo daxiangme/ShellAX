@@ -36,6 +36,7 @@ pub mod i18n;
 pub mod iconset;
 pub mod keygen;
 pub mod kv;
+pub mod launch;
 pub mod layout;
 pub mod link;
 pub mod local;

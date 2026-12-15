@@ -417,6 +417,7 @@ pub struct SettingsView {
     agent_install_open: Option<String>,
     agent_install_method: HashMap<String, usize>,
     agent_install_env: ssh_term_proto::agent_install::InstallEnv,
+    win_shell: ssh_term_proto::platform::WinShellIntegration,
     _subs: Vec<Subscription>,
 }
 
@@ -526,6 +527,7 @@ impl SettingsView {
             ssh_term_proto::prompt::detect_default_shell(&config::get().terminal.shell);
         let agent_install_env =
             ssh_term_proto::agent_install::InstallEnv::detect(&config::get().terminal.shell);
+        let win_shell = ssh_term_proto::platform::query_win_shell_integration();
         let saved = ssh_term_proto::proxy::parse(config::get().ssh.proxy.trim()).ok();
         let proxy_http = matches!(
             saved.as_ref().map(|p| &p.kind),
@@ -786,6 +788,7 @@ impl SettingsView {
             agent_install_open: None,
             agent_install_method: HashMap::new(),
             agent_install_env,
+            win_shell,
             _subs: subs,
         };
         if let Some(id) = me.ai_sel.clone() {
@@ -1021,6 +1024,9 @@ impl SettingsView {
         if self.cat == Cat::Agents {
             ssh_term_proto::agent::refresh_installed_agent_clis();
             self.refresh_agent_install_env();
+        }
+        if self.cat == Cat::General {
+            self.win_shell = ssh_term_proto::platform::query_win_shell_integration();
         }
         self.focus_search(window, cx);
         cx.notify();
@@ -8546,7 +8552,13 @@ impl SettingsView {
             .mt_4()
             .flex()
             .flex_col()
-            .child(self.sync_card(cx))
+            .child(self.sync_card(cx));
+        if let Some(win_card) = self.windows_shell_card(cx) {
+            col = col
+                .child(Self::section_title(t("win.shell_section")))
+                .child(div().mt_1().child(win_card));
+        }
+        col = col
             .child(Self::section_title(t("ui.updates")))
             .child(div().mt_1().child(version_card))
             .child(div().mt_3().child(github_card));
@@ -8554,6 +8566,207 @@ impl SettingsView {
             col = col.child(div().mt_3().child(h));
         }
         col.into_any_element()
+    }
+
+    fn windows_shell_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !cfg!(windows) {
+            return None;
+        }
+        let th = cur();
+        let cli_on = self.win_shell.cli_enabled();
+        let cli_outdated = self.win_shell.cli_needs_update();
+        let ctx_on = self.win_shell.ctx_menu_enabled();
+        let ctx_outdated = self.win_shell.ctx_menu_needs_update();
+
+        let render_row = |border_top: bool,
+                          title: &'static str,
+                          desc: &'static str,
+                          outdated: bool,
+                          upd_btn: Option<AnyElement>,
+                          switch_el: AnyElement| {
+            div()
+                .w_full()
+                .px_4()
+                .py_3()
+                .when(border_top, |d| {
+                    d.border_t_1().border_color(crate::theme::divider())
+                })
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(ui::fs_body()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(th.text))
+                                        .child(title),
+                                )
+                                .when(outdated, |d| {
+                                    d.child(ui::tag(t("win.shell_path_outdated"), c(th.warning)))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ui::fs_small()))
+                                .text_color(c(th.subtext))
+                                .whitespace_normal()
+                                .child(desc),
+                        ),
+                )
+                .children(upd_btn)
+                .child(switch_el)
+        };
+
+        let cli_upd = cli_outdated.then(|| {
+            ui::button_sm("win-shell-cli-upd", t("win.shell_update_path"), 0)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    match ssh_term_proto::platform::set_win_cli_integration(true) {
+                        Ok(()) => {
+                            this.win_shell =
+                                ssh_term_proto::platform::query_win_shell_integration();
+                            cx.emit(SettingsEvent::Toast {
+                                key: None,
+                                kind: crate::ToastKind::Success,
+                                msg: t("win.shell_cli_on").to_string(),
+                            });
+                        }
+                        Err(e) => {
+                            cx.emit(SettingsEvent::Toast {
+                                key: None,
+                                kind: crate::ToastKind::Error,
+                                msg: tf("win.shell_err", &[("e", &format!("{e:#}"))]),
+                            });
+                        }
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
+        let cli_switch = gpui_component::switch::Switch::new("win-shell-cli")
+            .checked(cli_on)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                let on = *checked;
+                match ssh_term_proto::platform::set_win_cli_integration(on) {
+                    Ok(()) => {
+                        this.win_shell = ssh_term_proto::platform::query_win_shell_integration();
+                        cx.emit(SettingsEvent::Toast {
+                            key: None,
+                            kind: crate::ToastKind::Success,
+                            msg: t(if on {
+                                "win.shell_cli_on"
+                            } else {
+                                "win.shell_cli_off"
+                            })
+                            .to_string(),
+                        });
+                    }
+                    Err(e) => {
+                        cx.emit(SettingsEvent::Toast {
+                            key: None,
+                            kind: crate::ToastKind::Error,
+                            msg: tf("win.shell_err", &[("e", &format!("{e:#}"))]),
+                        });
+                    }
+                }
+                cx.notify();
+            }))
+            .into_any_element();
+
+        let ctx_upd = ctx_outdated.then(|| {
+            ui::button_sm("win-shell-ctx-upd", t("win.shell_update_path"), 0)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    match ssh_term_proto::platform::set_win_ctx_menu_integration(true) {
+                        Ok(()) => {
+                            this.win_shell =
+                                ssh_term_proto::platform::query_win_shell_integration();
+                            cx.emit(SettingsEvent::Toast {
+                                key: None,
+                                kind: crate::ToastKind::Success,
+                                msg: t("win.shell_ctx_on").to_string(),
+                            });
+                        }
+                        Err(e) => {
+                            cx.emit(SettingsEvent::Toast {
+                                key: None,
+                                kind: crate::ToastKind::Error,
+                                msg: tf("win.shell_err", &[("e", &format!("{e:#}"))]),
+                            });
+                        }
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
+        let ctx_switch = gpui_component::switch::Switch::new("win-shell-ctx")
+            .checked(ctx_on)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                let on = *checked;
+                match ssh_term_proto::platform::set_win_ctx_menu_integration(on) {
+                    Ok(()) => {
+                        this.win_shell = ssh_term_proto::platform::query_win_shell_integration();
+                        cx.emit(SettingsEvent::Toast {
+                            key: None,
+                            kind: crate::ToastKind::Success,
+                            msg: t(if on {
+                                "win.shell_ctx_on"
+                            } else {
+                                "win.shell_ctx_off"
+                            })
+                            .to_string(),
+                        });
+                    }
+                    Err(e) => {
+                        cx.emit(SettingsEvent::Toast {
+                            key: None,
+                            kind: crate::ToastKind::Error,
+                            msg: tf("win.shell_err", &[("e", &format!("{e:#}"))]),
+                        });
+                    }
+                }
+                cx.notify();
+            }))
+            .into_any_element();
+
+        Some(
+            div()
+                .w_full()
+                .rounded(px(ui::R_LG))
+                .bg(crate::theme::settings_group_bg())
+                .border_1()
+                .border_color(crate::theme::divider())
+                .flex()
+                .flex_col()
+                .child(render_row(
+                    false,
+                    t("win.shell_cli_title"),
+                    t("win.shell_cli_desc"),
+                    cli_outdated,
+                    cli_upd,
+                    cli_switch,
+                ))
+                .child(render_row(
+                    true,
+                    t("win.shell_ctx_title"),
+                    t("win.shell_ctx_desc"),
+                    ctx_outdated,
+                    ctx_upd,
+                    ctx_switch,
+                ))
+                .into_any_element(),
+        )
     }
 
     fn github_about_card(id_prefix: &'static str) -> AnyElement {
@@ -9712,6 +9925,9 @@ impl Render for SettingsView {
                 .collect();
             let cat_keywords = |cat: Cat| -> &'static str {
                 match cat {
+                    Cat::General => {
+                        "general language startup update path explorer context menu shellax 常规 通用 语言 更新 环境变量 地址栏 右键菜单"
+                    }
                     Cat::Sync => {
                         "sync migration backup export import bundle webdav git icloud onedrive syncthing e2ee restore 同步 换机 备份 导出 导入 迁移 加密 坚果云 网盘 恢复"
                     }

@@ -120,8 +120,15 @@ pub fn read_endpoint(data_dir: &Path) -> Option<Endpoint> {
 
 pub type CtxFn = Arc<dyn Fn() -> PolicyCtx + Send + Sync>;
 
-/// `/v1/open` target: the running App receives ssh:// / sftp:// links here (single instance).
-pub static OPEN_TX: std::sync::OnceLock<flume::Sender<String>> = std::sync::OnceLock::new();
+/// Target sent over `/v1/open` from a second instance to the running UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenTarget {
+    Link(String),
+    Dir(String),
+}
+
+/// `/v1/open` target: the running App receives links and local directories here (single instance).
+pub static OPEN_TX: std::sync::OnceLock<flume::Sender<OpenTarget>> = std::sync::OnceLock::new();
 
 /// `/v1/pane/*` & `/v1/agent/*` target: orchestration commands dispatched onto the GPUI UI thread.
 pub static PANE_TX: std::sync::OnceLock<flume::Sender<PaneCmd>> = std::sync::OnceLock::new();
@@ -482,8 +489,37 @@ fn handle(stream: TcpStream, sh: &Shared) -> Result<()> {
                 &[],
             )?);
         }
-        let url = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
+        let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+        if let Some(raw_dir) = parsed
+            .as_ref()
+            .and_then(|v| v.get("dir"))
+            .and_then(|v| v.as_str())
+        {
+            let Some(resolved) = crate::session_store::restore_local_dir_fs(raw_dir) else {
+                return Ok(respond(
+                    stream,
+                    "400 Bad Request",
+                    r#"{"error":"invalid directory"}"#,
+                    &[],
+                )?);
+            };
+            let Some(tx) = OPEN_TX.get() else {
+                return Ok(respond(
+                    stream,
+                    "501 Not Implemented",
+                    r#"{"error":"no UI"}"#,
+                    &[],
+                )?);
+            };
+            let _ = sh.audit.append(
+                "dir.open",
+                "user",
+                &format!("dir={resolved:?} via=second-instance"),
+            );
+            let _ = tx.send(OpenTarget::Dir(resolved));
+            return Ok(respond(stream, "200 OK", r#"{"ok":true}"#, &[])?);
+        }
+        let url = parsed
             .and_then(|v| v["url"].as_str().map(str::to_string))
             .unwrap_or_default();
         if let Err(e) = crate::link::parse(&url) {
@@ -517,7 +553,7 @@ fn handle(stream: TcpStream, sh: &Shared) -> Result<()> {
                     .unwrap_or_default()
             ),
         );
-        let _ = tx.send(url);
+        let _ = tx.send(OpenTarget::Link(url));
         return Ok(respond(stream, "200 OK", r#"{"ok":true}"#, &[])?);
     }
     if matches!(
@@ -2120,6 +2156,69 @@ mod tests {
 
         let log = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
         assert!(log.contains("pane.send_text") && !log.contains("sk-proj-1234567890abcdef"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_dir_endpoint_validates_and_forwards() {
+        let (s, dir) = srv(PolicyCtx::default(), None);
+        let target_dir = dir.join("work");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let url = format!("http://127.0.0.1:{}", s.port);
+        let t = Duration::from_secs(5);
+
+        let (otx, orx) = flume::unbounded::<OpenTarget>();
+        let _ = OPEN_TX.set(otx);
+
+        // Remote callers cannot open local directories
+        let (code, _, _) = request(
+            "POST",
+            &url,
+            "/v1/open",
+            &s.token,
+            Some("remote-host"),
+            None,
+            &json!({"dir": target_dir.to_string_lossy()}).to_string(),
+            t,
+        )
+        .unwrap();
+        assert_eq!(code, 403);
+
+        // Missing directories are rejected with 400
+        let missing = dir.join("does-not-exist");
+        let (code, _, _) = request(
+            "POST",
+            &url,
+            "/v1/open",
+            &s.token,
+            None,
+            None,
+            &json!({"dir": missing.to_string_lossy()}).to_string(),
+            t,
+        )
+        .unwrap();
+        assert_eq!(code, 400);
+
+        // Valid local directory is accepted and forwarded
+        let (code, body, _) = request(
+            "POST",
+            &url,
+            "/v1/open",
+            &s.token,
+            None,
+            None,
+            &json!({"dir": target_dir.to_string_lossy()}).to_string(),
+            t,
+        )
+        .unwrap();
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(
+            orx.recv_timeout(t).unwrap(),
+            OpenTarget::Dir(target_dir.to_string_lossy().into_owned())
+        );
+
+        let log = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(log.contains("dir.open"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
