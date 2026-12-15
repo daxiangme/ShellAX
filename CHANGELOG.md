@@ -6,6 +6,21 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.6.6
+
+### 新增与优化
+
+- **SQL 执行报错语句定位与编辑器错误标注**：在批量、选区或单条 SQL 执行时记录每条语句的源码位置与行号范围（自动跳过前置注释与空白），出错结果标签页直接展示报错行号与悬浮 SQL 预览；错误结果视图新增报错语句序号与起止行号、完整出错 SQL 预览块、「定位到语句」跳转按钮与「复制 SQL」按钮，并在编辑器对应首行同步显示错误波浪线诊断（重新执行或清空结果时自动清除，编辑器修改后自动标记位置过期避免误跳转）。
+
+### 问题修复
+
+- **修复 Agent 侧栏右键菜单与筛选浮层层级遮挡及交互问题**：将 Agent 侧栏会话右键菜单与筛选下拉浮层提升至高优先级延迟渲染层并阻断鼠标事件穿透，支持右键点击遮罩关闭筛选浮层，并在触发删除会话或无目标提前返回时立即关闭菜单状态。
+
+### English
+
+- **SQL execution error localization & inline editor diagnostics**: Tracks each executed statement's source byte range and line span (skipping leading comments and whitespace) across full-script, selection, cursor, and gutter runs. Failing result tabs now show the failing line number and SQL preview tooltip; the error panel displays the failing statement index and line range, a scrollable failing SQL preview, **Locate SQL** (jumps editor cursor directly to the statement), and **Copy SQL**, while marking failing statements with inline editor error diagnostics (cleared on re-run/clear and invalidated when the editor text changes).
+- **Fix Agent sidebar context menu & filter popover layering**: Promoted the Agent sidebar context menu and filter dropdown popovers to a high-priority deferred layer with occlusion and mouse-down propagation guards, enabled right-click backdrop dismissal on the filter popover, and ensured the context menu closes immediately when triggering deletion or returning early on empty targets.
+
 ## 1.6.5
 
 ### 新增与优化
