@@ -1098,46 +1098,56 @@ fn working_pulse_dot(id: impl Into<gpui::ElementId>, color: Hsla) -> AnyElement 
         .into_any_element()
 }
 
-fn working_dots_icon(id: impl Into<gpui::ElementId>, color: Hsla) -> AnyElement {
-    use gpui::AnimationExt as _;
-    let dot = |col: Hsla| div().size(px(3.)).rounded_full().bg(col);
-    let grid = div()
-        .size(px(9.))
+fn working_elapsed_label(secs: Option<u64>) -> Option<String> {
+    secs.map(format_wait)
+}
+
+fn project_has_hidden_running(
+    collapsed: bool,
+    has_running: bool,
+    hidden_states: impl IntoIterator<Item = Option<AgentState>>,
+) -> bool {
+    (collapsed && has_running)
+        || (!collapsed
+            && hidden_states
+                .into_iter()
+                .any(|st| st == Some(AgentState::Working)))
+}
+
+fn working_status_pill(
+    id: impl Into<gpui::ElementId>,
+    elapsed_secs: Option<u64>,
+    color: Hsla,
+) -> AnyElement {
+    let mut pill = div()
+        .h(px(18.))
+        .px(px(5.))
+        .rounded_full()
         .flex_shrink_0()
         .flex()
-        .flex_col()
-        .justify_between()
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .justify_between()
-                .child(dot(color))
-                .child(dot(color.opacity(0.6))),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .justify_between()
-                .child(dot(color.opacity(0.6)))
-                .child(dot(color)),
-        );
-    if crate::motion::reduced() {
-        grid.into_any_element()
-    } else {
-        grid.with_animation(
+        .items_center()
+        .gap(px(4.))
+        .bg(color.opacity(0.14))
+        .border_1()
+        .border_color(color.opacity(0.28))
+        .child(ui::spinning_icon(
             id,
-            gpui::Animation::new(crate::motion::ms(crate::motion::BREATHE_MS))
-                .repeat()
-                .with_max_fps(24.0),
-            |d, t| {
-                let wave = 0.42 + 0.58 * (1.0 - (2.0 * t - 1.0).abs());
-                d.opacity(wave)
-            },
-        )
-        .into_any_element()
+            IconName::LoaderCircle,
+            ui::IC_XS,
+            color,
+        ));
+    if let Some(label) = working_elapsed_label(elapsed_secs) {
+        pill = pill.child(
+            div()
+                .text_size(px(ui::fs_caption()))
+                .line_height(px(ui::lh(ui::fs_caption())))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color)
+                .whitespace_nowrap()
+                .child(label),
+        );
     }
+    pill.into_any_element()
 }
 
 fn blocked_question_icon(id: impl Into<gpui::ElementId>, color: Hsla) -> AnyElement {
@@ -6249,6 +6259,7 @@ impl Root {
             live_pane: Option<Entity<TermView>>,
             live_tab: Option<usize>,
             live_state: Option<AgentState>,
+            working_secs: Option<u64>,
             has_worktree: bool,
             selected: bool,
             meta: Option<SessionMeta>,
@@ -6780,7 +6791,7 @@ impl Root {
             tip_parts.push(age.clone());
             let tip_text = format!("{title}\n{cwd_short}  ·  {}", tip_parts.join(" · "));
 
-            let (live_pane, live_tab, live_state, has_worktree, selected, nav) =
+            let (live_pane, live_tab, live_state, working_secs, has_worktree, selected, nav) =
                 if let Some(r) = live {
                     if matches!(r.state, AgentState::Blocked) {
                         entry.has_attention = true;
@@ -6796,6 +6807,7 @@ impl Root {
                         Some(r.pane),
                         Some(r.tab),
                         Some(r.state),
+                        r.working_secs,
                         r.has_worktree,
                         sel,
                         NavTarget::Live(p),
@@ -6803,6 +6815,7 @@ impl Root {
                 } else {
                     let sel = focused_sid.as_deref() == Some(meta.id.as_str());
                     (
+                        None,
                         None,
                         None,
                         None,
@@ -6821,6 +6834,7 @@ impl Root {
                 live_pane,
                 live_tab,
                 live_state,
+                working_secs,
                 has_worktree,
                 selected,
                 meta: Some(meta),
@@ -6877,6 +6891,7 @@ impl Root {
                 live_pane: Some(r.pane),
                 live_tab: Some(r.tab),
                 live_state: Some(r.state),
+                working_secs: r.working_secs,
                 has_worktree: r.has_worktree,
                 selected: r.selected,
                 meta: None,
@@ -7045,6 +7060,11 @@ impl Root {
                             .iter()
                             .skip(limit)
                             .any(|it| it.live_state == Some(AgentState::Blocked)));
+                let hidden_running = project_has_hidden_running(
+                    collapsed,
+                    proj.has_running,
+                    proj.items.iter().skip(limit).map(|it| it.live_state),
+                );
                 let name_toggle = proj.name.clone();
                 let name_menu = proj.name.clone();
                 let cwd_menu = proj.cwd.clone();
@@ -7150,8 +7170,13 @@ impl Root {
                     .when(hidden_attention, |d| {
                         d.child(blocked_question_icon(("ag-pq", p_idx), c(th.warning)))
                     })
-                    .when(!hidden_attention && collapsed && proj.has_running, |d| {
-                        d.child(working_dots_icon(("ag-pdot", p_idx), c(th.accent)))
+                    .when(!hidden_attention && hidden_running, |d| {
+                        d.child(ui::spinning_icon(
+                            ("ag-pdot", p_idx),
+                            IconName::LoaderCircle,
+                            ui::IC_XS,
+                            c(th.accent),
+                        ))
                     })
                     .child(
                         ui::row_actions(proj_gid)
@@ -7214,9 +7239,11 @@ impl Root {
                     };
 
                     let right_slot: AnyElement = match item.live_state {
-                        Some(AgentState::Working) => {
-                            working_dots_icon(("ag-wd", row_idx), c(th.overlay1))
-                        }
+                        Some(AgentState::Working) => working_status_pill(
+                            ("ag-wd", row_idx),
+                            item.working_secs,
+                            c(th.accent),
+                        ),
                         Some(AgentState::Blocked) => {
                             blocked_question_icon(("ag-bq", row_idx), c(th.warning))
                         }
@@ -7243,6 +7270,12 @@ impl Root {
                     });
                     let rc_meta = item.meta.clone();
                     let is_live = item.live_pane.is_some();
+                    let is_working = item.live_state == Some(AgentState::Working);
+                    let is_blocked = item.live_state == Some(AgentState::Blocked);
+                    let is_active_emphasis = item.selected
+                        || is_working
+                        || is_blocked
+                        || item.live_state == Some(AgentState::Done);
                     let row_sel_key = (!is_live)
                         .then(|| item.meta.as_ref().map(|m| archive_key(&m.agent, &m.id)))
                         .flatten();
@@ -7257,6 +7290,7 @@ impl Root {
 
                     let conv_row = div()
                         .id(("ag-conv-row", row_idx))
+                        .relative()
                         .flex_shrink_0()
                         .h(px(29.))
                         .mx(px(ui::SP_1 + 2.))
@@ -7269,27 +7303,38 @@ impl Root {
                         .gap(px(7.))
                         .when(select_mode && row_disabled_in_select, |d| d.opacity(0.55))
                         .when(row_highlight, |d| d.bg(crate::theme::selected_bg()))
-                        .when(
-                            !select_mode
-                                && !row_highlight
-                                && item.live_state == Some(AgentState::Blocked),
-                            |d| {
-                                d.bg(c(th.warning).opacity(0.09))
-                                    .hover(|s| s.bg(c(cur().warning).opacity(0.14)))
-                            },
-                        )
+                        .when(!select_mode && !row_highlight && is_blocked, |d| {
+                            d.bg(c(th.warning).opacity(0.09))
+                                .hover(|s| s.bg(c(cur().warning).opacity(0.14)))
+                        })
+                        .when(!select_mode && !row_highlight && is_working, |d| {
+                            d.bg(c(th.accent).opacity(0.07))
+                                .hover(|s| s.bg(c(cur().accent).opacity(0.12)))
+                        })
                         .when(
                             !row_highlight
-                                && (select_mode || item.live_state != Some(AgentState::Blocked))
+                                && (select_mode || (!is_blocked && !is_working))
                                 && is_kbd,
                             |d| d.bg(crate::theme::hover_bg()),
                         )
                         .when(
                             !row_highlight
-                                && (select_mode || item.live_state != Some(AgentState::Blocked))
+                                && (select_mode || (!is_blocked && !is_working))
                                 && !is_kbd,
                             |d| d.hover(|s| s.bg(crate::theme::hover_bg())),
                         )
+                        .when(!select_mode && is_working, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left(px(3.))
+                                    .top(px(6.))
+                                    .bottom(px(6.))
+                                    .w(px(2.))
+                                    .rounded_full()
+                                    .bg(c(th.accent)),
+                            )
+                        })
                         .tooltip(ui::tip(if select_mode && row_disabled_in_select {
                             t("ag.del_running_disabled").to_string()
                         } else {
@@ -7369,12 +7414,16 @@ impl Root {
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .text_size(px(ui::fs_body()))
-                                .font_weight(if item.selected || item.live_pane.is_some() {
+                                .font_weight(if is_active_emphasis {
                                     FontWeight::MEDIUM
                                 } else {
                                     FontWeight::NORMAL
                                 })
-                                .text_color(c(th.text))
+                                .text_color(if is_active_emphasis {
+                                    c(th.text)
+                                } else {
+                                    c(th.subtext)
+                                })
                                 .child(item.title),
                         )
                         .child(right_slot);
@@ -8198,6 +8247,7 @@ fn render_grouped_session_row_el(
                         project_name,
                         ctx_frac: None,
                         ctx_label: None,
+                        working_secs: None,
                     });
                     continue;
                 };
@@ -8257,6 +8307,8 @@ fn render_grouped_session_row_el(
                     project_name,
                     ctx_frac,
                     ctx_label,
+                    working_secs: (st == AgentState::Working)
+                        .then(|| v.agent_state_since.elapsed().as_secs()),
                 });
             }
         }
@@ -13838,6 +13890,7 @@ pub(crate) struct RunningRow {
     pub(crate) project_name: Option<String>,
     pub(crate) ctx_frac: Option<f32>,
     pub(crate) ctx_label: Option<String>,
+    pub(crate) working_secs: Option<u64>,
 }
 
 /// Match a live Agent pane row against the sidebar agent filter and lowercased search query.
@@ -14674,5 +14727,29 @@ mod tests {
             &mut bound2,
         );
         assert_eq!(handoffs_back, vec![(0, "ses_a".to_string(), false)]);
+    }
+
+    #[test]
+    fn working_elapsed_label_formats_seconds_and_minutes() {
+        assert_eq!(working_elapsed_label(None), None);
+        assert_eq!(working_elapsed_label(Some(0)), Some("0s".to_string()));
+        assert_eq!(working_elapsed_label(Some(45)), Some("45s".to_string()));
+        assert_eq!(working_elapsed_label(Some(125)), Some("2m".to_string()));
+    }
+
+    #[test]
+    fn project_has_hidden_running_detects_collapsed_and_truncated_rows() {
+        assert!(project_has_hidden_running(true, true, []));
+        assert!(!project_has_hidden_running(true, false, []));
+        assert!(project_has_hidden_running(
+            false,
+            true,
+            [Some(AgentState::Idle), Some(AgentState::Working)]
+        ));
+        assert!(!project_has_hidden_running(
+            false,
+            true,
+            [Some(AgentState::Idle), Some(AgentState::Done), None]
+        ));
     }
 }
