@@ -1051,6 +1051,8 @@
 "term.osc52_ask" = "A remote program wants to write this computer's clipboard ({n} bytes): {preview}"
 "term.osc52_ask_large" = "A remote program wants to write this computer's clipboard. This copy is larger than 1MB ({n} bytes): {preview}"
 "term.osc52_large" = "This copy is larger than 1MB"
+"ui.always_allow" = "Always allow"
+"term.osc52_always_allowed" = "Always allowing remote clipboard writes. You can change this anytime in Settings → SSH → Remote clipboard write."
 "ssh.clip_write" = "Remote clipboard write"
 "ssh.clip_write.d" = "In an SSH session, vim or tmux may put text on this computer's clipboard. Ask is the default, so a program cannot silently replace what you just copied. When allowed, a copy over 1MB is still written and you are told it is large."
 "ssh.clip_read" = "Remote clipboard read"

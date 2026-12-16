@@ -7476,6 +7476,22 @@ impl Render for TermView {
                             }),
                         ))
                         .child(
+                            ui::button_sm("osc52-allow-always", t("ui.always_allow"), 4).on_click(
+                                cx.listener(|v, _, _w, cx| {
+                                    let _ = config::update(|s| {
+                                        s.ssh.osc52_write = "allow".into();
+                                    });
+                                    if let Some(t) = v.clip_ask.take() {
+                                        v.commit_clip_write(t, cx);
+                                    }
+                                    cx.emit(TermEvent::Toast(
+                                        t("term.osc52_always_allowed").to_string(),
+                                    ));
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
                             ui::button_sm("osc52-deny", t("ui.deny"), 0).on_click(cx.listener(
                                 |v, _, _w, cx| {
                                     if let Some(t) = v.clip_ask.take() {

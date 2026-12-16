@@ -1051,6 +1051,8 @@
 "term.osc52_ask" = "远端程序想写入这台电脑的剪贴板（{n} 字节）：{preview}"
 "term.osc52_ask_large" = "远端程序想写入这台电脑的剪贴板。当前复制的内容超过 1MB（{n} 字节）：{preview}"
 "term.osc52_large" = "当前复制的内容超过 1MB"
+"ui.always_allow" = "始终允许"
+"term.osc52_always_allowed" = "已始终允许远端写入剪贴板，后续可在「设置 → SSH → 远端写入剪贴板」中修改。"
 "ssh.clip_write" = "远端写入剪贴板"
 "ssh.clip_write.d" = "SSH 会话里的 vim、tmux 把文字放进这台电脑的剪贴板。默认先询问，避免悄悄换掉你刚复制的内容。允许之后，超过 1MB 仍会写入，并提示内容过大。"
 "ssh.clip_read" = "远端读取剪贴板"
