@@ -2674,6 +2674,7 @@
 "ag.load_more" = "显示更多（还有 {n} 条）"
 "ag.finish_short" = "完成并清理"
 "ag.open_terminal_here" = "打开终端"
+"ag.open_terminal_here_tip" = "在当前目录打开伴生终端"
 "ag.ctx_title" = "上下文构成"
 "ag.ctx_view" = "查看上下文构成"
 "ag.ctx_full" = "已用 {p}%"

@@ -8,7 +8,29 @@ use ssh_term_proto::layout::Dir;
 use crate::termview::TermView;
 use crate::theme::{c, cur};
 use crate::ui::{self, icon, IconName};
-use crate::{chrome, config, Root, Spec, Tab};
+use crate::{chrome, config, PaneInit, Root, Spec, Tab};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneHeaderKind {
+    /// Regular terminal pane (or a companion terminal opened inside an Agent tab):
+    /// shows split vertical/horizontal, optional zoom, and close pane.
+    Terminal,
+    /// Primary Agent conversation pane inside `Tool::Agents`:
+    /// shows only "Open terminal" (no split or close buttons; session close lives in the breadcrumb).
+    AgentMain,
+}
+
+pub(crate) fn pane_header_kind(
+    is_agent_tab: bool,
+    has_agent_binding: bool,
+    pane_count: usize,
+) -> PaneHeaderKind {
+    if is_agent_tab && (has_agent_binding || pane_count <= 1) {
+        PaneHeaderKind::AgentMain
+    } else {
+        PaneHeaderKind::Terminal
+    }
+}
 
 const CLOSED_MAX: usize = 10;
 
@@ -722,8 +744,65 @@ impl Root {
         .into_any_element()
     }
 
-    /// Small header at the top-right of a pane, visible while the pointer is over the pane:
-    /// split right, split down, zoom/restore, close pane — they act on that pane (PRD 5.23).
+    /// Open a companion terminal split beside an Agent pane, inheriting the Agent's working directory
+    /// (live cwd -> task worktree/repo -> initial cwd) and host.
+    pub(crate) fn open_agent_companion_terminal(
+        &mut self,
+        anchor: &Entity<TermView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ti) = self
+            .tabs
+            .iter()
+            .position(|t| t.layout.leaves().iter().any(|x| x == anchor))
+        else {
+            return;
+        };
+        let (spec, cwd) = {
+            let v = anchor.read(cx);
+            let tab_cwd = self.tabs[ti]
+                .task
+                .as_ref()
+                .and_then(|tk| tk.worktree.as_ref().or(Some(&tk.repo)))
+                .map(|p| p.display().to_string())
+                .filter(|s| !s.is_empty());
+            let cwd = v
+                .shell_cwd()
+                .filter(|s| !s.is_empty())
+                .or(tab_cwd)
+                .or_else(|| v.initial_cwd.clone().filter(|s| !s.is_empty()));
+            (v.spec.clone(), cwd)
+        };
+        if self.block_proxy(&spec, true, window, cx) {
+            return;
+        }
+        let pane = self.open_pane_with(
+            spec,
+            PaneInit {
+                cwd,
+                agent_workbench: true,
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+        pane.update(cx, |p, _| p.ws = Some(crate::activity::Tool::Agents));
+        let fh = pane.read(cx).focus.clone();
+        self.active = ti;
+        self.leave_settings();
+        if let Some(tab) = self.tabs.get_mut(ti) {
+            tab.layout.split(anchor, pane.clone(), Dir::Vertical);
+            tab.zoomed = None;
+            tab.set_focused(pane);
+        }
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    /// Small header at the top-right of a pane, visible while the pointer is over the pane.
+    /// Regular terminal panes (and companion terminals inside an Agent tab) show split / zoom / close;
+    /// primary Agent conversation panes show only "Open terminal" (PRD 5.23).
     pub(crate) fn pane_header(
         &self,
         p: &Entity<TermView>,
@@ -731,6 +810,7 @@ impl Root {
         pane_count: usize,
         is_zoomed: bool,
         show_actions: bool,
+        kind: PaneHeaderKind,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let btn = |i: usize, ic: IconName, tip: gpui::SharedString| {
@@ -774,68 +854,110 @@ impl Root {
             .gap(px(4.));
 
         if show_actions {
-            let (a, b, z, d) = (p.clone(), p.clone(), p.clone(), p.clone());
-            let mut bar = div()
-                .p(px(2.))
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(1.))
-                .rounded(px(ui::R_MD))
-                .invisible()
-                .group_hover(group.clone(), |s| s.visible())
-                .hover(|s| s.visible())
-                .bg(crate::theme::overlay_card_bg(0.92))
-                .border_1()
-                .border_color(crate::theme::island_border())
-                .shadow(chrome::soft_shadow(false))
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    btn(0, IconName::Columns2, t("ui.split_left_right").into()).on_click(
-                        cx.listener(move |this, _, w, cx| {
+            match kind {
+                PaneHeaderKind::AgentMain => {
+                    let anchor = p.clone();
+                    let th = cur();
+                    let open_term = div()
+                        .id((
+                            gpui::SharedString::from(format!("ph-ag-term-{}", p.entity_id())),
+                            0usize,
+                        ))
+                        .h(px(24.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded(px(ui::R_MD))
+                        .invisible()
+                        .group_hover(group.clone(), |s| s.visible())
+                        .hover(|s| s.visible().bg(crate::theme::hover_bg()))
+                        .bg(crate::theme::overlay_card_bg(0.92))
+                        .border_1()
+                        .border_color(crate::theme::island_border())
+                        .shadow(chrome::soft_shadow(false))
+                        .cursor_pointer()
+                        .tooltip(ui::tip(t("ag.open_terminal_here_tip")))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
-                            focus(this, &a, w, cx);
-                            this.split(Some(Dir::Vertical), w, cx);
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    btn(1, IconName::Rows2, t("ui.split_top_bottom").into()).on_click(
-                        cx.listener(move |this, _, w, cx| {
+                            this.open_agent_companion_terminal(&anchor, w, cx);
+                        }))
+                        .child(icon(IconName::Terminal, ui::IC_XS, c(th.subtext)))
+                        .child(
+                            div()
+                                .text_size(px(ui::fs_caption()))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(th.text))
+                                .child(t("ag.open_terminal_here")),
+                        );
+                    wrap = wrap.child(open_term);
+                }
+                PaneHeaderKind::Terminal => {
+                    let (a, b, z, d) = (p.clone(), p.clone(), p.clone(), p.clone());
+                    let mut bar = div()
+                        .p(px(2.))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(1.))
+                        .rounded(px(ui::R_MD))
+                        .invisible()
+                        .group_hover(group.clone(), |s| s.visible())
+                        .hover(|s| s.visible())
+                        .bg(crate::theme::overlay_card_bg(0.92))
+                        .border_1()
+                        .border_color(crate::theme::island_border())
+                        .shadow(chrome::soft_shadow(false))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            btn(0, IconName::Columns2, t("ui.split_left_right").into()).on_click(
+                                cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    focus(this, &a, w, cx);
+                                    this.split(Some(Dir::Vertical), w, cx);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            btn(1, IconName::Rows2, t("ui.split_top_bottom").into()).on_click(
+                                cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    focus(this, &b, w, cx);
+                                    this.split(Some(Dir::Horizontal), w, cx);
+                                    cx.notify();
+                                }),
+                            ),
+                        );
+                    if pane_count > 1 && !is_zoomed {
+                        bar = bar.child(
+                            btn(3, IconName::Maximize2, zoom_tip.clone()).on_click(cx.listener(
+                                move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    focus(this, &z, w, cx);
+                                    this.toggle_pane_zoom(w, cx);
+                                },
+                            )),
+                        );
+                    }
+                    bar = bar.child(
+                        ui::icon_button_state(
+                            (gpui::SharedString::from(format!("ph-{}", p.entity_id())), 2usize),
+                            IconName::X,
+                            ui::IconBtn::Sm,
+                            t("ui.close_pane"),
+                            false,
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
-                            focus(this, &b, w, cx);
-                            this.split(Some(Dir::Horizontal), w, cx);
-                            cx.notify();
-                        }),
-                    ),
-                );
-            if pane_count > 1 && !is_zoomed {
-                bar = bar.child(
-                    btn(3, IconName::Maximize2, zoom_tip.clone()).on_click(cx.listener(
-                        move |this, _, w, cx| {
-                            cx.stop_propagation();
-                            focus(this, &z, w, cx);
-                            this.toggle_pane_zoom(w, cx);
-                        },
-                    )),
-                );
+                            this.close_pane_entity(&d, w, cx);
+                        })),
+                    );
+                    wrap = wrap.child(bar);
+                }
             }
-            bar = bar.child(
-                ui::icon_button_state(
-                    (gpui::SharedString::from(format!("ph-{}", p.entity_id())), 2usize),
-                    IconName::X,
-                    ui::IconBtn::Sm,
-                    t("ui.close_pane"),
-                    false,
-                    true,
-                )
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    cx.stop_propagation();
-                    this.close_pane_entity(&d, w, cx);
-                })),
-            );
-            wrap = wrap.child(bar);
         }
 
         if is_zoomed {
@@ -897,4 +1019,25 @@ pub(crate) enum NewItem {
         depth: usize,
     },
     NewHost,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pane_header_kind, PaneHeaderKind};
+
+    #[test]
+    fn pane_header_kind_separates_agent_main_from_terminals() {
+        // Normal terminal tabs always show terminal split/close controls, even if an agent runs inside.
+        assert_eq!(pane_header_kind(false, false, 1), PaneHeaderKind::Terminal);
+        assert_eq!(pane_header_kind(false, true, 1), PaneHeaderKind::Terminal);
+        assert_eq!(pane_header_kind(false, true, 2), PaneHeaderKind::Terminal);
+
+        // Agent tabs: primary Agent pane shows only "Open terminal" (including single-pane boot fallback).
+        assert_eq!(pane_header_kind(true, true, 1), PaneHeaderKind::AgentMain);
+        assert_eq!(pane_header_kind(true, false, 1), PaneHeaderKind::AgentMain);
+        assert_eq!(pane_header_kind(true, true, 2), PaneHeaderKind::AgentMain);
+
+        // Companion terminal opened alongside an Agent pane keeps terminal split/close controls.
+        assert_eq!(pane_header_kind(true, false, 2), PaneHeaderKind::Terminal);
+    }
 }

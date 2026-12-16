@@ -2674,6 +2674,7 @@
 "ag.load_more" = "Show more ({n} remaining)"
 "ag.finish_short" = "Finish & clean"
 "ag.open_terminal_here" = "Open terminal"
+"ag.open_terminal_here_tip" = "Open a companion terminal in the current directory"
 "ag.ctx_title" = "Context Usage"
 "ag.ctx_view" = "View context breakdown"
 "ag.ctx_full" = "{p}% Full"

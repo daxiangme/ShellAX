@@ -5722,12 +5722,23 @@ impl Root {
                     }
                     let show_actions = !embedded && config::get().pane_actions_visible();
                     if show_actions || is_zoomed {
+                        let is_agent_tab = self
+                            .tabs
+                            .get(tab)
+                            .is_some_and(|t| Self::tab_module(t, cx) == activity::Tool::Agents);
+                        let has_agent_binding = {
+                            let v = p.read(cx);
+                            v.resolved_agent_id().is_some() || v.agent_session_id.is_some()
+                        };
+                        let header_kind =
+                            tabs_ui::pane_header_kind(is_agent_tab, has_agent_binding, pane_count);
                         d = d.child(self.pane_header(
                             p,
                             pg,
                             pane_count,
                             is_zoomed,
                             show_actions,
+                            header_kind,
                             cx,
                         ));
                     }
