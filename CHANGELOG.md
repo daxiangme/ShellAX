@@ -6,6 +6,20 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.6.8
+
+### 新增与优化
+
+- **终端支持「右键直接粘贴」设置项**：在「设置 → 终端」紧邻「选中即复制」新增「右键直接粘贴」开关（`terminal.right_click_paste`，默认关闭）；开启后右键直接粘贴剪贴板内容并保留多行粘贴安全确认，配合「选中即复制」即可获得类 PuTTY / Xshell 习惯，按住 `Alt/Option` 或 `Ctrl/⌘` 右键仍可呼出上下文菜单。#10
+- **远端剪贴板写入确认条新增「始终允许」**：SSH 会话下远端程序（如 `pi`、`tmux`、`vim`）通过 OSC 52 请求写入剪贴板时，底部确认条新增「始终允许」按钮，点击后立即完成本次复制并持久化 `ssh.osc52_write = "allow"`，同时通过 Toast 提示后续可在「设置 → SSH → 远端写入剪贴板」中修改。
+- **Agent 主窗格悬浮操作栏优化为「打开终端」**：区分 Agent 主窗格与普通/伴生终端窗格，Agent 主窗格右上角仅展示「打开终端」按钮（移除分屏与关闭窗格按钮，避免误关会话）；点击后在右侧分出伴生终端并按工作目录 / worktree 优先级继承路径，伴生终端保留分屏与关闭控件，用完可随时收起。
+
+### English
+
+- **Terminal “Right-click to paste” setting**: Added a **Right-click to paste** toggle (`terminal.right_click_paste`, off by default) right below **Copy on select** under **Settings → Terminal**. When enabled, right-clicking pastes directly while preserving multi-line paste confirmation (pair with **Copy on select** for a PuTTY/Xshell workflow), and holding `Alt/Option` or `Ctrl/⌘` while right-clicking still opens the context menu. #10
+- **“Always allow” action on remote clipboard (OSC 52) prompt**: Added an **Always allow** button to the SSH OSC 52 clipboard write prompt that immediately copies the payload, persists `ssh.osc52_write = "allow"`, and shows a toast pointing to **Settings → SSH → Remote clipboard write** to change it later.
+- **Agent pane floating action bar refined to “Open terminal”**: Primary Agent conversation panes now show only an **Open terminal** button in their top-right hover bar (removing split and close controls to avoid accidental session closure). Clicking it opens a companion terminal split beside the Agent inheriting the active working directory / worktree, while the companion terminal retains standard split and close controls.
+
 ## 1.6.7
 
 ### 新增与优化
