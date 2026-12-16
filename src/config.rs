@@ -216,6 +216,7 @@ pub struct Terminal {
     pub cursor_blink: bool,
     pub bell: String,
     pub copy_on_select: bool,
+    pub right_click_paste: bool,
     pub paste_confirm: bool,
     pub mouse_reporting: bool,
     /// auto = inject OSC 133 hooks for bash/zsh; off = never
@@ -297,6 +298,7 @@ impl Default for Terminal {
             cursor_blink: t(),
             bell: s_visual(),
             copy_on_select: false,
+            right_click_paste: false,
             paste_confirm: t(),
             mouse_reporting: t(),
             shell_integration: s_auto(),
@@ -2577,6 +2579,10 @@ mod tests {
         s.set("font.fallbacks", toml::Value::String("A, B".into()))
             .unwrap();
         assert!(s.get_bool("terminal.copy_on_select"));
+        assert!(!s.terminal.right_click_paste);
+        s.set("terminal.right_click_paste", toml::Value::Boolean(true))
+            .unwrap();
+        assert!(s.get_bool("terminal.right_click_paste"));
         assert_eq!(
             (s.font.size, s.terminal.scrollback, s.permissions.mode),
             (15.5, 5000, Mode::Plan)

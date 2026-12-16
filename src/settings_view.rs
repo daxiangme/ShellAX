@@ -1334,6 +1334,12 @@ impl SettingsView {
             ),
             r(
                 Terminal,
+                t("ui.right_click_paste"),
+                t("ui.right_click_paste_desc"),
+                Ctl::Toggle("terminal.right_click_paste"),
+            ),
+            r(
+                Terminal,
                 t("ui.confirm_multi_line_paste"),
                 t("ui.confirm_before_pasting_multiple_lines"),
                 Ctl::Toggle("terminal.paste_confirm"),

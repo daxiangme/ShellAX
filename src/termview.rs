@@ -5434,7 +5434,14 @@ fn clip_caption(s: &str) -> String {
                 self.grid.update(cx, |_, cx| cx.notify());
             }
             MouseButton::Middle => self.paste(cx),
-            MouseButton::Right => self.open_ctx_menu(ev.position, cell, cx),
+            MouseButton::Right => {
+                if should_right_click_paste(config::get().terminal.right_click_paste, &ev.modifiers)
+                {
+                    self.paste(cx);
+                } else {
+                    self.open_ctx_menu(ev.position, cell, cx);
+                }
+            }
             _ => {}
         }
     }
@@ -6388,6 +6395,13 @@ enum ScrollWheelAction {
     MouseReport { button: u8, count: usize },
     AlternateScroll { seq: &'static [u8], count: usize },
     ScrollDisplay(i32),
+}
+
+/// Whether a terminal right-click should paste directly instead of opening the context menu.
+/// Holding Alt/Option, Ctrl, or Cmd/Win always falls back to the context menu so menu actions
+/// remain accessible even when right-click paste is enabled.
+fn should_right_click_paste(right_click_paste: bool, mods: &gpui::Modifiers) -> bool {
+    right_click_paste && !(mods.alt || mods.control || mods.platform)
 }
 
 fn scroll_wheel_action(
@@ -9099,6 +9113,38 @@ mod tests {
             scroll_wheel_action(TermMode::ALT_SCREEN, false, true, 3),
             ScrollWheelAction::ScrollDisplay(3)
         );
+    }
+
+    #[test]
+    fn right_click_paste_respects_setting_and_menu_modifiers() {
+        let plain = gpui::Modifiers::default();
+        assert!(!should_right_click_paste(false, &plain));
+        assert!(should_right_click_paste(true, &plain));
+
+        // Shift+right-click (used to bypass mouse reporting in TUI apps) still pastes locally.
+        let shift = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(should_right_click_paste(true, &shift));
+
+        // Alt/Option, Ctrl, or Cmd/Win + right-click always falls back to opening the context menu.
+        for mods in [
+            gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            gpui::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            gpui::Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(!should_right_click_paste(true, &mods));
+        }
     }
 }
 

@@ -483,6 +483,8 @@
 "ui.context_scope" = "上下文范围"
 "ui.copy_on_select" = "选中即复制"
 "ui.copy_to_the_clipboard_on" = "拖选文字，松开鼠标后复制到剪贴板，并提示「复制成功」。Linux 始终写入主选区。"
+"ui.right_click_paste" = "右键直接粘贴"
+"ui.right_click_paste_desc" = "在终端中右键直接粘贴剪贴板内容（配合「选中即复制」即类似 PuTTY / Xshell 习惯）。按住 Alt/Option 或 Ctrl/⌘ 右键仍可打开右键菜单。"
 "ui.credentials_keys" = "凭据与密钥"
 "ui.ctrl_shift_c_v_copy" = "选中后复制：Mac 用 ⌘C，Windows / Linux 用 Ctrl+C，并提示「复制成功」。粘贴：Mac 用 ⌘V，Windows / Linux 用 Ctrl+V。没有选中时 Ctrl+C 仍中断程序。Ctrl+Shift+C / V 同样可用；按住 Shift 可在 vim/htop 中本地选择文本。"
 "ui.ctrl_shift_p_opens_the" = "Ctrl+Shift+P 打开命令面板，可搜索所有操作与主机"
