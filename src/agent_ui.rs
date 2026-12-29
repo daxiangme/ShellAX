@@ -1539,6 +1539,18 @@ struct UnboundPaneSnapshot {
     osc_clean: String,
 }
 
+fn clean_non_generic_osc_title(osc_title: &str, cwd: Option<&str>) -> String {
+    let cwd_name = cwd
+        .and_then(|d| Path::new(d).file_name())
+        .and_then(|n| n.to_str());
+    let cleaned = crate::termview::clean_osc_agent_title(osc_title);
+    if crate::termview::is_generic_title(&cleaned, cwd_name) {
+        String::new()
+    } else {
+        compact_match_lower(&cleaned)
+    }
+}
+
 fn score_content_match(
     osc_clean: &str,
     screen_compact: &str,
@@ -1552,7 +1564,11 @@ fn score_content_match(
         && hints.iter().any(|h| {
             let hc = compact_match_lower(h);
             hc.chars().count() >= min_osc
-                && (hc == osc_clean || hc.contains(osc_clean) || osc_clean.contains(&hc))
+                && if recent {
+                    hc == osc_clean || hc.contains(osc_clean) || osc_clean.contains(&hc)
+                } else {
+                    hc == osc_clean || hc.starts_with(osc_clean) || osc_clean.starts_with(&hc)
+                }
         });
     if osc_hit {
         return 2000 + osc_clean.chars().count() as i32;
@@ -3655,7 +3671,7 @@ impl Root {
                     cleared_sids,
                     cleared_at,
                     screen_compact,
-                    osc_clean,
+                    osc_raw,
                 ) = {
                     let v = pane.read(cx);
                     let screen_compact = v
@@ -3663,13 +3679,7 @@ impl Root {
                         .as_ref()
                         .map(|s| compact_match_lower(&s.screen_text()))
                         .unwrap_or_default();
-                    let osc_clean = v
-                        .session
-                        .as_ref()
-                        .map(|s| crate::termview::clean_osc_agent_title(&s.title()))
-                        .filter(|t| !crate::termview::is_generic_title(t, None))
-                        .map(|t| compact_match_lower(&t))
-                        .unwrap_or_default();
+                    let osc_raw = v.session.as_ref().map(|s| s.title()).unwrap_or_default();
                     (
                         v.agent_session_id.clone(),
                         v.agent_transcript_path.clone(),
@@ -3680,7 +3690,7 @@ impl Root {
                         v.agent_cleared_sids.clone(),
                         v.agent_cleared_at,
                         screen_compact,
-                        osc_clean,
+                        osc_raw,
                     )
                 };
                 let cwd = shell_cwd
@@ -3688,6 +3698,7 @@ impl Root {
                     .or_else(|| task_repo.clone())
                     .map(|d| norm_match_cwd(&d))
                     .filter(|s| !s.is_empty());
+                let osc_clean = clean_non_generic_osc_title(&osc_raw, cwd.as_deref());
 
                 if let Some(sid) = cur_sid {
                     // Follow any `continued-in` handoff chain so a pane automatically tracks the
@@ -14751,5 +14762,71 @@ mod tests {
             true,
             [Some(AgentState::Idle), Some(AgentState::Done), None]
         ));
+    }
+
+    #[test]
+    fn fresh_agy_pane_ignores_workspace_fallback_osc_title_and_stale_substrings() {
+        assert_eq!(
+            clean_non_generic_osc_title("Antigravity · DXAiFlow", Some("/Users/dev/DXAiFlow")),
+            ""
+        );
+        assert_eq!(
+            clean_non_generic_osc_title("Antigravity · Real Task Title", Some("/Users/dev/DXAiFlow")),
+            "real task title"
+        );
+
+        let old_proj_named_cand = MatchCand {
+            agent_id: "agy".into(),
+            cid: "d5ddb896".into(),
+            workspace: Some("/Users/dev/DXAiFlow".into()),
+            first_ts: 1000,
+            last_ts: 1100,
+            ctx_reset: false,
+            has_title: true,
+            is_child: false,
+            hints: vec!["DXAiFlow 自动审批与个人偏好增强任务规划".into()],
+        };
+        let old_mid_substring_cand = MatchCand {
+            agent_id: "agy".into(),
+            cid: "other-old".into(),
+            workspace: Some("/Users/dev/DXAiFlow".into()),
+            first_ts: 1000,
+            last_ts: 1100,
+            ctx_reset: false,
+            has_title: true,
+            is_child: false,
+            hints: vec!["排查审批流中出现的异常问题".into()],
+        };
+        let fresh_pane = UnboundPaneSnapshot {
+            agent_id: "agy".into(),
+            cwd: Some("/Users/dev/DXAiFlow".into()),
+            started_unix: 2000,
+            cleared_sids: HashSet::new(),
+            cleared_at: 0,
+            screen_compact: "antigravity cli 1.5.32 orchestrator".into(),
+            osc_clean: clean_non_generic_osc_title(
+                "Antigravity · DXAiFlow",
+                Some("/Users/dev/DXAiFlow"),
+            ),
+        };
+        let bound = plan_unbound_bindings(
+            &[fresh_pane],
+            &[old_proj_named_cand, old_mid_substring_cand.clone()],
+            &HashSet::new(),
+            2005,
+        );
+        assert!(
+            bound.is_empty(),
+            "fresh agy pane must not falsely bind to an old session via folder OSC title: {bound:?}"
+        );
+
+        assert_eq!(
+            score_content_match("审批流中", "", &old_mid_substring_cand.hints, false),
+            0
+        );
+        assert!(
+            score_content_match("排查审批流中出现的异常", "", &old_mid_substring_cand.hints, false)
+                >= 2000
+        );
     }
 }
