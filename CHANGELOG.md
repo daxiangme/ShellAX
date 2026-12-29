@@ -6,6 +6,27 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.6.9
+
+### 新增与优化
+
+- **macOS 本机内存压力监测与活动监视器口径内存统计**：在 macOS 本机路径栏与主机工具「内存」卡片中新增系统内存压力指标（读取 `kern.memorystatus_level` 与 `kern.memorystatus_vm_pressure_level`），按正常 / 警告 / 严重三档压力状态着色，并在悬浮提示中补充物理内存与交换空间明细；同时改用 `host_statistics64` 按 macOS 活动监视器口径计算可用内存，使内存读数更贴近系统真实负载。
+- **Agent 默认上下文窗口统一为 1M 并优化显式窗口识别**：将未声明上下文窗口的默认回退上限统一提升至 1M（同时同步刷新历史解析缓存版本），兼容各类新一代及自定义代理模型；修复 Claude `/context` 显式声明的带括号窗口模型名与后续轮次匹配时的归并逻辑，完整保留模型显式声明的窗口上限（如 `[200k]` / `[2m]`），并为 OpenCode 模型补充括号窗口后缀识别。
+
+### 问题修复
+
+- **修复 Windows ConPTY 终端单按 `Esc` 键无响应问题**：在本地终端与持久化会话管理器的 ConPTY `win32-input-mode` 输入编码中，将单字节 `0x1b`（`Esc`）转换为完整的按键按下/松开记录，避免 ConPTY 的 VT 输入状态机停留在转义等待态导致 Claude Code `/config` 等界面无法按 `Esc` 关闭，同时保持多字节转义序列透传不变。
+- **修复新建 Agent 窗格因工作区标题与过时子串误绑历史会话**：过滤与当前工作目录同名的通用 OSC 标题（如 `Antigravity · <目录名>`），并收紧非近期历史会话的 OSC 标题匹配为精确或前缀匹配，防止全新打开的 Agent 窗格被错误关联到旧对话。
+- **修复 macOS 剪贴板文件引用 URL（`file:///.file/id=...`）路径解析异常**：在 macOS 剪贴板读取中通过 `NSURL.filePathURL` 将 Finder 等应用写入的 `fileReferenceURL` 正确解析为真实 POSIX 路径，拒绝未解析的 `/.file/id=` 占位路径，并修正 `pasteboardItems` 为空时的回退逻辑与 `isKindOfClass:` 的 Objective-C `BOOL` 返回值判断。
+
+### English
+
+- **macOS memory pressure & Activity Monitor RAM metrics**: Added live macOS memory pressure monitoring (`kern.memorystatus_level` and `kern.memorystatus_vm_pressure_level`) to the path bar and Host Tools Memory card with Normal / Warning / Critical severity colors and physical RAM + swap tooltip details; switched macOS local available memory calculation to `host_statistics64` matching Activity Monitor semantics.
+- **Unified 1M default Agent context window & explicit window handling**: Raised the fallback context window for unrecognized or custom-proxy models to 1M (bumping history cache version to refresh stale entries), preserved explicit context windows reported by `/context` across subsequent assistant turns regardless of bracket suffixes (e.g. `[200k]` / `[2m]`), and added bracketed window parsing for OpenCode models.
+- **Fix single `Esc` key unresponsive under Windows ConPTY**: Encoded standalone `0x1b` (`Esc`) as a full `win32-input-mode` key-down/key-up record in both local PTY and daemon `SessionManager` writers so ConPTY does not stall in escape-sequence state (fixing closing overlays such as Claude Code `/config`), while passing multi-byte VT sequences through unchanged.
+- **Fix fresh Agent panes falsely binding to old sessions**: Treated OSC titles matching the workspace folder name (e.g. `Antigravity · <folder>`) as generic and restricted non-recent session OSC matching to exact or prefix matches, preventing newly opened Agent panes from binding to unrelated older sessions.
+- **Fix macOS clipboard file reference URL (`file:///.file/id=...`) resolution**: Resolved `public.file-url` entries via `NSURL.filePathURL` on macOS before falling back to string URL parsing, rejected unresolved `/.file/id=` paths, preserved `NSFilenamesPboardType` fallback when `pasteboardItems` is nil, and fixed `isKindOfClass:` Objective-C `BOOL` return handling.
+
 ## 1.6.8
 
 ### 新增与优化
