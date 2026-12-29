@@ -1044,8 +1044,15 @@ impl HostToolsView {
             )
     }
     fn meter(label: impl Into<SharedString>, pct: f32, value: String) -> gpui::Div {
+        Self::meter_colored(label, pct, crate::theme::usage_color(pct), value)
+    }
+    fn meter_colored(
+        label: impl Into<SharedString>,
+        pct: f32,
+        col: gpui::Hsla,
+        value: String,
+    ) -> gpui::Div {
         let th = cur();
-        let col = crate::theme::usage_color(pct);
         div()
             .flex()
             .items_center()
@@ -1287,12 +1294,21 @@ impl HostToolsView {
                     .into_any_element()
                 };
                 v.push(cpu_card);
-                let mut mem = Self::card(
-                    t("hosttools.mem"),
-                    IconName::MemoryStick,
-                    Some(format!("{:.0}%", mp * 100.)),
-                )
-                .child(Self::meter(
+                let mem_badge = if let Some(p) = m.mem_pressure {
+                    format!("{:.0}% · {}", p.frac * 100., t(p.level.label_key()))
+                } else {
+                    format!("{:.0}%", mp * 100.)
+                };
+                let mut mem = Self::card(t("hosttools.mem"), IconName::MemoryStick, Some(mem_badge));
+                if let Some(p) = m.mem_pressure {
+                    mem = mem.child(Self::meter_colored(
+                        t("hosttools.mem_pressure"),
+                        p.frac,
+                        crate::theme::pressure_color(p.level),
+                        format!("{:.0}% ({})", p.frac * 100., t(p.level.label_key())),
+                    ));
+                }
+                mem = mem.child(Self::meter(
                     "RAM",
                     mp,
                     format!("{} / {}", kb(used), kb(m.mem_total_kb)),

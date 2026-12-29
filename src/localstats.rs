@@ -5,6 +5,10 @@ use std::sync::{LazyLock, Mutex};
 
 use sysinfo::{Disks, Networks, ProcessesToUpdate, System};
 
+use crate::hosttools::MemPressure;
+#[cfg(target_os = "macos")]
+use crate::hosttools::MemPressureLevel;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub cpus: usize,
@@ -12,6 +16,7 @@ pub struct Snapshot {
     pub cpu_pct: f32,
     pub mem_total: u64,
     pub mem_avail: u64,
+    pub mem_pressure: Option<MemPressure>,
     pub swap_total: u64,
     pub swap_free: u64,
     pub uptime_secs: u64,
@@ -46,12 +51,21 @@ pub fn monitor_text(s: &Snapshot) -> String {
     let _ = write!(o, "{load:.2} {load:.2} {load:.2} 1/1 1\n---\n");
     let _ = write!(
         o,
-        "MemTotal: {} kB\nMemAvailable: {} kB\nSwapTotal: {} kB\nSwapFree: {} kB\n---\n",
+        "MemTotal: {} kB\nMemAvailable: {} kB\nSwapTotal: {} kB\nSwapFree: {} kB\n",
         s.mem_total / 1024,
         s.mem_avail / 1024,
         s.swap_total / 1024,
         s.swap_free / 1024
     );
+    if let Some(p) = s.mem_pressure {
+        let pct = (p.frac * 100.0).round().clamp(0.0, 100.0) as u64;
+        let _ = writeln!(
+            o,
+            "MemPressure: {pct}\nMemPressureLevel: {}",
+            p.level.raw()
+        );
+    }
+    o.push_str("---\n");
     o.push_str("Filesystem 1024-blocks Used Available Capacity Mounted on\n");
     for (name, total, avail, mount) in &s.disks {
         if *total == 0 {
@@ -110,31 +124,133 @@ pub fn net_text(s: &Snapshot) -> String {
 struct Sampler {
     sys: System,
     nets: Networks,
+    #[cfg(target_os = "macos")]
+    mac_host_port: libc::mach_port_t,
+    #[cfg(target_os = "macos")]
+    page_size: u64,
 }
 static SAMPLER: LazyLock<Mutex<Sampler>> = LazyLock::new(|| {
     Mutex::new(Sampler {
         sys: System::new(),
         nets: Networks::new(),
+        #[cfg(target_os = "macos")]
+        mac_host_port: {
+            #[allow(deprecated)]
+            unsafe {
+                libc::mach_host_self()
+            }
+        },
+        #[cfg(target_os = "macos")]
+        page_size: unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64,
     })
 });
+
+#[cfg(target_os = "macos")]
+fn sysctl_i32(name: &[u8]) -> Option<i32> {
+    debug_assert!(name.ends_with(b"\0"));
+    let mut val: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr() as *const libc::c_char,
+            &mut val as *mut libc::c_int as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == std::mem::size_of::<libc::c_int>()).then_some(val as i32)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_mem_pressure() -> Option<MemPressure> {
+    // `kern.memorystatus_level` reports remaining free percentage (0–100); pressure is its complement.
+    let free_pct = sysctl_i32(b"kern.memorystatus_level\0")?.clamp(0, 100);
+    let frac = (100 - free_pct) as f32 / 100.0;
+    let raw_level = sysctl_i32(b"kern.memorystatus_vm_pressure_level\0").unwrap_or(0);
+    Some(MemPressure {
+        frac,
+        level: MemPressureLevel::from_raw(raw_level, frac),
+    })
+}
+
+/// Activity Monitor style available memory (`mem_total - (app + wired + compressed)`).
+/// Avoids `sysinfo 0.31`'s formula on macOS which subtracts `compressor_page_count` from `inactive_count`.
+#[cfg(target_os = "macos")]
+fn macos_mem_available(port: libc::mach_port_t, page_size: u64, mem_total: u64) -> Option<u64> {
+    let mut count: libc::mach_msg_type_number_t = libc::HOST_VM_INFO64_COUNT as _;
+    let mut stat: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::host_statistics64(
+            port,
+            libc::HOST_VM_INFO64,
+            &mut stat as *mut libc::vm_statistics64 as *mut _,
+            &mut count,
+        )
+    };
+    if rc != libc::KERN_SUCCESS {
+        return None;
+    }
+    let app_pages = u64::from(stat.internal_page_count).saturating_sub(u64::from(stat.purgeable_count));
+    let used_pages = app_pages
+        .saturating_add(u64::from(stat.wire_count))
+        .saturating_add(u64::from(stat.compressor_page_count));
+    Some(mem_total.saturating_sub(used_pages.saturating_mul(page_size)))
+}
+
+fn mem_metrics(sampler: &Sampler) -> (u64, u64, Option<MemPressure>) {
+    let total = sampler.sys.total_memory();
+    #[cfg(target_os = "macos")]
+    {
+        let avail = macos_mem_available(sampler.mac_host_port, sampler.page_size, total)
+            .unwrap_or_else(|| sampler.sys.available_memory());
+        return (total, avail, macos_mem_pressure());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (total, sampler.sys.available_memory(), None)
+    }
+}
 
 /// 采一次样。CPU 占用靠两次采样之间的差值，所以第一次返回 0。
 pub fn snapshot() -> Snapshot {
     let mut g = SAMPLER.lock().unwrap_or_else(|e| e.into_inner());
-    let Sampler { sys, nets } = &mut *g;
+    let Sampler { sys, nets, .. } = &mut *g;
     sys.refresh_cpu_usage();
     sys.refresh_memory();
     sys.refresh_processes(ProcessesToUpdate::All);
     nets.refresh_list();
     nets.refresh();
     let disks = Disks::new_with_refreshed_list();
+    let cpus = sys.cpus().len().max(1);
+    let cpu_pct = sys.global_cpu_usage();
+    let swap_total = sys.total_swap();
+    let swap_free = sys.free_swap();
+    let procs = sys
+        .processes()
+        .iter()
+        .map(|(pid, p)| {
+            (
+                pid.as_u32(),
+                p.name().to_string_lossy().into_owned(),
+                p.cpu_usage() / cpus as f32,
+                p.memory(),
+            )
+        })
+        .collect();
+    let nets_vec = nets
+        .iter()
+        .map(|(n, d)| (n.clone(), d.total_received(), d.total_transmitted()))
+        .collect();
+    let (mem_total, mem_avail, mem_pressure) = mem_metrics(&*g);
     Snapshot {
-        cpus: sys.cpus().len().max(1),
-        cpu_pct: sys.global_cpu_usage(),
-        mem_total: sys.total_memory(),
-        mem_avail: sys.available_memory(),
-        swap_total: sys.total_swap(),
-        swap_free: sys.free_swap(),
+        cpus,
+        cpu_pct,
+        mem_total,
+        mem_avail,
+        mem_pressure,
+        swap_total,
+        swap_free,
         uptime_secs: System::uptime(),
         disks: disks
             .iter()
@@ -147,22 +263,8 @@ pub fn snapshot() -> Snapshot {
                 )
             })
             .collect(),
-        procs: sys
-            .processes()
-            .iter()
-            .map(|(pid, p)| {
-                (
-                    pid.as_u32(),
-                    p.name().to_string_lossy().into_owned(),
-                    p.cpu_usage() / sys.cpus().len().max(1) as f32,
-                    p.memory(),
-                )
-            })
-            .collect(),
-        nets: nets
-            .iter()
-            .map(|(n, d)| (n.clone(), d.total_received(), d.total_transmitted()))
-            .collect(),
+        procs,
+        nets: nets_vec,
         load: load_avg(),
     }
 }
@@ -182,13 +284,19 @@ pub fn snapshot_light() -> Snapshot {
     sys.refresh_cpu_usage();
     sys.refresh_memory();
     let disks = Disks::new_with_refreshed_list();
+    let cpus = sys.cpus().len().max(1);
+    let cpu_pct = sys.global_cpu_usage();
+    let swap_total = sys.total_swap();
+    let swap_free = sys.free_swap();
+    let (mem_total, mem_avail, mem_pressure) = mem_metrics(&*g);
     Snapshot {
-        cpus: sys.cpus().len().max(1),
-        cpu_pct: sys.global_cpu_usage(),
-        mem_total: sys.total_memory(),
-        mem_avail: sys.available_memory(),
-        swap_total: sys.total_swap(),
-        swap_free: sys.free_swap(),
+        cpus,
+        cpu_pct,
+        mem_total,
+        mem_avail,
+        mem_pressure,
+        swap_total,
+        swap_free,
         uptime_secs: System::uptime(),
         disks: disks
             .iter()
@@ -270,6 +378,7 @@ mod tests {
             cpu_pct: 25.0,
             mem_total: 16 << 30,
             mem_avail: 6 << 30,
+            mem_pressure: None,
             swap_total: 2 << 30,
             swap_free: 1 << 30,
             uptime_secs: 90_000,
@@ -333,5 +442,21 @@ mod tests {
     fn live_snapshot_has_something() {
         let s = snapshot();
         assert!(s.cpus >= 1 && s.mem_total > 0);
+        if cfg!(target_os = "macos") {
+            let p = s.mem_pressure.expect("macOS should report memory pressure");
+            assert!((0.0..=1.0).contains(&p.frac));
+        }
+    }
+    #[test]
+    fn monitor_text_round_trips_mem_pressure() {
+        let mut s = sample();
+        s.mem_pressure = Some(MemPressure {
+            frac: 0.34,
+            level: crate::hosttools::MemPressureLevel::Normal,
+        });
+        let m = parse_monitor(&monitor_text(&s));
+        let p = m.mem_pressure.expect("pressure should round-trip");
+        assert!((p.frac - 0.34).abs() < 0.01);
+        assert_eq!(p.level, crate::hosttools::MemPressureLevel::Normal);
     }
 }

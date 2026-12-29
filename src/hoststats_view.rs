@@ -46,10 +46,14 @@ fn label(text: &'static str) -> gpui::Div {
         .child(t(text))
 }
 
-/// Optional caption, a ring and its number.
-fn ring_item(caption: Option<&'static str>, frac: Option<f32>, text: String) -> gpui::Div {
+/// Optional caption, a ring with explicit color, and its number.
+fn ring_item_colored(
+    caption: Option<&'static str>,
+    frac: Option<f32>,
+    col: gpui::Hsla,
+    text: String,
+) -> gpui::Div {
     let th = cur();
-    let col = frac.map_or(c(th.overlay1), theme::usage_color);
     div()
         .flex()
         .items_center()
@@ -58,6 +62,13 @@ fn ring_item(caption: Option<&'static str>, frac: Option<f32>, text: String) -> 
         .children(caption.map(label))
         .child(ui::ring(frac.unwrap_or(0.), col))
         .child(num(text, c(th.subtext)))
+}
+
+/// Optional caption, a ring and its number.
+fn ring_item(caption: Option<&'static str>, frac: Option<f32>, text: String) -> gpui::Div {
+    let th = cur();
+    let col = frac.map_or(c(th.overlay1), theme::usage_color);
+    ring_item_colored(caption, frac, col, text)
 }
 
 /// Multi-line hover text with the numbers the bar has no room for.
@@ -69,7 +80,28 @@ fn tooltip_text(spec: &Spec, s: &HostStats) -> String {
     if s.has_metrics() {
         let cpu = s.cpu_pct.map_or("—".to_string(), |p| format!("{p:.0}%"));
         lines.push(tf("hoststats.tip_cpu", &[("pct", &cpu), ("n", &s.cpus)]));
-        if let Some(m) = s.mem_frac() {
+        if let Some(p) = s.mem_pressure {
+            lines.push(tf(
+                "hoststats.tip_mem_pressure",
+                &[
+                    ("pct", &pct_text(p.frac)),
+                    ("level", &t(p.level.label_key())),
+                ],
+            ));
+            if s.mem_total_kb > 0 {
+                lines.push(tf(
+                    "hoststats.tip_mem_swap",
+                    &[
+                        (
+                            "used",
+                            &hoststats::fmt_kb(s.mem_total_kb.saturating_sub(s.mem_avail_kb)),
+                        ),
+                        ("total", &hoststats::fmt_kb(s.mem_total_kb)),
+                        ("swap", &hoststats::fmt_kb(s.swap_used_kb)),
+                    ],
+                ));
+            }
+        } else if let Some(m) = s.mem_frac() {
             lines.push(tf(
                 "hoststats.tip_mem",
                 &[
@@ -145,7 +177,14 @@ impl Root {
                 s.cpu_pct.map(|p| p / 100.),
                 s.cpu_pct.map_or("—".into(), |p| format!("{p:.0}%")),
             ));
-            if let Some(m) = s.mem_frac() {
+            if let Some(p) = s.mem_pressure {
+                items.push(ring_item_colored(
+                    (tier >= 3).then_some("hoststats.mem_pressure"),
+                    Some(p.frac),
+                    theme::pressure_color(p.level),
+                    pct_text(p.frac),
+                ));
+            } else if let Some(m) = s.mem_frac() {
                 items.push(ring_item(
                     (tier >= 3).then_some("hoststats.mem"),
                     Some(m),

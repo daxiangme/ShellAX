@@ -179,12 +179,56 @@ impl Tab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemPressureLevel {
+    Normal,
+    Warning,
+    Critical,
+}
+
+impl MemPressureLevel {
+    pub fn from_raw(raw: i32, frac: f32) -> Self {
+        match raw {
+            1 => Self::Normal,
+            2 => Self::Warning,
+            4 => Self::Critical,
+            _ if frac > 0.9 => Self::Critical,
+            _ if frac > 0.7 => Self::Warning,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn raw(self) -> i32 {
+        match self {
+            Self::Normal => 1,
+            Self::Warning => 2,
+            Self::Critical => 4,
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Normal => "hoststats.pressure_normal",
+            Self::Warning => "hoststats.pressure_warning",
+            Self::Critical => "hoststats.pressure_critical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemPressure {
+    /// 0.0–1.0 pressure share (on macOS, derived from `100 - kern.memorystatus_level`).
+    pub frac: f32,
+    pub level: MemPressureLevel,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Monitor {
     pub load: [f32; 3],
     pub cpus: u32,
     pub mem_total_kb: u64,
     pub mem_avail_kb: u64,
+    pub mem_pressure: Option<MemPressure>,
     pub swap_total_kb: u64,
     pub swap_free_kb: u64,
     pub disks: Vec<Disk>,
@@ -348,6 +392,7 @@ pub fn parse_win_monitor(out: &str) -> Option<WinMonitorSample> {
             cpus: w.cpus,
             mem_total_kb: w.mem_total_kb,
             mem_avail_kb: w.mem_avail_kb,
+            mem_pressure: None,
             swap_total_kb: w.swap_total_kb,
             swap_free_kb: w.swap_free_kb,
             disks,
@@ -368,6 +413,8 @@ pub fn parse_monitor(out: &str) -> Monitor {
         }
     }
     if let Some(mi) = parts.next() {
+        let mut pressure_pct: Option<u64> = None;
+        let mut pressure_raw: Option<i32> = None;
         for line in mi.lines() {
             let mut it = line.split_whitespace();
             let (k, v) = (
@@ -377,10 +424,19 @@ pub fn parse_monitor(out: &str) -> Monitor {
             match k {
                 "MemTotal:" => m.mem_total_kb = v,
                 "MemAvailable:" => m.mem_avail_kb = v,
+                "MemPressure:" => pressure_pct = Some(v.min(100)),
+                "MemPressureLevel:" => pressure_raw = Some(v as i32),
                 "SwapTotal:" => m.swap_total_kb = v,
                 "SwapFree:" => m.swap_free_kb = v,
                 _ => {}
             }
+        }
+        if let Some(pct) = pressure_pct {
+            let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
+            m.mem_pressure = Some(MemPressure {
+                frac,
+                level: MemPressureLevel::from_raw(pressure_raw.unwrap_or(0), frac),
+            });
         }
     }
     if let Some(df) = parts.next() {

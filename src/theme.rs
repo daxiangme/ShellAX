@@ -1412,6 +1412,15 @@ pub fn usage_color(frac: f32) -> gpui::Hsla {
         c(th.success)
     }
 }
+/// 内存压力等级状态色：正常成功色、警告警告色、严重错误色。
+pub fn pressure_color(level: ssh_term_proto::hosttools::MemPressureLevel) -> gpui::Hsla {
+    let th = cur();
+    match level {
+        ssh_term_proto::hosttools::MemPressureLevel::Normal => c(th.success),
+        ssh_term_proto::hosttools::MemPressureLevel::Warning => c(th.warning),
+        ssh_term_proto::hosttools::MemPressureLevel::Critical => c(th.error),
+    }
+}
 /// 延迟状态色：低于 100ms 成功色，100–300ms 警告色，更高或超时（None）错误色。
 pub fn latency_color(ms: Option<u32>) -> gpui::Hsla {
     let th = cur();

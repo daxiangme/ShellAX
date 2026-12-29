@@ -10,6 +10,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::hosttools::{self, Tab};
+pub use crate::hosttools::{MemPressure, MemPressureLevel};
 use crate::ssh::Conn;
 
 /// Seconds between samples of the active pane's host.
@@ -60,6 +61,9 @@ pub fn host_stats_from_win_json(out: &str, latency_ms: Option<u32>) -> Option<Ho
         load: None,
         mem_total_kb: mon.mem_total_kb,
         mem_avail_kb: mon.mem_avail_kb,
+        mem_pressure: mon.mem_pressure,
+        swap_total_kb: mon.swap_total_kb,
+        swap_used_kb: mon.swap_total_kb.saturating_sub(mon.swap_free_kb),
         disk,
         latency_ms,
         timed_out: false,
@@ -148,6 +152,10 @@ pub struct HostStats {
     pub load: Option<[f32; 3]>,
     pub mem_total_kb: u64,
     pub mem_avail_kb: u64,
+    /// Present on macOS local hosts, where memory pressure reflects actual VM health better than RAM %.
+    pub mem_pressure: Option<MemPressure>,
+    pub swap_total_kb: u64,
+    pub swap_used_kb: u64,
     pub disk: Option<DiskUse>,
     /// Median of the last three probes; `None` for local panes or when the last probe timed out.
     pub latency_ms: Option<u32>,
@@ -169,6 +177,9 @@ impl HostStats {
             load: None,
             mem_total_kb: 0,
             mem_avail_kb: 0,
+            mem_pressure: None,
+            swap_total_kb: 0,
+            swap_used_kb: 0,
             disk: None,
             latency_ms: None,
             timed_out: false,
@@ -368,6 +379,9 @@ async fn sample_remote(key: &str, conn: &Conn) -> Result<HostStats, String> {
         load: linux.then_some(mon.load),
         mem_total_kb: mon.mem_total_kb,
         mem_avail_kb: mon.mem_avail_kb,
+        mem_pressure: mon.mem_pressure,
+        swap_total_kb: mon.swap_total_kb,
+        swap_used_kb: mon.swap_total_kb.saturating_sub(mon.swap_free_kb),
         disk,
         latency_ms,
         timed_out: false,
@@ -420,6 +434,9 @@ pub fn refresh_local(max_age: Duration) -> HostStats {
         }),
         mem_total_kb: snap.mem_total / 1024,
         mem_avail_kb: snap.mem_avail / 1024,
+        mem_pressure: snap.mem_pressure,
+        swap_total_kb: snap.swap_total / 1024,
+        swap_used_kb: snap.swap_total.saturating_sub(snap.swap_free) / 1024,
         disk,
         latency_ms: None,
         timed_out: false,
