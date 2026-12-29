@@ -382,8 +382,9 @@ pub fn spawn_local_with_pane_env(
                 match msg {
                     BackendMsg::Close => break,
                     BackendMsg::Input(b) => {
-                        // ConPTY 以 win32-input-mode 启动。Ctrl+C 要写成按键记录（结尾是 `_`），
-                        // 才会变成 CTRL_C_EVENT。结尾写成 `u` 时这段记录会被丢掉。
+                        // ConPTY 以 win32-input-mode 启动。裸 0x03（Ctrl+C）不会触发 CTRL_C_EVENT，
+                        // 裸 0x1b（Esc）也会让 ConPTY 的 VT 输入状态机停在 Escape 状态等待后续字节；
+                        // 需改写为 win32-input-mode 按键记录（结尾必须是 `_`，写成 `u` 会被丢掉）。
                         #[cfg(windows)]
                         let b = conpty_input(b);
                         let _ = writer.write_all(&b);
@@ -404,15 +405,17 @@ pub fn spawn_local_with_pane_env(
     Ok(session)
 }
 
-/// Ctrl+C 的 win32-input-mode 记录：按下再松开。
-/// VK_C=67，扫描码=46，Unicode=ETX(3)，LEFT_CTRL_PRESSED=8。
-/// 结束符必须是 `_`。同样的内容以 `u` 结尾时，ConPTY 会整段丢掉，前台命令收不到中断。
-#[cfg(windows)]
+/// ConPTY（win32-input-mode）特殊控制键的按键记录：按下再松开。
+/// - Ctrl+C (`0x03`): VK_C=67，扫描码=46，Unicode=ETX(3)，LEFT_CTRL_PRESSED=8。
+/// - Esc (`0x1b`): VK_ESCAPE=27，扫描码=1，Unicode=ESC(27)，无修饰键=0。
+///   裸 0x1b 会让 ConPTY 的 VT 输入状态机停在 Escape 状态等待后续序列，导致 Claude Code `/config` 等无法用 Esc 关闭。
+/// 结束符必须是 `_`。同样的内容以 `u` 结尾时，ConPTY 会整段丢掉。
+#[cfg(any(windows, test))]
 fn conpty_input(bytes: Vec<u8>) -> Vec<u8> {
-    if bytes == [0x03] {
-        b"\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_".to_vec()
-    } else {
-        bytes
+    match bytes.as_slice() {
+        [0x03] => b"\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_".to_vec(),
+        [0x1b] => b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_".to_vec(),
+        _ => bytes,
     }
 }
 
@@ -425,11 +428,18 @@ mod cwd_tests {
         assert_eq!(cmd_prompt(Some("$T$G")), "$E]9;9;$P$E\\$T$G");
         assert_eq!(cmd_prompt(Some("")), "$E]9;9;$P$E\\$P$G");
     }
-    #[cfg(windows)]
     #[test]
-    fn ctrl_c_is_a_win32_key_record() {
-        let encoded = super::conpty_input(vec![0x03]);
-        assert_eq!(encoded, b"\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_");
+    fn conpty_encodes_ctrl_c_and_escape_as_win32_key_records() {
+        assert_eq!(
+            super::conpty_input(vec![0x03]),
+            b"\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_"
+        );
+        assert_eq!(
+            super::conpty_input(vec![0x1b]),
+            b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_"
+        );
+        // Multi-byte VT escape sequences and regular input pass through unchanged.
+        assert_eq!(super::conpty_input(b"\x1b[A".to_vec()), b"\x1b[A");
         assert_eq!(super::conpty_input(b"ls\r".to_vec()), b"ls\r");
     }
     #[test]

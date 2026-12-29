@@ -519,12 +519,12 @@ fn commit_chunk(sess: &ManagedSession, pending: &mut Vec<u8>) {
     let _ = sess.out_tx.send(OutputChunk { offset, bytes });
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn conpty_input(bytes: Vec<u8>) -> Vec<u8> {
-    if bytes == [0x03] {
-        b"\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_".to_vec()
-    } else {
-        bytes
+    match bytes.as_slice() {
+        [0x03] => b"\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_".to_vec(),
+        [0x1b] => b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_".to_vec(),
+        _ => bytes,
     }
 }
 
@@ -896,5 +896,19 @@ mod tests {
             std::env::var("OPENCODE_CLI_CONFIG_CONTENT").ok(),
             "plain shell session should not override OPENCODE_CLI_CONFIG_CONTENT"
         );
+    }
+
+    #[test]
+    fn conpty_encodes_ctrl_c_and_escape_as_win32_key_records() {
+        assert_eq!(
+            conpty_input(vec![0x03]),
+            b"\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_"
+        );
+        assert_eq!(
+            conpty_input(vec![0x1b]),
+            b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_"
+        );
+        assert_eq!(conpty_input(b"\x1b[A".to_vec()), b"\x1b[A");
+        assert_eq!(conpty_input(b"ls\r".to_vec()), b"ls\r");
     }
 }
