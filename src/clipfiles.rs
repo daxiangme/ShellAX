@@ -62,7 +62,7 @@ pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
         i += 1;
     }
     let mut s = String::from_utf8(out).ok()?;
-    if !s.starts_with('/') || s.contains('\0') {
+    if !s.starts_with('/') || s.contains('\0') || s.starts_with("/.file/id=") {
         return None;
     }
     if s.len() > 1 && s.ends_with('/') {
@@ -111,15 +111,15 @@ mod imp {
 #[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)]
 mod imp {
-    use objc::runtime::Object;
+    use objc::runtime::{Object, BOOL, NO};
     use objc::{class, msg_send, sel, sel_impl};
     use std::path::PathBuf;
 
-    unsafe fn nsstring(s: &str) -> *mut Object {
+    pub(super) unsafe fn nsstring(s: &str) -> *mut Object {
         let c = std::ffi::CString::new(s).unwrap();
         msg_send![class!(NSString), stringWithUTF8String: c.as_ptr()]
     }
-    unsafe fn to_string(o: *mut Object) -> Option<String> {
+    pub(super) unsafe fn to_string(o: *mut Object) -> Option<String> {
         if o.is_null() {
             return None;
         }
@@ -128,6 +128,33 @@ mod imp {
             return None;
         }
         Some(std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+    }
+
+    pub(super) unsafe fn resolve_file_url(raw: *mut Object) -> Option<PathBuf> {
+        if raw.is_null() {
+            return None;
+        }
+        let url: *mut Object = msg_send![class!(NSURL), URLWithString: raw];
+        if url.is_null() {
+            return None;
+        }
+        let is_file: BOOL = msg_send![url, isFileURL];
+        if is_file == NO {
+            return None;
+        }
+        let path_url: *mut Object = msg_send![url, filePathURL];
+        if path_url.is_null() {
+            return None;
+        }
+        let path: *mut Object = msg_send![path_url, path];
+        let mut s = to_string(path)?;
+        if !s.starts_with('/') || s.contains('\0') || s.starts_with("/.file/id=") {
+            return None;
+        }
+        if s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        Some(PathBuf::from(s))
     }
 
     unsafe fn types(pb: *mut Object) -> Vec<String> {
@@ -160,16 +187,17 @@ mod imp {
             let mut out = Vec::new();
             if has_url {
                 let items: *mut Object = msg_send![pb, pasteboardItems];
-                if items.is_null() {
-                    return None;
-                }
-                let n: usize = msg_send![items, count];
-                let ty = nsstring("public.file-url");
-                for i in 0..n {
-                    let item: *mut Object = msg_send![items, objectAtIndex: i];
-                    let s: *mut Object = msg_send![item, stringForType: ty];
-                    if let Some(p) = to_string(s).and_then(|u| super::file_url_to_path(&u)) {
-                        out.push(p);
+                if !items.is_null() {
+                    let n: usize = msg_send![items, count];
+                    let ty = nsstring("public.file-url");
+                    for i in 0..n {
+                        let item: *mut Object = msg_send![items, objectAtIndex: i];
+                        let s: *mut Object = msg_send![item, stringForType: ty];
+                        let resolved = resolve_file_url(s)
+                            .or_else(|| to_string(s).and_then(|u| super::file_url_to_path(&u)));
+                        if let Some(p) = resolved {
+                            out.push(p);
+                        }
                     }
                 }
             }
@@ -177,8 +205,8 @@ mod imp {
                 let arr: *mut Object =
                     msg_send![pb, propertyListForType: nsstring("NSFilenamesPboardType")];
                 if !arr.is_null() {
-                    let is_arr: bool = msg_send![arr, isKindOfClass: class!(NSArray)];
-                    if is_arr {
+                    let is_arr: BOOL = msg_send![arr, isKindOfClass: class!(NSArray)];
+                    if is_arr != NO {
                         let n: usize = msg_send![arr, count];
                         for i in 0..n {
                             let s: *mut Object = msg_send![arr, objectAtIndex: i];
@@ -221,9 +249,41 @@ mod tests {
         );
         assert!(file_url_to_path("hello").is_none());
         assert!(file_url_to_path("file://host/x").is_none());
+        assert!(file_url_to_path("file:///.file/id=6571367.15051692").is_none());
         assert_eq!(
             file_url_to_path("file:///Users/a/My%20Dir/").unwrap(),
             PathBuf::from("/Users/a/My Dir")
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(unexpected_cfgs)]
+    fn macos_resolves_file_reference_url() {
+        use objc::runtime::Object;
+        use objc::{class, msg_send, sel, sel_impl};
+
+        let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let expected = std::fs::canonicalize(&target).unwrap();
+
+        unsafe {
+            let path_ns = imp::nsstring(target.to_str().unwrap());
+            let file_url: *mut Object = msg_send![class!(NSURL), fileURLWithPath: path_ns];
+            assert!(!file_url.is_null());
+            let ref_url: *mut Object = msg_send![file_url, fileReferenceURL];
+            assert!(!ref_url.is_null());
+            let ref_str: *mut Object = msg_send![ref_url, absoluteString];
+            let ref_text = imp::to_string(ref_str).unwrap();
+            assert!(
+                ref_text.starts_with("file:///.file/id="),
+                "unexpected fileReferenceURL: {ref_text}"
+            );
+
+            let resolved = imp::resolve_file_url(ref_str).unwrap();
+            assert_eq!(std::fs::canonicalize(resolved).unwrap(), expected);
+
+            let http_str = imp::nsstring("https://example.com/a");
+            assert!(imp::resolve_file_url(http_str).is_none());
+        }
     }
 }
