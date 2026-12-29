@@ -1068,24 +1068,10 @@ pub fn screen_context_usage(screen: &str) -> Option<ScreenContextUsage> {
 
     // 3. Conservative fallback: explicit `context`/`ctx` token count (never bare thinking/output tokens).
     let lower_screen = screen.to_ascii_lowercase();
-    let mut est_window = if lower_screen.contains("[1m]")
-        || lower_screen.contains("gemini")
-        || lower_screen.contains("opus-5")
-        || lower_screen.contains("opus-4.7")
-        || lower_screen.contains("opus-4-7")
-        || lower_screen.contains("opus-4.6")
-        || lower_screen.contains("opus-4-6")
-        || lower_screen.contains("sonnet-5")
-        || lower_screen.contains("sonnet-4.7")
-        || lower_screen.contains("sonnet-4-7")
-        || lower_screen.contains("sonnet-4.6")
-        || lower_screen.contains("sonnet-4-6")
-        || lower_screen.contains("fable-5")
-        || lower_screen.contains("haiku-5")
-    {
-        1_000_000.0
+    let mut est_window = if lower_screen.contains("[2m]") {
+        2_000_000.0
     } else {
-        200_000.0
+        1_000_000.0
     };
     for &line in &tail {
         let lower = line.to_lowercase();
@@ -2423,13 +2409,13 @@ fn records_from_jobs(jobs: &std::path::Path) -> Vec<ClaudeRecord> {
 }
 
 /// Context window in tokens. Model ids look like `deepseek-flash[1M]` or
-/// `claude-sonnet[200k]`. The largest tag wins, so a later mention of the
-/// 200k default does not shrink a 1M model. With no tag, the fallback is
-/// Claude's 200k window.
+/// `claude-sonnet[200k]`. The largest explicit tag/field wins, so a later mention
+/// of a smaller tag does not shrink a 1M model. With no explicit tag or window
+/// field, the unified default fallback is 1M.
 fn context_window(text: &str) -> u64 {
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
-    let mut window = 200_000u64;
+    let mut window = 0u64;
     let mut i = 0;
     while i + 3 < bytes.len() {
         if bytes[i] == b'[' {
@@ -2468,7 +2454,7 @@ fn context_window(text: &str) -> u64 {
             }
         }
     }
-    window
+    if window > 0 { window } else { 1_000_000 }
 }
 
 fn last_context_used(path: &std::path::Path) -> Option<u64> {
@@ -2744,6 +2730,8 @@ Completed
         );
         std::fs::write(job.join("state.json"), &state).unwrap();
         assert_eq!(context_window(&state), 1_000_000);
+        assert_eq!(context_window(r#"{"name":"plain","model":"claude-sonnet"}"#), 1_000_000);
+        assert_eq!(context_window(r#"{"name":"explicit","model":"claude-sonnet[200k]"}"#), 200_000);
         assert_eq!(last_context_used(&transcript), Some(1_050_000));
         let rows = records_from_jobs(&dir);
         assert_eq!(rows.len(), 1);
@@ -2821,10 +2809,11 @@ Completed
             scrolled.push_str(&format!("normal output line {i}\n"));
         }
         assert_eq!(context_usage(&scrolled), None);
-        // Explicit `ctx` token readout without ratio still works.
+        // Explicit `ctx` token readout without ratio defaults to a 1M window.
         let ctx_tok = screen_context_usage("ctx: 45k tokens").expect("ctx tok");
         assert_eq!(ctx_tok.short_label, "45k");
         assert_eq!(ctx_tok.bar_label, "45k tok");
+        assert_eq!(ctx_tok.window_tokens, Some(1_000_000));
     }
 
     #[test]

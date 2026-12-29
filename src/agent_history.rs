@@ -16,7 +16,8 @@ use serde_json::Value;
 const HEAD_BYTES: u64 = 64 * 1024;
 const TAIL_BYTES: u64 = 128 * 1024;
 const TAIL_EXPAND_BYTES: [u64; 2] = [512 * 1024, 2 * 1024 * 1024];
-const CACHE_VERSION: u32 = 7;
+const CACHE_VERSION: u32 = 8;
+const DEFAULT_CONTEXT_WINDOW: u64 = 1_000_000;
 
 /// One subscription quota window (e.g. 5-hour rolling window or 7-day weekly window).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1616,29 +1617,16 @@ fn claude_model_context_window_with_overrides(
     }
     if ml.contains("[2m]") || ml.contains("2m") {
         2_000_000
-    } else if ml.contains("[1m]")
-        || ml.contains("1m")
-        || ml.contains("opus-4-7")
-        || ml.contains("opus-4.7")
-        || ml.contains("opus-4-6")
-        || ml.contains("opus-4.6")
-        || ml.contains("opus-4-5")
-        || ml.contains("opus-4.5")
-        || ml.contains("opus-5")
-        || ml.contains("sonnet-4-7")
-        || ml.contains("sonnet-4.7")
-        || ml.contains("sonnet-4-6")
-        || ml.contains("sonnet-4.6")
-        || ml.contains("sonnet-4-5")
-        || ml.contains("sonnet-4.5")
-        || ml.contains("sonnet-5")
-        || ml.contains("fable-5")
-        || ml.contains("haiku-5")
-    {
-        1_000_000
     } else {
-        200_000
+        DEFAULT_CONTEXT_WINDOW
     }
+}
+
+fn normalize_explicit_model_key(raw: &str) -> String {
+    parse_bracket_window(raw)
+        .map(|(base, _)| base)
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| raw.trim().to_ascii_lowercase())
 }
 
 fn claude_model_context_window(model: &str) -> u64 {
@@ -1923,8 +1911,8 @@ pub fn format_model_short(raw: &str) -> String {
 struct CtxParseState {
     used: Option<u64>,
     window: Option<u64>,
-    /// Explicit context window observed from `/context` markdown `(model_lower, window)` so
-    /// subsequent assistant turns for the same API model do not downgrade it back to 200k.
+    /// Explicit context window observed from `/context` markdown `(model_key_lower, window)` so
+    /// subsequent assistant turns for the same API model preserve the exact reported window.
     explicit_window: Option<(Option<String>, u64)>,
     reset: bool,
     continued_in: Option<String>,
@@ -2107,8 +2095,10 @@ fn inspect_claude_ctx(v: &Value, st: &mut CtxParseState) {
                             }
                             if let Some(pw) = cm.parsed_win.filter(|&w| w > 0) {
                                 st.window = Some(pw);
-                                st.explicit_window =
-                                    Some((cm.model_name.map(|s| s.to_ascii_lowercase()), pw));
+                                st.explicit_window = Some((
+                                    cm.model_name.as_deref().map(normalize_explicit_model_key),
+                                    pw,
+                                ));
                             } else if let Some(mw) = cm.model_win {
                                 st.window = Some(mw);
                             }
@@ -2134,11 +2124,11 @@ fn inspect_claude_ctx(v: &Value, st: &mut CtxParseState) {
                 if let Some(model) = model.filter(|s| !s.is_empty()) {
                     st.model = Some(model.to_string());
                     let inferred = claude_model_context_window(model);
-                    let ml = model.to_ascii_lowercase();
+                    let ml = normalize_explicit_model_key(model);
                     let kept_explicit = st.explicit_window.as_ref().and_then(|(em, ew)| {
                         em.as_deref()
                             .is_none_or(|m| m == ml)
-                            .then_some((*ew).max(inferred))
+                            .then_some(*ew)
                     });
                     if let Some(w) = kept_explicit {
                         st.window = Some(w);
@@ -5576,8 +5566,10 @@ fn parse_claude_context_breakdown(path: &Path) -> Option<ContextBreakdown> {
                             }
                             if let Some(pw) = cm.parsed_win.filter(|&w| w > 0) {
                                 last_window = Some(pw);
-                                explicit_window =
-                                    Some((cm.model_name.map(|s| s.to_ascii_lowercase()), pw));
+                                explicit_window = Some((
+                                    cm.model_name.as_deref().map(normalize_explicit_model_key),
+                                    pw,
+                                ));
                             } else if let Some(mw) = cm.model_win {
                                 last_window = Some(mw);
                             }
@@ -5629,11 +5621,11 @@ fn parse_claude_context_breakdown(path: &Path) -> Option<ContextBreakdown> {
                 if let Some(m) = model.filter(|s| !s.is_empty()) {
                     last_model = Some(m.to_string());
                     let inferred = claude_model_context_window(m);
-                    let ml = m.to_ascii_lowercase();
+                    let ml = normalize_explicit_model_key(m);
                     let kept_explicit = explicit_window.as_ref().and_then(|(em, ew)| {
                         em.as_deref()
                             .is_none_or(|em| em == ml)
-                            .then_some((*ew).max(inferred))
+                            .then_some(*ew)
                     });
                     if let Some(w) = kept_explicit {
                         last_window = Some(w);
@@ -6332,6 +6324,9 @@ fn oc_ts_to_secs(raw: i64) -> i64 {
 }
 
 fn oc_model_context_window(model: &str) -> u64 {
+    if let Some((_, w)) = parse_bracket_window(model) {
+        return w;
+    }
     let ml = model.to_ascii_lowercase();
     if ml.contains("[2m]") || ml.contains("-2m") {
         2_000_000
@@ -6346,7 +6341,7 @@ fn oc_model_context_window(model: &str) -> u64 {
     } else if ml.contains("deepseek") {
         128_000
     } else {
-        200_000
+        DEFAULT_CONTEXT_WINDOW
     }
 }
 
@@ -6613,7 +6608,7 @@ fn oc_query_v2_session_details(
                         .model
                         .as_deref()
                         .map(oc_model_context_window)
-                        .unwrap_or(200_000);
+                        .unwrap_or(DEFAULT_CONTEXT_WINDOW);
                     tel.ctx_window = Some(normalize_window_for_used(ctx_used, Some(win)));
                     let (tps, out_tok, ms) = oc_extract_turn_speed(&v, out.saturating_add(reasoning));
                     tel.last_speed_tps_x10 = tps;
@@ -6770,7 +6765,7 @@ fn oc_query_v1_session_details(
                                 .model
                                 .as_deref()
                                 .map(oc_model_context_window)
-                                .unwrap_or(200_000);
+                                .unwrap_or(DEFAULT_CONTEXT_WINDOW);
                             tel.ctx_window = Some(normalize_window_for_used(ctx_used, Some(win)));
                             let (tps, out_tok, ms) =
                                 oc_extract_turn_speed(&v, out.saturating_add(reasoning));
@@ -7857,6 +7852,21 @@ mod tests {
             claude_model_context_window_with_overrides("claude-fable-5-2", &HashMap::new()),
             1_000_000
         );
+        // Unrecognized Claude / custom proxy models default to 1M when no explicit window is set,
+        // while explicit bracket suffixes still override cleanly.
+        assert_eq!(
+            claude_model_context_window_with_overrides("claude-sonnet-4-20250514", &HashMap::new()),
+            1_000_000
+        );
+        assert_eq!(
+            claude_model_context_window_with_overrides("custom-proxy-v1", &HashMap::new()),
+            1_000_000
+        );
+        assert_eq!(
+            claude_model_context_window_with_overrides("custom-proxy-v1[200k]", &HashMap::new()),
+            200_000
+        );
+        assert_eq!(oc_model_context_window("unknown-custom-model"), 1_000_000);
 
         let api_file = proj.join("api-custom-model.jsonl");
         std::fs::write(
@@ -7864,7 +7874,7 @@ mod tests {
             concat!(
                 r#"{"type":"user","sessionId":"api-custom-model","cwd":"/repo","message":{"role":"user","content":"hi"}}"#,
                 "\n",
-                r###"{"type":"user","isMeta":true,"sessionId":"api-custom-model","cwd":"/repo","message":{"role":"user","content":"## Context Usage\n\n**Model:** custom-proxy-v1  \n**Tokens:** 25.5k / 1m (3%)"}}"###,
+                r###"{"type":"user","isMeta":true,"sessionId":"api-custom-model","cwd":"/repo","message":{"role":"user","content":"## Context Usage\n\n**Model:** custom-proxy-v1[2m]  \n**Tokens:** 25.5k / 2m (1%)"}}"###,
                 "\n",
                 r#"{"type":"assistant","message":{"role":"assistant","model":"custom-proxy-v1","usage":{"input_tokens":10000,"cache_read_input_tokens":35000}}}"#,
                 "\n"
@@ -7874,9 +7884,9 @@ mod tests {
         let md3 = std::fs::metadata(&api_file).unwrap();
         let cm3 = cp.parse_file(&api_file, 102, md3.len()).unwrap();
         assert_eq!(cm3.ctx_used, Some(45_000));
-        assert_eq!(cm3.ctx_window, Some(1_000_000));
+        assert_eq!(cm3.ctx_window, Some(2_000_000));
         let bd3 = analyze_context_breakdown("claude", &api_file).expect("api bd");
-        assert_eq!(bd3.window_tokens, 1_000_000);
+        assert_eq!(bd3.window_tokens, 2_000_000);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
