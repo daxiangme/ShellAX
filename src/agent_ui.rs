@@ -406,6 +406,9 @@ pub(crate) struct AgentHub {
     pub selected_keys: HashSet<String>,
     pub last_selected_key: Option<String>,
     pub delete_confirm: Option<DeleteSessionsDialog>,
+    /// Floating Peek preview overlay for a background live Agent pane (does not switch tabs).
+    pub peek_pane: Option<Entity<TermView>>,
+    pub peek_input: Option<Entity<InputState>>,
 }
 
 impl AgentHub {
@@ -511,6 +514,8 @@ impl Default for AgentHub {
             selected_keys: HashSet::new(),
             last_selected_key: None,
             delete_confirm: None,
+            peek_pane: None,
+            peek_input: None,
         }
     }
 }
@@ -1112,6 +1117,119 @@ fn project_has_hidden_running(
             && hidden_states
                 .into_iter()
                 .any(|st| st == Some(AgentState::Working)))
+}
+
+/// Deterministic soft accent color for a sidebar project mark (Herdr Space marks style).
+fn project_mark_color(name: &str, dark: bool) -> Hsla {
+    // 8 balanced hues (blue, cyan, emerald, amber, coral, violet, rose, teal)
+    const DARK_PALETTE: [u32; 8] = [
+        0x5e9eff, 0x38bdf8, 0x34d399, 0xfbbf24, 0xfb923c, 0xa78bfa, 0xf472b6, 0x2dd4bf,
+    ];
+    const LIGHT_PALETTE: [u32; 8] = [
+        0x2563eb, 0x0284c7, 0x059669, 0xd97706, 0xea580c, 0x7c3aed, 0xdb2777, 0x0d9488,
+    ];
+    let mut hash: u32 = 2166136261;
+    for b in name.to_ascii_lowercase().bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    let idx = (hash as usize) % DARK_PALETTE.len();
+    let hex = if dark {
+        DARK_PALETTE[idx]
+    } else {
+        LIGHT_PALETTE[idx]
+    };
+    c(hex)
+}
+
+/// True when `s` looks like a raw UUID (e.g. `27d154c7-5e6d-4c58-a...`) with no human title.
+fn looks_like_raw_uuid(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 16 {
+        return false;
+    }
+    let mut hex = 0usize;
+    let mut dashes = 0usize;
+    for ch in t.chars() {
+        if ch.is_ascii_hexdigit() {
+            hex += 1;
+        } else if ch == '-' {
+            dashes += 1;
+        } else {
+            return false;
+        }
+    }
+    dashes >= 2 && hex >= 12
+}
+
+/// Format a conversation title cleanly, replacing bare UUID fallbacks with a readable label.
+fn friendly_conv_title(raw: &str, agent_id: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || looks_like_raw_uuid(trimmed) {
+        if let Some(aid) = agent_id {
+            return format!("{} · {}", agent::display_name(aid), t("ag.untitled_session"));
+        }
+        return t("ag.untitled_session").to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Render a project visual anchor in the Agent sidebar: color dot, monogram letter, or folder.
+fn render_project_mark(name: &str, mode: &str, has_live: bool, th: &crate::theme::Theme) -> AnyElement {
+    let dark = th.appearance == crate::theme::Appearance::Dark;
+    match mode {
+        "folder" => icon(
+            IconName::Folder,
+            ui::IC_SM,
+            if has_live { c(th.accent) } else { c(th.overlay0) },
+        )
+        .into_any_element(),
+        "letter" => {
+            let col = project_mark_color(name, dark);
+            let ch = name
+                .chars()
+                .find(|c| !c.is_whitespace())
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "P".into());
+            div()
+                .size(px(16.))
+                .flex_shrink_0()
+                .rounded(px(ui::R_SM))
+                .bg(col.opacity(if has_live { 0.22 } else { 0.14 }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(ui::fs_caption()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(col)
+                .child(ch)
+                .into_any_element()
+        }
+        _ => {
+            // Default: Herdr-style subtle color dot
+            let col = project_mark_color(name, dark);
+            div()
+                .size(px(14.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(if has_live { 7. } else { 6. }))
+                        .rounded_full()
+                        .bg(if has_live { col } else { col.opacity(0.68) }),
+                )
+                .into_any_element()
+        }
+    }
+}
+
+/// True when a `TermView` belongs to an Agent session rather than a companion plain shell.
+pub(crate) fn is_agent_pane_view(v: &TermView) -> bool {
+    v.agent_label().is_some()
+        || v.resolved_agent_id().is_some()
+        || v.agent_session_id.is_some()
 }
 
 fn working_status_pill(
@@ -2215,7 +2333,8 @@ impl Root {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let v = tab.focused.read(cx);
+        let pane = Self::primary_agent_pane(tab, cx);
+        let v = pane.read(cx);
         let sid = v.agent_session_id.clone();
         let bound_meta = sid.as_deref().and_then(|id| self.find_session_meta(id));
         let agent = bound_meta
@@ -2272,7 +2391,8 @@ impl Root {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let v = tab.focused.read(cx);
+        let pane = Self::primary_agent_pane(tab, cx);
+        let v = pane.read(cx);
         let Some(raw_aid) = v.resolved_agent_id() else {
             return;
         };
@@ -2350,7 +2470,8 @@ impl Root {
             }
         }
         let active_model = self.tabs.get(self.active).and_then(|tab| {
-            let v = tab.focused.read(cx);
+            let pane = Self::primary_agent_pane(tab, cx);
+            let v = pane.read(cx);
             let bound_meta = v
                 .agent_session_id
                 .as_deref()
@@ -2653,7 +2774,8 @@ impl Root {
         let Some(tab) = self.tabs.get(self.active) else {
             return Some("ag.effort_need_idle");
         };
-        let v = tab.focused.read(cx);
+        let pane = Self::primary_agent_pane(tab, cx);
+        let v = pane.read(cx);
         let pane_aid = v
             .resolved_agent_id()
             .map(|a| agent::normalize_id(&a));
@@ -2683,7 +2805,7 @@ impl Root {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let pane = tab.focused.clone();
+        let pane = Self::primary_agent_pane(tab, cx);
         let screen_txt = pane
             .read(cx)
             .session
@@ -2737,7 +2859,8 @@ impl Root {
             return;
         };
         {
-            let v = tab.focused.read(cx);
+            let pane = Self::primary_agent_pane(tab, cx);
+            let v = pane.read(cx);
             let Some(ref sess) = v.session else {
                 return;
             };
@@ -2800,7 +2923,8 @@ impl Root {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let v = tab.focused.read(cx);
+        let pane = Self::primary_agent_pane(tab, cx);
+        let v = pane.read(cx);
         let sid = v.agent_session_id.clone();
         let bound_meta = sid
             .as_deref()
@@ -2916,7 +3040,8 @@ impl Root {
 
     fn build_model_popover(&self, pos: Point<Pixels>, cx: &App) -> Option<ModelPopover> {
         let tab = self.tabs.get(self.active)?;
-        let v = tab.focused.read(cx);
+        let pane = Self::primary_agent_pane(tab, cx);
+        let v = pane.read(cx);
         let ag_lbl = v.agent_label();
         let state = ag_lbl.as_ref().map(|(_, st)| *st);
         let working = state == Some(AgentState::Working);
@@ -3005,7 +3130,8 @@ impl Root {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let v = tab.focused.read(cx);
+        let pane = Self::primary_agent_pane(tab, cx);
+        let v = pane.read(cx);
         let bound_meta = v
             .agent_session_id
             .as_deref()
@@ -3047,7 +3173,8 @@ impl Root {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let v = tab.focused.read(cx);
+        let pane = Self::primary_agent_pane(tab, cx);
+        let v = pane.read(cx);
         let pane_id = v.pane_id.clone();
         let shell_pid = v
             .session
@@ -3206,8 +3333,9 @@ impl Root {
         let has_local = self
             .tabs
             .get(self.active)
-            .and_then(|t| t.focused.read(cx).session.as_ref())
-            .is_some_and(|s| s.shell_pid().is_some());
+            .map(|t| Self::primary_agent_pane(t, cx))
+            .and_then(|p| p.read(cx).session.as_ref().and_then(|s| s.shell_pid()))
+            .is_some();
         if !has_local {
             return;
         }
@@ -3242,10 +3370,12 @@ impl Root {
                         let has_local = r
                             .tabs
                             .get(r.active)
-                            .and_then(|t| t.focused.read(cx).session.as_ref())
-                            .is_some_and(|s| {
-                                !s.exited.load(std::sync::atomic::Ordering::Acquire)
-                                    && s.shell_pid().is_some()
+                            .map(|t| Self::primary_agent_pane(t, cx))
+                            .is_some_and(|p| {
+                                p.read(cx).session.as_ref().is_some_and(|s| {
+                                    !s.exited.load(std::sync::atomic::Ordering::Acquire)
+                                        && s.shell_pid().is_some()
+                                })
                             });
                         if !has_local {
                             r.agent_hub.pane_tasks_poll_running = false;
@@ -3272,7 +3402,8 @@ impl Root {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let v = tab.focused.read(cx);
+        let pane = Self::primary_agent_pane(tab, cx);
+        let v = pane.read(cx);
         let pane_id = v.pane_id.clone();
         let Some(_shell_pid) = v
             .session
@@ -3501,14 +3632,15 @@ impl Root {
 
     /// Resolve an automatic tab title when the tab name was left unset or auto-generated.
     pub(crate) fn resolve_auto_tab_title(&self, tab: &Tab, cx: &App) -> Option<String> {
-        let v = tab.focused.read(cx);
+        let primary = Self::primary_agent_pane(tab, cx);
+        let v = primary.read(cx);
         let allow_auto = tab.name.is_none() || v.auto_title;
         if let Some(t) = self.resolve_pane_auto_title(v, allow_auto) {
             return Some(t);
         }
         if tab.name.is_none() {
             for leaf in tab.layout.leaves() {
-                if leaf.entity_id() == tab.focused.entity_id() {
+                if leaf.entity_id() == primary.entity_id() {
                     continue;
                 }
                 let lv = leaf.read(cx);
@@ -3551,7 +3683,8 @@ impl Root {
             .and_then(|tk| tk.worktree.as_ref())
             .is_some();
 
-        let pane_cwd = pane_cwd_of(tab.focused.read(cx))
+        let primary = Self::primary_agent_pane(tab, cx);
+        let pane_cwd = pane_cwd_of(primary.read(cx))
             .or_else(|| panes.iter().find_map(|p| pane_cwd_of(p.read(cx))));
 
         let raw_dir = if has_wt {
@@ -4881,6 +5014,24 @@ impl Root {
         let Some(dlg) = self.agent_hub.finish_task.clone() else {
             return;
         };
+        // Pre-flight check BEFORE closing any panes so locked / main / dirty worktrees fail
+        // cleanly without disrupting active terminals.
+        if remove_wt {
+            if let Some(ref wt) = dlg.task.worktree {
+                if let Err(e) =
+                    worktree::preflight_remove_worktree(&dlg.task.repo, wt, dlg.force, false)
+                {
+                    self.toast_kind(ToastKind::Error, e, cx);
+                    return;
+                }
+            }
+        }
+        self.agent_hub.finish_task = None;
+        // Close the task tab first so any agent / companion shell holding the worktree directory
+        // or files exits before `git worktree remove` deletes the checkout.
+        if dlg.tab_idx < self.tabs.len() {
+            self.close_tab(dlg.tab_idx, window, cx);
+        }
         if remove_wt {
             if let Some(ref wt) = dlg.task.worktree {
                 match worktree::remove_worktree(&dlg.task.repo, wt, dlg.force, false) {
@@ -4901,14 +5052,9 @@ impl Root {
                     }
                     Err(e) => {
                         self.toast_kind(ToastKind::Error, e, cx);
-                        return;
                     }
                 }
             }
-        }
-        self.agent_hub.finish_task = None;
-        if dlg.tab_idx < self.tabs.len() {
-            self.close_tab(dlg.tab_idx, window, cx);
         }
         cx.notify();
     }
@@ -5816,7 +5962,7 @@ impl Root {
                 self.tabs
                     .get(self.active)
                     .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
-                    .and_then(|t| t.focused.read(cx).agent_session_id.clone())
+                    .and_then(|t| Self::primary_agent_pane(t, cx).read(cx).agent_session_id.clone())
             })
             .flatten();
 
@@ -5941,7 +6087,7 @@ impl Root {
                 self.tabs
                     .get(self.active)
                     .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
-                    .and_then(|t| t.focused.read(cx).agent_session_id.clone())
+                    .and_then(|t| Self::primary_agent_pane(t, cx).read(cx).agent_session_id.clone())
             })
             .flatten();
         let now_secs = agent_history::now_unix_secs();
@@ -6271,6 +6417,7 @@ impl Root {
             live_tab: Option<usize>,
             live_state: Option<AgentState>,
             working_secs: Option<u64>,
+            companion_terminals: usize,
             has_worktree: bool,
             selected: bool,
             meta: Option<SessionMeta>,
@@ -6531,7 +6678,7 @@ impl Root {
                 self.tabs
                     .get(self.active)
                     .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
-                    .map(|t| t.focused.entity_id())
+                    .map(|t| Self::primary_agent_pane(t, cx).entity_id())
             })
             .flatten();
         let att_items = attention::collect(self, cx);
@@ -6695,7 +6842,7 @@ impl Root {
                 self.tabs
                     .get(self.active)
                     .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
-                    .and_then(|t| t.focused.read(cx).agent_session_id.clone())
+                    .and_then(|t| Self::primary_agent_pane(t, cx).read(cx).agent_session_id.clone())
             })
             .flatten();
 
@@ -6775,13 +6922,14 @@ impl Root {
                     .or(meta.cwd.as_deref()),
             );
 
-            let title = if meta.title.is_some() || meta.first_prompt.is_some() {
+            let raw_title = if meta.title.is_some() || meta.first_prompt.is_some() {
                 meta.display_title().to_string()
             } else if let Some(lt) = live.as_ref().map(|r| r.title.as_str()).filter(|s| !s.is_empty()) {
                 lt.to_string()
             } else {
                 meta.display_title().to_string()
             };
+            let title = friendly_conv_title(&raw_title, Some(&meta.agent));
 
             let age = agent_history::relative_time_short(meta.updated, now_secs);
             let cwd_short = meta
@@ -6802,39 +6950,49 @@ impl Root {
             tip_parts.push(age.clone());
             let tip_text = format!("{title}\n{cwd_short}  ·  {}", tip_parts.join(" · "));
 
-            let (live_pane, live_tab, live_state, working_secs, has_worktree, selected, nav) =
-                if let Some(r) = live {
-                    if matches!(r.state, AgentState::Blocked) {
-                        entry.has_attention = true;
-                    }
-                    if matches!(r.state, AgentState::Working) {
-                        entry.has_running = true;
-                    }
-                    entry.has_live = true;
-                    entry.first_live_tab = entry.first_live_tab.min(r.tab);
-                    let sel = r.selected || focused_sid.as_deref() == Some(meta.id.as_str());
-                    let p = r.pane.clone();
-                    (
-                        Some(r.pane),
-                        Some(r.tab),
-                        Some(r.state),
-                        r.working_secs,
-                        r.has_worktree,
-                        sel,
-                        NavTarget::Live(p),
-                    )
-                } else {
-                    let sel = focused_sid.as_deref() == Some(meta.id.as_str());
-                    (
-                        None,
-                        None,
-                        None,
-                        None,
-                        false,
-                        sel,
-                        NavTarget::History(meta.clone()),
-                    )
-                };
+            let (
+                live_pane,
+                live_tab,
+                live_state,
+                working_secs,
+                companion_terminals,
+                has_worktree,
+                selected,
+                nav,
+            ) = if let Some(r) = live {
+                if matches!(r.state, AgentState::Blocked) {
+                    entry.has_attention = true;
+                }
+                if matches!(r.state, AgentState::Working) {
+                    entry.has_running = true;
+                }
+                entry.has_live = true;
+                entry.first_live_tab = entry.first_live_tab.min(r.tab);
+                let sel = r.selected || focused_sid.as_deref() == Some(meta.id.as_str());
+                let p = r.pane.clone();
+                (
+                    Some(r.pane),
+                    Some(r.tab),
+                    Some(r.state),
+                    r.working_secs,
+                    r.companion_terminals,
+                    r.has_worktree,
+                    sel,
+                    NavTarget::Live(p),
+                )
+            } else {
+                let sel = focused_sid.as_deref() == Some(meta.id.as_str());
+                (
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                    false,
+                    sel,
+                    NavTarget::History(meta.clone()),
+                )
+            };
 
             let updated = meta.updated;
             entry.most_recent = entry.most_recent.max(updated);
@@ -6846,6 +7004,7 @@ impl Root {
                 live_tab,
                 live_state,
                 working_secs,
+                companion_terminals,
                 has_worktree,
                 selected,
                 meta: Some(meta),
@@ -6903,6 +7062,7 @@ impl Root {
                 live_tab: Some(r.tab),
                 live_state: Some(r.state),
                 working_secs: r.working_secs,
+                companion_terminals: r.companion_terminals,
                 has_worktree: r.has_worktree,
                 selected: r.selected,
                 meta: None,
@@ -7010,6 +7170,7 @@ impl Root {
             .flex_col()
             .pb(px(ui::SP_2));
 
+        let project_mark_mode = config::get().agents.project_mark.clone();
         if self.agent_hub.scanning && !is_remote && projects.is_empty() {
             scroll_col = scroll_col.child(ui::skeleton_rows(6));
         } else if projects.is_empty() {
@@ -7108,7 +7269,7 @@ impl Root {
                     .flex_shrink_0()
                     .h(px(30.))
                     .mx(px(ui::SP_1 + 2.))
-                    .when(p_idx > 0, |d| d.mt(px(4.)))
+                    .when(p_idx > 0, |d| d.mt(px(8.)))
                     .px(px(ui::SP_2))
                     .rounded(px(ui::R_MD))
                     .cursor_pointer()
@@ -7161,7 +7322,12 @@ impl Root {
                             })),
                         )
                     })
-                    .child(icon(IconName::Folder, ui::IC_SM, c(th.overlay0)))
+                    .child(render_project_mark(
+                        &proj.name,
+                        &project_mark_mode,
+                        proj.has_live,
+                        &th,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -7170,7 +7336,7 @@ impl Root {
                             .overflow_hidden()
                             .text_ellipsis()
                             .text_size(px(ui::fs_body()))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if proj.has_live {
                                 c(th.text)
                             } else {
@@ -7259,6 +7425,28 @@ impl Root {
                             blocked_question_icon(("ag-bq", row_idx), c(th.warning))
                         }
                         Some(AgentState::Done) => done_unread_dot(c(th.success)),
+                        Some(_) if item.companion_terminals > 0 => div()
+                            .h(px(18.))
+                            .px(px(5.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .bg(c(th.text).opacity(0.07))
+                            .border_1()
+                            .border_color(crate::theme::divider())
+                            .child(icon(IconName::Terminal, ui::IC_XS, c(th.overlay1)))
+                            .child(
+                                div()
+                                    .text_size(px(ui::fs_caption()))
+                                    .line_height(px(ui::lh(ui::fs_caption())))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(th.subtext))
+                                    .whitespace_nowrap()
+                                    .child(format!("+{}", item.companion_terminals)),
+                            )
+                            .into_any_element(),
                         Some(_) => {
                             icon(IconName::Terminal, 13., c(th.overlay1)).into_any_element()
                         }
@@ -7299,8 +7487,14 @@ impl Root {
                     let ordered_keys_click = ordered_visible_keys.clone();
                     let row_disabled_in_select = is_live || row_sel_key.is_none();
 
+                    let row_gid = SharedString::from(format!("ag-conv-g-{row_idx}"));
+                    let peek_pane_opt = (!select_mode && !item.selected)
+                        .then(|| item.live_pane.clone())
+                        .flatten();
+
                     let conv_row = div()
                         .id(("ag-conv-row", row_idx))
+                        .group(row_gid.clone())
                         .relative()
                         .flex_shrink_0()
                         .h(px(29.))
@@ -7334,18 +7528,6 @@ impl Root {
                                 && !is_kbd,
                             |d| d.hover(|s| s.bg(crate::theme::hover_bg())),
                         )
-                        .when(!select_mode && is_working, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .left(px(3.))
-                                    .top(px(6.))
-                                    .bottom(px(6.))
-                                    .w(px(2.))
-                                    .rounded_full()
-                                    .bg(c(th.accent)),
-                            )
-                        })
                         .tooltip(ui::tip(if select_mode && row_disabled_in_select {
                             t("ag.del_running_disabled").to_string()
                         } else {
@@ -7372,6 +7554,9 @@ impl Root {
                                 return;
                             }
                             match &nav_click {
+                                NavTarget::Live(p) if ev.modifiers().alt => {
+                                    this.open_agent_peek(p.clone(), w, cx);
+                                }
                                 NavTarget::Live(p) => this.focus_pane_anywhere(p, w, cx),
                                 NavTarget::History(m) => {
                                     this.resume_history_session(m, false, w, cx)
@@ -7437,6 +7622,25 @@ impl Root {
                                 })
                                 .child(item.title),
                         )
+                        .when_some(peek_pane_opt, |d, pp| {
+                            d.child(
+                                ui::row_actions(row_gid).child(
+                                    ui::icon_button(
+                                        ("ag-conv-peek", row_idx),
+                                        IconName::Eye,
+                                        ui::IconBtn::Sm,
+                                        t("ag.peek_tip"),
+                                    )
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        cx.stop_propagation();
+                                        this.open_agent_peek(pp.clone(), w, cx);
+                                    })),
+                                ),
+                            )
+                        })
                         .child(right_slot);
                     scroll_col = scroll_col.child(conv_row);
                 }
@@ -8194,6 +8398,34 @@ fn render_grouped_session_row_el(
         }
     }
 
+    /// Focus the Nth (`0`-indexed) running Agent conversation in the active workspace context.
+    pub(crate) fn select_running_agent_slot(
+        &mut self,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.collect_running_agent_rows(cx);
+        let Some(row) = rows.get(slot) else {
+            return;
+        };
+        let pane = row.pane.clone();
+        self.focus_pane_anywhere(&pane, window, cx);
+    }
+
+    /// Return the primary Agent pane in a tab: `tab.focused` when it is itself an Agent pane,
+    /// otherwise the first Agent leaf pane in the tab (e.g., when a companion terminal is focused).
+    pub(crate) fn primary_agent_pane(tab: &Tab, cx: &App) -> Entity<TermView> {
+        if is_agent_pane_view(tab.focused.read(cx)) {
+            return tab.focused.clone();
+        }
+        tab.layout
+            .leaves()
+            .into_iter()
+            .find(|p| is_agent_pane_view(p.read(cx)))
+            .unwrap_or_else(|| tab.focused.clone())
+    }
+
     pub(crate) fn collect_running_agent_rows(&self, cx: &App) -> Vec<RunningRow> {
         let mut out = Vec::new();
         let active_pane = self
@@ -8211,7 +8443,21 @@ fn render_grouped_session_row_el(
                 .as_ref()
                 .map(|t| t.repo.display().to_string())
                 .filter(|s| !s.is_empty());
-            for pane in tab.layout.leaves() {
+            let leaves = tab.layout.leaves();
+            let tab_has_agent_pane = leaves.iter().any(|p| is_agent_pane_view(p.read(cx)));
+            let primary_pane_id =
+                tab_has_agent_pane.then(|| Self::primary_agent_pane(tab, cx).entity_id());
+            let active_in_this_tab =
+                active_pane.is_some_and(|ap| leaves.iter().any(|p| p.entity_id() == ap));
+            let companion_count = if tab_has_agent_pane {
+                leaves
+                    .iter()
+                    .filter(|p| !is_agent_pane_view(p.read(cx)))
+                    .count()
+            } else {
+                0
+            };
+            for pane in leaves {
                 let v = pane.read(cx);
                 let pane_cwd = v
                     .shell_cwd()
@@ -8226,14 +8472,16 @@ fn render_grouped_session_row_el(
                         .as_ref()
                         .map(|p| p.agent_id.clone())
                         .or_else(|| {
-                            (v.agent_session_id.is_some() && v.ws == Some(Tool::Agents))
+                            (v.ws == Some(Tool::Agents) || v.agent_session_id.is_some())
                                 .then(|| v.resolved_agent_id())
                                 .flatten()
                         })?;
                     Some((agent::display_name(&aid).to_string(), AgentState::Idle))
                 });
                 let Some((agent_name, st)) = resolved_live else {
-                    if v.ws != Some(Tool::Agents) {
+                    // Companion terminals split beside an Agent conversation belong to that
+                    // conversation tab rather than spawning a separate "本地 · zsh" sidebar row.
+                    if tab_has_agent_pane || v.ws != Some(Tool::Agents) {
                         continue;
                     }
                     let title = tab
@@ -8259,9 +8507,13 @@ fn render_grouped_session_row_el(
                         ctx_frac: None,
                         ctx_label: None,
                         working_secs: None,
+                        companion_terminals: 0,
                     });
                     continue;
                 };
+                let is_primary_in_tab = Some(pane.entity_id()) == primary_pane_id;
+                let selected =
+                    Some(pane.entity_id()) == active_pane || (active_in_this_tab && is_primary_in_tab);
                 let title = self
                     .resolve_pane_auto_title(v, tab.name.is_none() || v.auto_title)
                     .unwrap_or_else(|| {
@@ -8311,7 +8563,7 @@ fn render_grouped_session_row_el(
                     state: st,
                     title,
                     sub: sub_parts.join(" · "),
-                    selected: Some(pane.entity_id()) == active_pane,
+                    selected,
                     has_worktree: has_wt,
                     session_id: v.agent_session_id.clone(),
                     cwd: pane_cwd,
@@ -8320,6 +8572,11 @@ fn render_grouped_session_row_el(
                     ctx_label,
                     working_secs: (st == AgentState::Working)
                         .then(|| v.agent_state_since.elapsed().as_secs()),
+                    companion_terminals: if is_primary_in_tab {
+                        companion_count
+                    } else {
+                        0
+                    },
                 });
             }
         }
@@ -8850,7 +9107,280 @@ fn render_running_row_el(
         if self.agent_hub.tasks_popover.is_some() {
             out.push(self.render_tasks_popover(cx));
         }
+        if self.agent_hub.peek_pane.is_some() {
+            out.push(self.render_agent_peek_modal(cx));
+        }
         out
+    }
+
+    pub(crate) fn open_agent_peek(
+        &mut self,
+        pane: Entity<TermView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_hub.menu = None;
+        self.agent_hub.agent_menu = false;
+        self.agent_hub.peek_pane = Some(pane);
+        if self.agent_hub.peek_input.is_none() {
+            let inp = cx.new(|cx| InputState::new(window, cx).placeholder(t("ag.peek_reply_ph")));
+            self._subs.push(cx.subscribe_in(
+                &inp,
+                window,
+                |this, inp, ev: &InputEvent, w, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        let txt = inp.read(cx).value().to_string();
+                        let trimmed = txt.trim();
+                        if !trimmed.is_empty() {
+                            if let Some(p) = this.agent_hub.peek_pane.clone() {
+                                if let Some(sess) = p.read(cx).session.clone() {
+                                    let bracketed = p.read(cx).bracketed_paste_enabled();
+                                    let payload = if trimmed.contains(['\n', '\r']) && bracketed {
+                                        crate::termview::paste_bytes(trimmed, true)
+                                    } else {
+                                        trimmed.as_bytes().to_vec()
+                                    };
+                                    sess.write(payload);
+                                    sess.write(b"\r".to_vec());
+                                    this.toast_kind(ToastKind::Success, t("ag.peek_sent"), cx);
+                                }
+                            }
+                            inp.update(cx, |s, cx| s.set_value("", w, cx));
+                            cx.notify();
+                        }
+                    }
+                },
+            ));
+            self.agent_hub.peek_input = Some(inp);
+        }
+        if let Some(inp) = self.agent_hub.peek_input.clone() {
+            inp.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn render_agent_peek_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let th = cur();
+        let Some(pane) = self.agent_hub.peek_pane.clone() else {
+            return div().into_any_element();
+        };
+        let (title, agent_id, state, screen_lines) = {
+            let v = pane.read(cx);
+            let aid = v.agent_id().or_else(|| v.resolved_agent_id());
+            let state = v.agent_label().map(|(_, st)| st);
+            let raw_t = self
+                .resolve_pane_auto_title(v, true)
+                .unwrap_or_else(|| v.title.to_string());
+            let title = friendly_conv_title(&raw_t, aid.as_deref());
+            let raw_screen = v
+                .session
+                .as_ref()
+                .map(|s| s.recent_text(42))
+                .unwrap_or_default();
+            let lines: Vec<String> = raw_screen
+                .lines()
+                .rev()
+                .skip_while(|l| l.trim().is_empty())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(str::to_string)
+                .collect();
+            (title, aid, state, lines)
+        };
+
+        let lead_ic: AnyElement = match agent_id.as_deref() {
+            Some(aid) => crate::file_icon::agent_color_icon(aid, ui::IC_MD),
+            None => icon(IconName::Terminal, ui::IC_MD, c(th.accent)).into_any_element(),
+        };
+        let state_badge: Option<AnyElement> = state.map(|st| {
+            let (_, col) = state_icon_and_color(st);
+            div()
+                .h(px(18.))
+                .px(px(6.))
+                .rounded_full()
+                .bg(col.opacity(0.14))
+                .flex()
+                .items_center()
+                .text_size(px(ui::fs_caption()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(col)
+                .child(st.label())
+                .into_any_element()
+        });
+
+        let pane_keep = pane.clone();
+        let pane_send = pane.clone();
+        let peek_inp = self.agent_hub.peek_input.clone();
+
+        let mut screen_box = div()
+            .id("ag-peek-screen")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .overflow_x_scroll()
+            .p(px(ui::SP_3))
+            .bg(c(th.base))
+            .font_family(ui::mono_family())
+            .text_size(px(ui::fs_small()))
+            .line_height(px(ui::lh(ui::fs_small()) + 2.))
+            .text_color(c(th.text))
+            .flex()
+            .flex_col();
+
+        if screen_lines.is_empty() {
+            screen_box = screen_box.child(
+                div()
+                    .text_color(c(th.overlay0))
+                    .child(t("ag.peek_empty")),
+            );
+        } else {
+            for line in screen_lines {
+                screen_box = screen_box.child(
+                    div()
+                        .whitespace_nowrap()
+                        .child(if line.is_empty() { " ".to_string() } else { line }),
+                );
+            }
+        }
+
+        let card = ui::card(680.)
+            .h(px(460.))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.agent_hub.peek_pane = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .h(px(40.))
+                    .flex_shrink_0()
+                    .px(px(ui::SP_3))
+                    .bg(crate::theme::panel_bg())
+                    .border_b_1()
+                    .border_color(crate::theme::divider())
+                    .flex()
+                    .items_center()
+                    .gap(px(ui::SP_2))
+                    .child(lead_ic)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(ui::fs_body()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(th.text))
+                            .child(title),
+                    )
+                    .children(state_badge)
+                    .child(
+                        ui::button_sm("ag-peek-keep", t("ag.peek_keep"), 1).on_click(
+                            cx.listener(move |this, _, w, cx| {
+                                this.agent_hub.peek_pane = None;
+                                this.focus_pane_anywhere(&pane_keep, w, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        ui::icon_button(
+                            "ag-peek-close",
+                            IconName::X,
+                            ui::IconBtn::Sm,
+                            t("ui.close"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.agent_hub.peek_pane = None;
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(screen_box)
+            .when_some(peek_inp, |d, inp| {
+                let inp_send = inp.clone();
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(ui::SP_3))
+                        .py(px(ui::SP_2))
+                        .bg(crate::theme::panel_bg())
+                        .border_t_1()
+                        .border_color(crate::theme::divider())
+                        .flex()
+                        .items_center()
+                        .gap(px(ui::SP_2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(ui::SP_2))
+                                .py(px(3.))
+                                .rounded(px(ui::R_MD))
+                                .bg(crate::theme::input_bg())
+                                .border_1()
+                                .border_color(crate::theme::input_border())
+                                .child(
+                                    gpui_component::Sizable::with_size(
+                                        gpui_component::input::Input::new(&inp).appearance(false),
+                                        gpui_component::Size::Small,
+                                    ),
+                                ),
+                        )
+                        .child(
+                            ui::button_sm("ag-peek-send", t("ui.send"), 4).on_click(
+                                cx.listener(move |this, _, w, cx| {
+                                    let txt = inp_send.read(cx).value().to_string();
+                                    let trimmed = txt.trim();
+                                    if trimmed.is_empty() {
+                                        return;
+                                    }
+                                    if let Some(sess) = pane_send.read(cx).session.clone() {
+                                        let bracketed = pane_send.read(cx).bracketed_paste_enabled();
+                                        let payload = if trimmed.contains(['\n', '\r']) && bracketed {
+                                            crate::termview::paste_bytes(trimmed, true)
+                                        } else {
+                                            trimmed.as_bytes().to_vec()
+                                        };
+                                        sess.write(payload);
+                                        sess.write(b"\r".to_vec());
+                                        this.toast_kind(ToastKind::Success, t("ag.peek_sent"), cx);
+                                    }
+                                    inp_send.update(cx, |s, cx| s.set_value("", w, cx));
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+            });
+
+        div()
+            .id("ag-peek-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::black().opacity(0.36))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.agent_hub.peek_pane = None;
+                    cx.notify();
+                }),
+            )
+            .child(card)
+            .into_any_element()
     }
 
     fn render_tasks_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -9913,7 +10443,8 @@ fn render_running_row_el(
         let th = cur();
         let mut pop = self.agent_hub.quota_popover.clone().unwrap();
         if let Some(tab) = self.tabs.get(self.active) {
-            let v = tab.focused.read(cx);
+            let pane = Self::primary_agent_pane(tab, cx);
+            let v = pane.read(cx);
             let sid = v.agent_session_id.clone();
             let bound_meta = sid
                 .as_deref()
@@ -12658,9 +13189,11 @@ fn render_running_row_el(
     fn count_running_agent_panes(&self, cx: &App) -> usize {
         let mut count = 0usize;
         for tab in &self.tabs {
-            for pane in tab.layout.leaves() {
+            let leaves = tab.layout.leaves();
+            let tab_has_agent = leaves.iter().any(|p| is_agent_pane_view(p.read(cx)));
+            for pane in leaves {
                 let v = pane.read(cx);
-                if v.agent_label().is_some() || v.ws == Some(Tool::Agents) {
+                if is_agent_pane_view(v) || (!tab_has_agent && v.ws == Some(Tool::Agents)) {
                     count += 1;
                 }
             }
@@ -12699,7 +13232,8 @@ fn render_running_row_el(
             .get(self.active)
             .filter(|t| Self::tab_module(t, cx) == Tool::Agents)
             .map(|tab| {
-                let v = tab.focused.read(cx);
+                let primary_pane = Self::primary_agent_pane(tab, cx);
+                let v = primary_pane.read(cx);
                 let pane_id = v.pane_id.clone();
                 let cwd_raw = v
                     .shell_cwd()
@@ -13011,6 +13545,18 @@ fn render_running_row_el(
             })
             .when(!bar.branch_label.is_empty(), |d| {
                 let git_tip = format!("{} · {}", bar.branch_label, t("ag.git_view"));
+                let changes_open = self.dock_agent_changes;
+                let changes_n = self
+                    .agent_changes
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.entries.len())
+                    .unwrap_or(0);
+                let changes_label = if changes_n > 0 {
+                    format!("{} {changes_n}", t("ag.changes_short"))
+                } else {
+                    t("ag.changes_short").to_string()
+                };
                 d.child(
                     div()
                         .id("ag-bar-git")
@@ -13051,6 +13597,50 @@ fn render_running_row_el(
                                 .text_size(px(ui::fs_caption()))
                                 .text_color(if git_open { c(th.text) } else { c(th.subtext) })
                                 .child(bar.branch_label.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("ag-bar-changes")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .px(px(ui::SP_1 + 2.))
+                        .py(px(2.))
+                        .rounded(px(ui::R_SM))
+                        .when(changes_open, |el| el.bg(crate::theme::selected_bg()))
+                        .when(!changes_open, |el| {
+                            el.hover(|s| s.bg(crate::theme::hover_bg()))
+                        })
+                        .tooltip(ui::tip(t("ag.changes_dock_tip")))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.toggle_agent_changes_dock(w, cx);
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap(px(ui::SP_1))
+                        .child(icon(
+                            IconName::FolderGit,
+                            ui::IC_XS,
+                            if changes_open {
+                                c(th.accent)
+                            } else {
+                                c(th.overlay1)
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(ui::fs_caption()))
+                                .font_weight(if changes_open || changes_n > 0 {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if changes_open {
+                                    c(th.text)
+                                } else {
+                                    c(th.subtext)
+                                })
+                                .child(changes_label),
                         ),
                 )
             })
@@ -13902,6 +14492,7 @@ pub(crate) struct RunningRow {
     pub(crate) ctx_frac: Option<f32>,
     pub(crate) ctx_label: Option<String>,
     pub(crate) working_secs: Option<u64>,
+    pub(crate) companion_terminals: usize,
 }
 
 /// Match a live Agent pane row against the sidebar agent filter and lowercased search query.
@@ -14827,6 +15418,26 @@ mod tests {
         assert!(
             score_content_match("排查审批流中出现的异常", "", &old_mid_substring_cand.hints, false)
                 >= 2000
+        );
+    }
+
+    #[test]
+    fn uuid_title_detection_and_deterministic_project_marks() {
+        assert!(looks_like_raw_uuid("27d154c7-5e6d-4c58-a123-456789abcdef"));
+        assert!(looks_like_raw_uuid("39105625-57db-4f33-b"));
+        assert!(!looks_like_raw_uuid("Implement Doc Nova stable IDs"));
+        assert!(!looks_like_raw_uuid("fix-123"));
+
+        assert!(friendly_conv_title("27d154c7-5e6d-4c58-a123-456789abcdef", Some("agy"))
+            .contains("Antigravity"));
+        assert_eq!(
+            friendly_conv_title("Implement Doc Nova", Some("agy")),
+            "Implement Doc Nova"
+        );
+
+        assert_eq!(
+            project_mark_color("doc-nova", true),
+            project_mark_color("DOC-NOVA", true)
         );
     }
 }

@@ -73,9 +73,15 @@ pub fn mono_font(bold: bool, italic: bool) -> Font {
         ]));
     }
     f.fallbacks = Some(gpui::FontFallbacks(Arc::new(fc.fallbacks.clone())));
-    if bold {
-        f.weight = FontWeight::BOLD;
-    }
+    f.weight = if bold {
+        FontWeight::BOLD
+    } else {
+        match fc.weight.as_str() {
+            "light" => FontWeight::LIGHT,
+            "medium" => FontWeight::MEDIUM,
+            _ => FontWeight::NORMAL,
+        }
+    };
     if italic {
         f.style = gpui::FontStyle::Italic;
     }
@@ -4085,6 +4091,18 @@ fn clip_caption(s: &str) -> String {
             cx.stop_propagation();
             return;
         }
+        // ⌘A on macOS selects all text in the terminal buffer (like Terminal.app / Ghostty).
+        if cfg!(target_os = "macos")
+            && m.platform
+            && !m.control
+            && !m.alt
+            && !m.shift
+            && k.key == "a"
+        {
+            self.select_all_terminal(cx);
+            cx.stop_propagation();
+            return;
+        }
         // ⌘V on macOS, Ctrl+V on Windows/Linux. Ctrl+Shift+V is handled above.
         if should_paste(
             cfg!(target_os = "macos"),
@@ -5411,6 +5429,24 @@ fn clip_caption(s: &str) -> String {
                     }
                 }
                 let p = self.to_buf(cell);
+                // Shift+click extends an existing selection instead of clearing it.
+                if ev.modifiers.shift && ev.click_count == 1 {
+                    let extended = {
+                        let mut st = self.st.borrow_mut();
+                        if let Some((a, _)) = st.sel {
+                            st.sel = Some((a, p));
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if extended {
+                        self.sel_mode = SelMode::Char;
+                        self.selecting = true;
+                        self.grid.update(cx, |_, cx| cx.notify());
+                        return;
+                    }
+                }
                 let block_mod = if config::get().terminal.block_select == "ctrl" {
                     ev.modifiers.control
                 } else {
@@ -6126,6 +6162,33 @@ fn clip_caption(s: &str) -> String {
         self.scroll_to_bottom(cx);
         fanout(&s, b"\r".to_vec());
         cx.notify();
+    }
+
+    /// Select the entire terminal buffer (scrollback + visible screen).
+    pub fn select_all_terminal(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.session.clone() else {
+            return;
+        };
+        let (top, bottom, last_col) = {
+            let t = s.term.lock().unwrap();
+            let g = t.grid();
+            (
+                g.topmost_line().0,
+                g.bottommost_line().0,
+                g.columns().saturating_sub(1),
+            )
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            st.sel_block = false;
+            st.sel = Some(((top, 0), (bottom, last_col)));
+        }
+        self.sel_mode = SelMode::Char;
+        self.sel_anchor = Some(((top, 0), (bottom, last_col)));
+        if config::get().terminal.copy_on_select {
+            self.copy(cx);
+        }
+        self.grid.update(cx, |_, cx| cx.notify());
     }
 
     fn link_at(&self, (row, col): (usize, usize)) -> Option<String> {

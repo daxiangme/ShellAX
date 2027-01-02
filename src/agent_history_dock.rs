@@ -162,7 +162,8 @@ impl Root {
             .tabs
             .get(self.active)
             .filter(|t| Self::tab_module(t, cx) == Tool::Agents)?;
-        let v = tab.focused.read(cx);
+        let pane = Self::primary_agent_pane(tab, cx);
+        let v = pane.read(cx);
         let sessions = self.effective_agent_sessions();
         if let Some(sid) = v.agent_session_id.as_deref() {
             if let Some(m) = sessions.iter().find(|m| m.id == sid) {

@@ -164,6 +164,9 @@ pub struct Font {
     pub fallbacks: Vec<String>,
     pub size: f32,
     pub line_height: f32,
+    /// Terminal font weight: "light" | "normal" | "medium" (bold cells always stay bold).
+    #[serde(default = "s_normal")]
+    pub weight: String,
     pub ligatures: bool,
 }
 impl Default for Font {
@@ -201,6 +204,7 @@ impl Default for Font {
             fallbacks: fallbacks.iter().map(|s| s.to_string()).collect(),
             size: f_size(),
             line_height: f_lh(),
+            weight: s_normal(),
             ligatures: false,
         }
     }
@@ -248,6 +252,9 @@ pub struct Terminal {
     /// Hovering split/close floating action bar at the top-right of each terminal pane.
     #[serde(default = "t")]
     pub show_pane_actions: bool,
+    /// Softly dim non-focused panes in a split layout so the active pane stands out clearly.
+    #[serde(default = "t")]
+    pub dim_unfocused_pane: bool,
     /// On connect, turn on ls/grep colors for this session only. Does not edit remote shell rc files.
     #[serde(default = "t")]
     pub style: bool,
@@ -286,6 +293,7 @@ impl Default for Terminal {
             show_host_stats: t(),
             show_statusbar: t(),
             show_pane_actions: t(),
+            dim_unfocused_pane: t(),
             style: t(),
             prompt_style: s_system(),
             prompt_override: false,
@@ -541,6 +549,9 @@ pub struct Agents {
     /// Bottom status-bar model pill display mode (`model` / `speed` / `both`).
     #[serde(default)]
     pub model_bar_mode: AgentModelBarMode,
+    /// Sidebar project visual mark: "dot" (color dot) | "letter" (monogram) | "folder" (folder icon).
+    #[serde(default = "s_dot")]
+    pub project_mark: String,
 }
 
 /// What the bottom status-bar model pill displays (`model`, `speed`, or `both`).
@@ -572,6 +583,12 @@ impl AgentModelBarMode {
 }
 fn s_allow() -> String {
     "allow".into()
+}
+fn s_normal() -> String {
+    "normal".into()
+}
+fn s_dot() -> String {
+    "dot".into()
 }
 impl Agents {
     pub fn is_detect_enabled(&self, id: &str) -> bool {
@@ -627,6 +644,7 @@ impl Default for Agents {
             pinned_clis: Vec::new(),
             show_panel: false,
             model_bar_mode: AgentModelBarMode::default(),
+            project_mark: s_dot(),
         }
     }
 }

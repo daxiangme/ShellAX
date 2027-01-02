@@ -1239,9 +1239,9 @@ pub fn menu_sel_bg() -> gpui::Hsla {
 /// 统一分隔线 / 1px 极细发丝线（深浅主题自适应低饱和中性灰，避免“框套框”粗糙感）。
 pub fn divider() -> gpui::Hsla {
     if cur().appearance == Appearance::Dark {
-        gpui::white().opacity(0.065)
+        gpui::white().opacity(0.055)
     } else {
-        gpui::black().opacity(0.065)
+        gpui::black().opacity(0.06)
     }
 }
 /// 交互控件边框（次级按钮、分段滑块等），仅比发丝线略高半档。

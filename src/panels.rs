@@ -539,6 +539,9 @@ impl Root {
         if self.dock_agent_hist {
             cards.push(("agent-hist-dock", self.agent_history_dock(window, cx)));
         }
+        if self.dock_agent_changes {
+            cards.push(("agent-changes-dock", self.agent_changes_dock(window, cx)));
+        }
         if let Some(v) = self.dock_host.clone() {
             let title =
                 SharedString::from(format!("{} · {}", t("hosttools.title"), v.read(cx).label()));
@@ -903,7 +906,8 @@ fn _unused(_: Overlay) {}
 /// 三张及以上卡片同时展开时，每张展开卡片的最小高度（px），放不下时右侧栏内部滚动。
 const DOCK_MIN_H: f32 = 160.;
 /// 右侧栏卡片的显示顺序。
-pub(crate) const DOCK_IDS: [&str; 7] = [
+pub(crate) const DOCK_IDS: [&str; 8] = [
+    "agent-changes-dock",
     "agent-hist-dock",
     "host-dock",
     "ai-dock",

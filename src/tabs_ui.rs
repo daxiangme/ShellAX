@@ -856,42 +856,8 @@ impl Root {
         if show_actions {
             match kind {
                 PaneHeaderKind::AgentMain => {
-                    let anchor = p.clone();
-                    let th = cur();
-                    let open_term = div()
-                        .id((
-                            gpui::SharedString::from(format!("ph-ag-term-{}", p.entity_id())),
-                            0usize,
-                        ))
-                        .h(px(24.))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .rounded(px(ui::R_MD))
-                        .invisible()
-                        .group_hover(group.clone(), |s| s.visible())
-                        .hover(|s| s.visible().bg(crate::theme::hover_bg()))
-                        .bg(crate::theme::overlay_card_bg(0.92))
-                        .border_1()
-                        .border_color(crate::theme::island_border())
-                        .shadow(chrome::soft_shadow(false))
-                        .cursor_pointer()
-                        .tooltip(ui::tip(t("ag.open_terminal_here_tip")))
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            cx.stop_propagation();
-                            this.open_agent_companion_terminal(&anchor, w, cx);
-                        }))
-                        .child(icon(IconName::Terminal, ui::IC_XS, c(th.subtext)))
-                        .child(
-                            div()
-                                .text_size(px(ui::fs_caption()))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(c(th.text))
-                                .child(t("ag.open_terminal_here")),
-                        );
-                    wrap = wrap.child(open_term);
+                    // Companion terminal entry now lives cleanly in the top title bar so it never
+                    // covers the first line of Agent conversation output.
                 }
                 PaneHeaderKind::Terminal => {
                     let (a, b, z, d) = (p.clone(), p.clone(), p.clone(), p.clone());

@@ -1200,6 +1200,19 @@ impl SettingsView {
             ),
             r(
                 Appearance,
+                t("ui.font_weight"),
+                t("ui.font_weight_desc"),
+                Ctl::Choice(
+                    "font.weight",
+                    vec![
+                        ("light".into(), t("ui.font_weight_light").into()),
+                        ("normal".into(), t("ui.font_weight_normal").into()),
+                        ("medium".into(), t("ui.font_weight_medium").into()),
+                    ],
+                ),
+            ),
+            r(
+                Appearance,
                 t("ui.ligatures"),
                 t("ui.show_etc_as_ligatures"),
                 Ctl::Toggle("font.ligatures"),
@@ -1251,6 +1264,12 @@ impl SettingsView {
                 t("ui.show_pane_actions"),
                 t("ui.show_pane_actions_desc"),
                 Ctl::Toggle("terminal.show_pane_actions"),
+            ),
+            r(
+                Terminal,
+                t("ui.dim_unfocused_pane"),
+                t("ui.dim_unfocused_pane_desc"),
+                Ctl::Toggle("terminal.dim_unfocused_pane"),
             ),
             r(
                 Terminal,
@@ -1652,6 +1671,19 @@ impl SettingsView {
                 t("ui.detect_grok"),
                 "",
                 Ctl::Toggle("agents.detect_grok"),
+            ),
+            r(
+                Agents,
+                t("ag.project_mark"),
+                t("ag.project_mark_desc"),
+                Ctl::Choice(
+                    "agents.project_mark",
+                    vec![
+                        ("dot".into(), t("ag.project_mark_dot").into()),
+                        ("letter".into(), t("ag.project_mark_letter").into()),
+                        ("folder".into(), t("ag.project_mark_folder").into()),
+                    ],
+                ),
             ),
             r(
                 Agents,

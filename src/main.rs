@@ -9,6 +9,7 @@ mod chrome;
 mod motion;
 use gpui::AnimationExt as _;
 mod activity;
+mod agent_changes_dock;
 mod agent_history_dock;
 mod agent_ui;
 mod ai_mention;
@@ -450,6 +451,8 @@ pub(crate) struct Root {
     dock_hist: bool,
     /// Agent 模块右侧「历史会话」卡片。
     dock_agent_hist: bool,
+    dock_agent_changes: bool,
+    agent_changes: agent_changes_dock::ChangesDockState,
     /// Agent 模块中间内容区是否已由用户显式点选/打开某个会话（按上下文 `context_peer` 隔离：`None` = 本地，`Some(peer_id)` = 对应远端设备）。
     /// 启动或首次进入某上下文的 Agent 模块时默认不在集合中，不自动唤醒懒恢复历史会话；切走再切回时保留切走前的界面状态。
     agent_session_open_contexts: HashSet<Option<String>>,
@@ -1013,6 +1016,7 @@ impl Root {
     pub(crate) fn dock_open_flag(&self, id: &str) -> bool {
         match id {
             "agent-hist-dock" => self.dock_agent_hist,
+            "agent-changes-dock" => self.dock_agent_changes,
             "ai-dock" => self.dock_ai,
             "host-dock" => self.dock_host.is_some(),
             "snip-dock" => self.dock_snip,
@@ -1027,6 +1031,7 @@ impl Root {
     fn close_dock_now(&mut self, id: &str) {
         match id {
             "agent-hist-dock" => self.dock_agent_hist = false,
+            "agent-changes-dock" => self.dock_agent_changes = false,
             "ai-dock" => {
                 self.dock_ai = false;
                 chat_view::set_dock_open(false);
@@ -1196,6 +1201,7 @@ impl Root {
                         r.dock_shown = false;
                         r.dock_close_ids.clear();
                         r.dock_agent_hist = false;
+                        r.dock_agent_changes = false;
                         r.dock_ai = false;
                         chat_view::set_dock_open(false);
                         r.dock_host = None;
@@ -1493,6 +1499,9 @@ impl Root {
                 "agent-hist-dock" => {
                     self.ensure_agent_hub_started(cx);
                     self.dock_agent_hist = true;
+                }
+                "agent-changes-dock" => {
+                    self.dock_agent_changes = true;
                 }
                 "host-dock" => {
                     let tg = self
@@ -5435,6 +5444,16 @@ impl Root {
             }
             Action::AgentNextAttention => self.jump_attention(true, window, cx),
             Action::AgentPrevAttention => self.jump_attention(false, window, cx),
+            Action::AgentSelect1 => self.select_running_agent_slot(0, window, cx),
+            Action::AgentSelect2 => self.select_running_agent_slot(1, window, cx),
+            Action::AgentSelect3 => self.select_running_agent_slot(2, window, cx),
+            Action::AgentSelect4 => self.select_running_agent_slot(3, window, cx),
+            Action::AgentSelect5 => self.select_running_agent_slot(4, window, cx),
+            Action::AgentSelect6 => self.select_running_agent_slot(5, window, cx),
+            Action::AgentSelect7 => self.select_running_agent_slot(6, window, cx),
+            Action::AgentSelect8 => self.select_running_agent_slot(7, window, cx),
+            Action::AgentSelect9 => self.select_running_agent_slot(8, window, cx),
+            Action::ToggleAgentChanges => self.toggle_agent_changes_dock(window, cx),
             Action::NewAgentTask => self.open_new_task_dialog(window, cx),
             Action::ToggleBottomPanel => self.toggle_bottom(None, cx),
             Action::NewDbConnection => self.open_db_dialog(None, window, cx),
@@ -5661,22 +5680,39 @@ impl Root {
         match node {
             Node::Leaf(p) => {
                 let pg = SharedString::from(format!("pane-g-{}", p.entity_id()));
-                let mut d = div()
+                let embedded = p.read(cx).embedded();
+                let pane_count = self
+                    .tabs
+                    .get(tab)
+                    .map(|t| t.layout.leaves().len())
+                    .unwrap_or(0);
+                let is_zoomed = self
+                    .tabs
+                    .get(tab)
+                    .and_then(|t| t.zoomed_pane())
+                    .is_some_and(|zp| zp.entity_id() == p.entity_id());
+                let is_agent_tab = self
+                    .tabs
+                    .get(tab)
+                    .is_some_and(|t| Self::tab_module(t, cx) == activity::Tool::Agents);
+                let is_focused_pane = self
+                    .tabs
+                    .get(tab)
+                    .is_some_and(|t| t.focused.entity_id() == p.entity_id());
+                let show_split_hdr = !embedded && is_agent_tab && pane_count > 1;
+
+                let mut body = div()
                     .relative()
-                    .group(pg.clone())
                     .flex_1()
-                    .size_full()
+                    .min_h_0()
+                    .w_full()
                     .flex()
                     .overflow_hidden()
                     .child(p.clone());
+
                 // new split pane: brief fade-in overlay (no size animation, so the PTY is resized only once)
-                if !motion::reduced()
-                    && self
-                        .tabs
-                        .get(tab)
-                        .is_some_and(|t| t.layout.leaves().len() > 1)
-                {
-                    d = d.child(
+                if !motion::reduced() && pane_count > 1 {
+                    body = body.child(
                         div()
                             .absolute()
                             .top_0()
@@ -5692,49 +5728,49 @@ impl Root {
                     );
                 }
                 if !cx.has_active_drag() {
-                    let embedded = p.read(cx).embedded();
-                    let pane_count = self
-                        .tabs
-                        .get(tab)
-                        .map(|t| t.layout.leaves().len())
-                        .unwrap_or(0);
-                    let is_zoomed = self
-                        .tabs
-                        .get(tab)
-                        .and_then(|t| t.zoomed_pane())
-                        .is_some_and(|zp| zp.entity_id() == p.entity_id());
-                    if !embedded
-                        && self
-                            .tabs
-                            .get(tab)
-                            .is_some_and(|t| pane_count > 1 && t.focused.entity_id() == p.entity_id())
-                    {
-                        d = d.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .size_full()
-                                .rounded(px(ui::R_SM))
-                                .border_1()
-                                .border_color(c(th.accent).opacity(0.32)),
-                        );
+                    if !embedded && pane_count > 1 {
+                        if is_focused_pane {
+                            body = body.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .rounded(px(ui::R_SM))
+                                    .border_1()
+                                    .border_color(c(th.accent).opacity(0.32)),
+                            );
+                        } else if config::get().terminal.dim_unfocused_pane {
+                            let veil_alpha = if th.appearance == theme::Appearance::Dark {
+                                0.16
+                            } else {
+                                0.10
+                            };
+                            body = body.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .rounded(px(ui::R_SM))
+                                    .bg(c(th.crust).opacity(veil_alpha)),
+                            );
+                        }
                     }
-                    let show_actions = !embedded && config::get().pane_actions_visible();
-                    if show_actions || is_zoomed {
-                        let is_agent_tab = self
-                            .tabs
-                            .get(tab)
-                            .is_some_and(|t| Self::tab_module(t, cx) == activity::Tool::Agents);
+                    // For non-agent tabs (or zoomed restore button), keep hover pane actions;
+                    // Agent split tabs render a clean non-overlapping slim header bar above instead.
+                    let show_actions =
+                        !embedded && !show_split_hdr && config::get().pane_actions_visible();
+                    if show_actions || (is_zoomed && !show_split_hdr) {
                         let has_agent_binding = {
                             let v = p.read(cx);
                             v.resolved_agent_id().is_some() || v.agent_session_id.is_some()
                         };
                         let header_kind =
                             tabs_ui::pane_header_kind(is_agent_tab, has_agent_binding, pane_count);
-                        d = d.child(self.pane_header(
+                        body = body.child(self.pane_header(
                             p,
-                            pg,
+                            pg.clone(),
                             pane_count,
                             is_zoomed,
                             show_actions,
@@ -5743,6 +5779,170 @@ impl Root {
                         ));
                     }
                 }
+
+                let mut d = div()
+                    .relative()
+                    .group(pg)
+                    .flex_1()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden();
+
+                if show_split_hdr {
+                    let (is_ag, hdr_icon, hdr_label) = {
+                        let v = p.read(cx);
+                        let is_ag = agent_ui::is_agent_pane_view(v);
+                        if is_ag {
+                            let aid = v.agent_id().or_else(|| v.resolved_agent_id());
+                            let ic = aid
+                                .as_deref()
+                                .map(|a| file_icon::agent_color_icon(a, ui::IC_XS))
+                                .unwrap_or_else(|| {
+                                    ui::icon_svg("shellax/agent.svg", ui::IC_XS, c(th.accent))
+                                        .into_any_element()
+                                });
+                            let lbl = aid
+                                .as_deref()
+                                .map(|a| agent::display_name(a).to_string())
+                                .unwrap_or_else(|| t("tool.agents").to_string());
+                            (true, ic, lbl)
+                        } else {
+                            let cwd = v
+                                .shell_cwd()
+                                .or_else(|| v.initial_cwd.clone())
+                                .map(|s| agent_ui::abbreviate_home(&s))
+                                .unwrap_or_else(|| v.title.to_string());
+                            (
+                                false,
+                                icon(IconName::Terminal, ui::IC_XS, c(th.overlay1))
+                                    .into_any_element(),
+                                cwd,
+                            )
+                        }
+                    };
+                    let p_focus = p.clone();
+                    let p_close = p.clone();
+                    let p_split_v = p.clone();
+                    let p_zoom = p.clone();
+                    let mut hdr = div()
+                        .id((
+                            SharedString::from(format!("ag-ph-{}", p.entity_id())),
+                            0usize,
+                        ))
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .px(px(ui::SP_2))
+                        .bg(theme::sub_bg())
+                        .border_b_1()
+                        .border_color(theme::divider())
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.focus_pane_anywhere(&p_focus, w, cx);
+                        }))
+                        .child(hdr_icon)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .font_family(if is_ag {
+                                    theme::ui_font()
+                                } else {
+                                    ui::mono_family()
+                                })
+                                .text_size(px(ui::fs_caption()))
+                                .font_weight(if is_focused_pane {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_focused_pane {
+                                    c(th.text)
+                                } else {
+                                    c(th.subtext)
+                                })
+                                .child(hdr_label),
+                        );
+                    if !is_ag {
+                        hdr = hdr
+                            .child(
+                                ui::icon_button(
+                                    (
+                                        SharedString::from(format!("ag-ph-sp-{}", p.entity_id())),
+                                        1usize,
+                                    ),
+                                    IconName::Columns2,
+                                    ui::IconBtn::Sm,
+                                    t("ui.split_left_right"),
+                                )
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.focus_pane_anywhere(&p_split_v, w, cx);
+                                    this.split(Some(Dir::Vertical), w, cx);
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                ui::icon_button(
+                                    (
+                                        SharedString::from(format!("ag-ph-zm-{}", p.entity_id())),
+                                        2usize,
+                                    ),
+                                    if is_zoomed {
+                                        IconName::Minimize2
+                                    } else {
+                                        IconName::Maximize2
+                                    },
+                                    ui::IconBtn::Sm,
+                                    if is_zoomed {
+                                        t("ui.restore_pane_zoom")
+                                    } else {
+                                        t("ui.toggle_pane_zoom")
+                                    },
+                                )
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.focus_pane_anywhere(&p_zoom, w, cx);
+                                    this.toggle_pane_zoom(w, cx);
+                                })),
+                            )
+                            .child(
+                                ui::icon_button_state(
+                                    (
+                                        SharedString::from(format!("ag-ph-x-{}", p.entity_id())),
+                                        3usize,
+                                    ),
+                                    IconName::X,
+                                    ui::IconBtn::Sm,
+                                    t("ui.close_pane"),
+                                    false,
+                                    true,
+                                )
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.close_pane_entity(&p_close, w, cx);
+                                })),
+                            );
+                    }
+                    d = d.child(hdr);
+                }
+
+                d = d.child(body);
                 if cx.has_active_drag() && self.tabs.len() > 1 {
                     // drop zones for a dragged tab: left/right quarter, top/bottom half of the middle (PRD US-03)
                     for (i, edge) in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
@@ -6029,8 +6229,12 @@ impl Render for Root {
             .overflow_hidden();
         let show_left_col = !settings_on;
         let hide_left_strip = s.left_strip_auto_hide();
-        let show_right_rail = !settings_on && !s.right_rail_hidden();
-        let show_statusbar = !settings_on && s.statusbar_visible();
+        let in_agent_mode = !settings_on && self.tool == activity::Tool::Agents;
+        // In Agent workbench mode, hide the redundant terminal global statusbar and nearly-empty
+        // right icon strip: Agent actions (Companion Terminal / Changes / History) live directly in
+        // the title bar and Agent footer so the conversation canvas breathes cleanly edge-to-edge.
+        let show_right_rail = !settings_on && !in_agent_mode && !s.right_rail_hidden();
+        let show_statusbar = !settings_on && !in_agent_mode && s.statusbar_visible();
         let show_bottom = !settings_on && self.bottom_open;
         // 侧栏收起后标签栏左移贴近红黄绿按钮：仅在左侧活动栏仍保留时扣除其宽度，否则留出完整红绿灯宽度；
         // 打开设置时左侧工作区壳层整体隐藏，顶栏同样让出完整红绿灯宽度。
@@ -6109,7 +6313,8 @@ impl Render for Root {
                     Some(n) => n.clone().into(),
                     None => {
                         let first = if Self::tab_module(t, cx) == activity::Tool::Agents {
-                            let fv = t.focused.read(cx);
+                            let primary = Self::primary_agent_pane(t, cx);
+                            let fv = primary.read(cx);
                             fv.agent_label()
                                 .map(|(n, _)| SharedString::from(n))
                                 .or_else(|| {
@@ -6582,7 +6787,8 @@ impl Render for Root {
             if is_agent_ws {
                 let agent_ic: AnyElement = active_tab
                     .and_then(|t| {
-                        let fv = t.focused.read(cx);
+                        let primary = Self::primary_agent_pane(t, cx);
+                        let fv = primary.read(cx);
                         fv.agent_id().or_else(|| fv.resolved_agent_id())
                     })
                     .map(|aid| file_icon::agent_color_icon(&aid, ui::IC_SM))
@@ -6732,10 +6938,75 @@ impl Render for Root {
                     .flex_grow(1.),
             );
         } else {
+            // Overflowing tabs: show clickable hidden-tab count pills on left/right edges when
+            // `tab_scroll` overflows instead of forcing users to hunt with a horizontal scrollbar.
+            let max_x = f32::from(self.tab_scroll.max_offset().x);
+            let off_x = (-f32::from(self.tab_scroll.offset().x)).max(0.0);
+            let total_tabs = shown + usize::from(settings_tab.is_some());
+            let avg_tab_w = (if is_agent_ws { AGENT_TAB_MIN_W } else { TAB_MIN_W }).max(84.0);
+            let left_hidden = if max_x > 4.0 && off_x > 8.0 {
+                ((off_x / avg_tab_w).round() as usize).clamp(1, total_tabs.saturating_sub(1).max(1))
+            } else {
+                0
+            };
+            let rem_right = (max_x - off_x).max(0.0);
+            let right_hidden = if max_x > 4.0 && rem_right > 8.0 {
+                ((rem_right / avg_tab_w).round() as usize)
+                    .clamp(1, total_tabs.saturating_sub(1).max(1))
+            } else {
+                0
+            };
+            let make_overflow_pill = |id: &'static str, left: bool, n: usize| {
+                let step = (avg_tab_w * 2.0).max(180.0);
+                let pill = div()
+                    .id(id)
+                    .h(px(22.))
+                    .px(px(6.))
+                    .mx(px(2.))
+                    .flex_shrink_0()
+                    .rounded(px(ui::R_SM))
+                    .bg(theme::hover_bg())
+                    .border_1()
+                    .border_color(theme::divider())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::selected_bg()))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .text_size(px(ui::fs_caption()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(th.subtext))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let cur_off = (-f32::from(this.tab_scroll.offset().x)).max(0.0);
+                        let max_off = f32::from(this.tab_scroll.max_offset().x).max(0.0);
+                        let next = if left {
+                            (cur_off - step).max(0.0)
+                        } else {
+                            (cur_off + step).min(max_off)
+                        };
+                        this.tab_scroll.set_offset(gpui::point(px(-next), px(0.)));
+                        cx.notify();
+                    }));
+                if left {
+                    pill.child(icon(IconName::ChevronLeft, ui::IC_XS, c(th.overlay1)))
+                        .child(n.to_string())
+                } else {
+                    pill.child(n.to_string())
+                        .child(icon(IconName::ChevronRight, ui::IC_XS, c(th.overlay1)))
+                }
+            };
             // "+" then the empty title-bar area (window drag / double-click maximize / Windows snap),
             // then the window's own min / max / close buttons (Windows/Linux style, PRD 5.23)
             row = row
+                .when(left_hidden > 0, |d| {
+                    d.child(make_overflow_pill("tab-ov-left", true, left_hidden))
+                })
                 .child(tabbar)
+                .when(right_hidden > 0, |d| {
+                    d.child(make_overflow_pill("tab-ov-right", false, right_hidden))
+                })
                 .child(
                     ui::icon_button("new-tab", IconName::Plus, ui::IconBtn::Lg, t("ui.new_tab"))
                         .ml(px(2.))
@@ -6764,6 +7035,79 @@ impl Render for Root {
                         .flex_shrink_0()
                         .flex_grow(1.),
                 );
+        }
+        if in_agent_mode {
+            let active_ag_tab = self
+                .active_in_ws(cx)
+                .then(|| self.tabs.get(self.active))
+                .flatten()
+                .filter(|t| Self::tab_module(t, cx) == activity::Tool::Agents);
+            if let Some(tab) = active_ag_tab {
+                let leaves = tab.layout.leaves();
+                let primary = Self::primary_agent_pane(tab, cx);
+                let companion_pane = leaves
+                    .iter()
+                    .find(|p| !agent_ui::is_agent_pane_view(p.read(cx)))
+                    .cloned();
+                let has_companion = companion_pane.is_some();
+                row = row.child(
+                    ui::icon_button_state(
+                        "title-ag-term",
+                        IconName::Terminal,
+                        ui::IconBtn::Lg,
+                        t("ag.open_terminal_here_tip"),
+                        has_companion,
+                        false,
+                    )
+                    .mr(px(2.))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        if let Some(ref comp) = companion_pane {
+                            this.focus_pane_anywhere(comp, w, cx);
+                        } else {
+                            this.open_agent_companion_terminal(&primary, w, cx);
+                        }
+                    })),
+                );
+            }
+            let changes_on = self.dock_agent_changes;
+            row = row.child(
+                ui::icon_button_state(
+                    "title-ag-changes",
+                    IconName::FolderGit,
+                    ui::IconBtn::Lg,
+                    crate::sidebar::action_tip(
+                        t("ag.changes_dock_tip"),
+                        &Action::ToggleAgentChanges.binding(),
+                    ),
+                    changes_on,
+                    false,
+                )
+                .mr(px(2.))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.toggle_agent_changes_dock(w, cx);
+                })),
+            );
+            let hist_on = self.dock_agent_hist;
+            row = row.child(
+                ui::icon_button_state(
+                    "title-ag-hist",
+                    IconName::Clock,
+                    ui::IconBtn::Lg,
+                    t("ag.history_dock_tip"),
+                    hist_on,
+                    false,
+                )
+                .mr(px(2.))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.toggle_agent_history_dock(w, cx);
+                })),
+            );
         }
         row = row.child(
             ui::icon_button(
@@ -8663,6 +9007,8 @@ fn open_main(
                     dock_snip: false,
                     dock_hist: false,
                     dock_agent_hist: false,
+                    dock_agent_changes: false,
+                    agent_changes: agent_changes_dock::ChangesDockState::default(),
                     agent_session_open_contexts: HashSet::new(),
                     dock_tool_loaded: None,
                     dock_dir: false,

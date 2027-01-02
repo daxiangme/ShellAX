@@ -24,6 +24,8 @@ pub struct ExistingWorktree {
     pub is_bare: bool,
     pub is_detached: bool,
     pub is_prunable: bool,
+    pub is_locked: bool,
+    pub lock_reason: Option<String>,
 }
 
 /// Generate a readable branch name when the user leaves the task name empty. [3p]
@@ -474,19 +476,57 @@ pub fn is_not_working_tree_remove_error(message: &str) -> bool {
     lower.contains("is not a working tree") || lower.contains("is not a worktree")
 }
 
-/// Remove a worktree safely, refusing dirty checkouts unless `force` is true. [3p]
-pub fn remove_worktree(
+/// Pre-flight checks before closing panes and removing a worktree:
+/// refuses removing a main checkout, detects locked worktrees, and checks for dirty files
+/// when `force` is false.
+pub fn preflight_remove_worktree(
     repo_root: &Path,
     path: &Path,
     force: bool,
     trust_repository: bool,
 ) -> Result<(), String> {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if path.join(".git").is_dir() || canon(path) == canon(repo_root) {
+        return Err(format!(
+            "refusing to remove main repository checkout '{}'",
+            path.display()
+        ));
+    }
+    if let Ok(listed) = list_existing_worktrees(repo_root, trust_repository) {
+        let target_c = canon(path);
+        if let Some(entry) = listed.iter().find(|w| canon(&w.path) == target_c) {
+            if entry.is_locked && !force {
+                let reason = entry
+                    .lock_reason
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "worktree '{}' is locked{reason}; unlock or force remove",
+                    path.display()
+                ));
+            }
+        }
+    }
     if !force && path.exists() && checkout_has_dirty_files(path, trust_repository)? {
         return Err(format!(
             "worktree '{}' has uncommitted or untracked changes",
             path.display()
         ));
     }
+    Ok(())
+}
+
+/// Remove a worktree safely, refusing main checkouts, locked worktrees, and dirty checkouts
+/// unless `force` is true. [3p]
+pub fn remove_worktree(
+    repo_root: &Path,
+    path: &Path,
+    force: bool,
+    trust_repository: bool,
+) -> Result<(), String> {
+    preflight_remove_worktree(repo_root, path, force, trust_repository)?;
     let cmd = build_worktree_remove_command(repo_root, path, force, trust_repository);
     match run_worktree_command(&cmd) {
         Ok(()) => Ok(()),
@@ -549,13 +589,17 @@ pub fn parse_worktree_list_porcelain(output: &str) -> Vec<ExistingWorktree> {
     let mut is_bare = false;
     let mut is_detached = false;
     let mut is_prunable = false;
+    let mut is_locked = false;
+    let mut lock_reason: Option<String> = None;
 
     let finish = |entries: &mut Vec<ExistingWorktree>,
                   path: &mut Option<PathBuf>,
                   branch: &mut Option<String>,
                   is_bare: &mut bool,
                   is_detached: &mut bool,
-                  is_prunable: &mut bool| {
+                  is_prunable: &mut bool,
+                  is_locked: &mut bool,
+                  lock_reason: &mut Option<String>| {
         if let Some(p) = path.take() {
             entries.push(ExistingWorktree {
                 path: p,
@@ -563,11 +607,14 @@ pub fn parse_worktree_list_porcelain(output: &str) -> Vec<ExistingWorktree> {
                 is_bare: *is_bare,
                 is_detached: *is_detached,
                 is_prunable: *is_prunable,
+                is_locked: *is_locked,
+                lock_reason: lock_reason.take(),
             });
         }
         *is_bare = false;
         *is_detached = false;
         *is_prunable = false;
+        *is_locked = false;
     };
 
     for line in output.lines() {
@@ -579,6 +626,8 @@ pub fn parse_worktree_list_porcelain(output: &str) -> Vec<ExistingWorktree> {
                 &mut is_bare,
                 &mut is_detached,
                 &mut is_prunable,
+                &mut is_locked,
+                &mut lock_reason,
             );
             continue;
         }
@@ -592,6 +641,12 @@ pub fn parse_worktree_list_porcelain(output: &str) -> Vec<ExistingWorktree> {
             is_bare = true;
         } else if line.starts_with("prunable") {
             is_prunable = true;
+        } else if let Some(rest) = line.strip_prefix("locked") {
+            is_locked = true;
+            let r = rest.trim();
+            if !r.is_empty() {
+                lock_reason = Some(r.to_string());
+            }
         }
     }
     finish(
@@ -601,6 +656,8 @@ pub fn parse_worktree_list_porcelain(output: &str) -> Vec<ExistingWorktree> {
         &mut is_bare,
         &mut is_detached,
         &mut is_prunable,
+        &mut is_locked,
+        &mut lock_reason,
     );
     entries
 }
@@ -624,6 +681,270 @@ pub fn list_existing_worktrees(
     } else {
         stderr
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileChangeKind {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+    Conflicted,
+}
+
+impl FileChangeKind {
+    pub fn short_code(self) -> &'static str {
+        match self {
+            Self::Modified => "M",
+            Self::Added => "A",
+            Self::Deleted => "D",
+            Self::Renamed => "R",
+            Self::Untracked => "U",
+            Self::Conflicted => "!",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChangeEntry {
+    pub path: String,
+    pub orig_path: Option<String>,
+    pub kind: FileChangeKind,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub added_lines: usize,
+    pub deleted_lines: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RepoChangesSnapshot {
+    pub repo_root: PathBuf,
+    pub branch: String,
+    pub entries: Vec<FileChangeEntry>,
+    pub total_added: usize,
+    pub total_deleted: usize,
+    pub scan_ms: u64,
+}
+
+/// Parse `git status --porcelain=v1` combined with optional `git diff --numstat` outputs.
+pub fn parse_working_changes(
+    porcelain: &str,
+    unstaged_numstat: &str,
+    staged_numstat: &str,
+) -> Vec<FileChangeEntry> {
+    let mut stats: HashMap<String, (usize, usize)> = HashMap::new();
+    for raw in [unstaged_numstat, staged_numstat] {
+        for line in raw.lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (Some(a), Some(d), Some(p)) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            let add = a.trim().parse::<usize>().unwrap_or(0);
+            let del = d.trim().parse::<usize>().unwrap_or(0);
+            let key = p
+                .split(" => ")
+                .last()
+                .unwrap_or(p)
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            let entry = stats.entry(key).or_insert((0, 0));
+            entry.0 += add;
+            entry.1 += del;
+        }
+    }
+
+    let mut out = Vec::new();
+    for line in porcelain.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        if bytes[2] != b' ' {
+            continue;
+        }
+        let rest = line[3..].trim();
+        if rest.is_empty() {
+            continue;
+        }
+        let (orig_path, path) = if let Some((from, to)) = rest.split_once(" -> ") {
+            (
+                Some(from.trim_matches('"').to_string()),
+                to.trim_matches('"').to_string(),
+            )
+        } else {
+            (None, rest.trim_matches('"').to_string())
+        };
+        let (kind, staged, unstaged) = if x == '?' && y == '?' {
+            (FileChangeKind::Untracked, false, true)
+        } else if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
+            (FileChangeKind::Conflicted, x != ' ', y != ' ')
+        } else if x == 'R' || y == 'R' {
+            (FileChangeKind::Renamed, x != ' ', y != ' ')
+        } else if x == 'D' || y == 'D' {
+            (FileChangeKind::Deleted, x != ' ', y != ' ')
+        } else if x == 'A' {
+            (FileChangeKind::Added, true, y != ' ')
+        } else {
+            (FileChangeKind::Modified, x != ' ', y != ' ')
+        };
+        let (added_lines, deleted_lines) = stats.get(&path).copied().unwrap_or((0, 0));
+        out.push(FileChangeEntry {
+            path,
+            orig_path,
+            kind,
+            staged,
+            unstaged,
+            added_lines,
+            deleted_lines,
+        });
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// Collect the current working tree changes (staged + unstaged + untracked) for the git repo
+/// containing `dir`, measuring scan latency for adaptive polling backoff.
+pub fn git_working_changes(dir: &Path) -> Option<RepoChangesSnapshot> {
+    let t0 = Instant::now();
+    let repo_root = git_toplevel(dir)?;
+    let branch = git_current_branch(&repo_root).unwrap_or_else(|| "HEAD".into());
+    let status_out = git_cmd(&repo_root, false)
+        .args(["status", "--porcelain=v1", "-uall"])
+        .output()
+        .ok()?;
+    if !status_out.status.success() {
+        return None;
+    }
+    let porcelain = String::from_utf8_lossy(&status_out.stdout);
+    let unstaged_ns = git_cmd(&repo_root, false)
+        .args(["diff", "--numstat"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let staged_ns = git_cmd(&repo_root, false)
+        .args(["diff", "--cached", "--numstat"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+
+    let entries = parse_working_changes(&porcelain, &unstaged_ns, &staged_ns);
+    let total_added = entries.iter().map(|e| e.added_lines).sum();
+    let total_deleted = entries.iter().map(|e| e.deleted_lines).sum();
+    let scan_ms = t0.elapsed().as_millis() as u64;
+    Some(RepoChangesSnapshot {
+        repo_root,
+        branch,
+        entries,
+        total_added,
+        total_deleted,
+        scan_ms,
+    })
+}
+
+/// Read a unified diff for a single changed file inside `repo_root` (truncated for fast UI paint).
+pub fn git_file_diff(repo_root: &Path, rel_path: &str, kind: FileChangeKind) -> String {
+    const MAX_DIFF_LINES: usize = 450;
+    if kind == FileChangeKind::Untracked {
+        let full = repo_root.join(rel_path);
+        let Ok(bytes) = std::fs::read(&full) else {
+            return String::new();
+        };
+        if bytes.iter().take(4096).any(|&b| b == 0) {
+            return format!("Binary file ({} bytes)", bytes.len());
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        let shown = lines.len().min(MAX_DIFF_LINES);
+        let mut out = format!("@@ -0,0 +1,{shown} @@\n");
+        for l in lines.iter().take(shown) {
+            out.push('+');
+            out.push_str(l);
+            out.push('\n');
+        }
+        if lines.len() > shown {
+            out.push_str(&format!("… ({} more lines)\n", lines.len() - shown));
+        }
+        return out;
+    }
+
+    let run = |args: &[&str]| -> Option<String> {
+        let out = git_cmd(repo_root, false).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).into_owned();
+        (!s.trim().is_empty()).then_some(s)
+    };
+    let raw = run(&["diff", "--no-color", "HEAD", "--", rel_path])
+        .or_else(|| run(&["diff", "--no-color", "--cached", "--", rel_path]))
+        .or_else(|| run(&["diff", "--no-color", "--", rel_path]))
+        .unwrap_or_default();
+    let mut lines = raw.lines();
+    let mut out = String::new();
+    let mut count = 0usize;
+    for l in &mut lines {
+        if count >= MAX_DIFF_LINES {
+            let rem = lines.count() + 1;
+            out.push_str(&format!("… ({rem} more lines)\n"));
+            break;
+        }
+        out.push_str(l);
+        out.push('\n');
+        count += 1;
+    }
+    out
+}
+
+/// Discard working-tree changes for a single file (tracked restore or safe untracked removal).
+pub fn git_discard_file(
+    repo_root: &Path,
+    rel_path: &str,
+    kind: FileChangeKind,
+) -> Result<(), String> {
+    if kind == FileChangeKind::Untracked {
+        let full = repo_root.join(rel_path);
+        let canon_root =
+            std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let canon_target = std::fs::canonicalize(&full).map_err(|e| e.to_string())?;
+        if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+            return Err("refusing to delete path outside repository".into());
+        }
+        if canon_target.is_dir() {
+            std::fs::remove_dir_all(&canon_target).map_err(|e| e.to_string())
+        } else {
+            std::fs::remove_file(&canon_target).map_err(|e| e.to_string())
+        }
+    } else {
+        let out = git_cmd(repo_root, false)
+            .args(["checkout", "HEAD", "--", rel_path])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let fallback = git_cmd(repo_root, false)
+            .args(["restore", "--staged", "--worktree", "--", rel_path])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if fallback.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
+            Err(if err.is_empty() {
+                format!("git restore failed for {rel_path}")
+            } else {
+                err
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -675,6 +996,43 @@ mod tests {
         .unwrap();
         assert_eq!(read_head_branch_no_spawn(&main_repo).as_deref(), Some("0123456"));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn porcelain_locked_and_working_changes_parsing() {
+        let wt = "worktree /repo\nbranch refs/heads/main\n\nworktree /wt/x\nbranch refs/heads/agent/x\nlocked active deploy\n";
+        let list = parse_worktree_list_porcelain(wt);
+        assert_eq!(list.len(), 2);
+        assert!(!list[0].is_locked);
+        assert!(list[1].is_locked);
+        assert_eq!(list[1].lock_reason.as_deref(), Some("active deploy"));
+
+        let status = " M src/main.rs\nA  src/new.rs\n?? notes.md\nR  old.rs -> src/renamed.rs\n";
+        let unstaged = "12\t3\tsrc/main.rs\n";
+        let staged = "40\t0\tsrc/new.rs\n";
+        let changes = parse_working_changes(status, unstaged, staged);
+        assert_eq!(changes.len(), 4);
+        let main_e = changes.iter().find(|e| e.path == "src/main.rs").unwrap();
+        assert_eq!(main_e.kind, FileChangeKind::Modified);
+        assert_eq!((main_e.added_lines, main_e.deleted_lines), (12, 3));
+        let new_e = changes.iter().find(|e| e.path == "src/new.rs").unwrap();
+        assert_eq!(new_e.kind, FileChangeKind::Added);
+        assert_eq!(new_e.added_lines, 40);
+        let unt_e = changes.iter().find(|e| e.path == "notes.md").unwrap();
+        assert_eq!(unt_e.kind, FileChangeKind::Untracked);
+        let ren_e = changes.iter().find(|e| e.path == "src/renamed.rs").unwrap();
+        assert_eq!(ren_e.kind, FileChangeKind::Renamed);
+        assert_eq!(ren_e.orig_path.as_deref(), Some("old.rs"));
+    }
+
+    #[test]
+    fn preflight_refuses_removing_main_checkout() {
+        let tmp = std::env::temp_dir().join(format!("shellax-wt-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+        let err = preflight_remove_worktree(&tmp, &tmp, true, false).unwrap_err();
+        assert!(err.contains("main repository checkout"), "{err}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

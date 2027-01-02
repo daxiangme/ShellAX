@@ -70,6 +70,16 @@ pub enum Action {
     ToolRemote,
     AgentNextAttention,
     AgentPrevAttention,
+    AgentSelect1,
+    AgentSelect2,
+    AgentSelect3,
+    AgentSelect4,
+    AgentSelect5,
+    AgentSelect6,
+    AgentSelect7,
+    AgentSelect8,
+    AgentSelect9,
+    ToggleAgentChanges,
     NewAgentTask,
     ToggleBottomPanel,
     NewDbConnection,
@@ -152,6 +162,16 @@ impl Action {
         Action::ToolRemote,
         Action::AgentNextAttention,
         Action::AgentPrevAttention,
+        Action::AgentSelect1,
+        Action::AgentSelect2,
+        Action::AgentSelect3,
+        Action::AgentSelect4,
+        Action::AgentSelect5,
+        Action::AgentSelect6,
+        Action::AgentSelect7,
+        Action::AgentSelect8,
+        Action::AgentSelect9,
+        Action::ToggleAgentChanges,
         Action::NewAgentTask,
         Action::ToggleBottomPanel,
         Action::NewDbConnection,
@@ -605,6 +625,76 @@ impl Action {
                 "",
                 I::Bell,
             ),
+            Action::AgentSelect1 => i(
+                "agent_select_1",
+                t("act.agent_select_1"),
+                t("tool.agents"),
+                "alt-shift-1",
+                I::Bot,
+            ),
+            Action::AgentSelect2 => i(
+                "agent_select_2",
+                t("act.agent_select_2"),
+                t("tool.agents"),
+                "alt-shift-2",
+                I::Bot,
+            ),
+            Action::AgentSelect3 => i(
+                "agent_select_3",
+                t("act.agent_select_3"),
+                t("tool.agents"),
+                "alt-shift-3",
+                I::Bot,
+            ),
+            Action::AgentSelect4 => i(
+                "agent_select_4",
+                t("act.agent_select_4"),
+                t("tool.agents"),
+                "alt-shift-4",
+                I::Bot,
+            ),
+            Action::AgentSelect5 => i(
+                "agent_select_5",
+                t("act.agent_select_5"),
+                t("tool.agents"),
+                "alt-shift-5",
+                I::Bot,
+            ),
+            Action::AgentSelect6 => i(
+                "agent_select_6",
+                t("act.agent_select_6"),
+                t("tool.agents"),
+                "alt-shift-6",
+                I::Bot,
+            ),
+            Action::AgentSelect7 => i(
+                "agent_select_7",
+                t("act.agent_select_7"),
+                t("tool.agents"),
+                "alt-shift-7",
+                I::Bot,
+            ),
+            Action::AgentSelect8 => i(
+                "agent_select_8",
+                t("act.agent_select_8"),
+                t("tool.agents"),
+                "alt-shift-8",
+                I::Bot,
+            ),
+            Action::AgentSelect9 => i(
+                "agent_select_9",
+                t("act.agent_select_9"),
+                t("tool.agents"),
+                "alt-shift-9",
+                I::Bot,
+            ),
+            Action::ToggleAgentChanges => i(
+                "toggle_agent_changes",
+                t("act.toggle_agent_changes"),
+                t("tool.agents"),
+                "alt-shift-d",
+                I::FolderGit,
+            ),
             Action::NewAgentTask => i(
                 "new_agent_task",
                 t("act.new_agent_task"),
@@ -659,6 +749,16 @@ impl Action {
             Action::ToolAgents
             | Action::AgentNextAttention
             | Action::AgentPrevAttention
+            | Action::AgentSelect1
+            | Action::AgentSelect2
+            | Action::AgentSelect3
+            | Action::AgentSelect4
+            | Action::AgentSelect5
+            | Action::AgentSelect6
+            | Action::AgentSelect7
+            | Action::AgentSelect8
+            | Action::AgentSelect9
+            | Action::ToggleAgentChanges
             | Action::NewAgentTask
             | Action::LaunchAgent1
             | Action::LaunchAgent2

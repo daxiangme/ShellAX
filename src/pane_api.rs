@@ -350,11 +350,70 @@ impl Root {
                     let _ = reply.send(Err("pane not found".into()));
                     return;
                 };
-                let Some(sess) = pane.read(cx).session.clone() else {
+                let (sess_opt, is_agent_pane, bracketed) = {
+                    let v = pane.read(cx);
+                    (
+                        v.session.clone(),
+                        crate::agent_ui::is_agent_pane_view(v),
+                        v.bracketed_paste_enabled(),
+                    )
+                };
+                let Some(sess) = sess_opt else {
                     let _ = reply.send(Err("pane has no terminal session".into()));
                     return;
                 };
-                let mut payload = text.into_bytes();
+                // Draft guard (`draft_wait`): if an automated caller submits text into an Agent
+                // pane while the user has an unsent draft in the prompt box, wait up to 30s for
+                // the draft to be sent/cleared instead of concatenating and mis-submitting it.
+                if enter && is_agent_pane && !sess.is_agent_prompt_empty() {
+                    let pane_bg = pane.clone();
+                    cx.spawn(async move |_, cx| {
+                        let start = Instant::now();
+                        while start.elapsed() < Duration::from_secs(30) {
+                            let ready = pane_bg.update(cx, |v, _| {
+                                v.session
+                                    .as_ref()
+                                    .map(|s| s.is_agent_prompt_empty())
+                            });
+                            match ready {
+                                None => {
+                                    let _ = reply.send(Err("pane closed".into()));
+                                    return;
+                                }
+                                Some(true) => {
+                                    let payload = if text.contains(['\n', '\r']) && bracketed {
+                                        crate::termview::paste_bytes(&text, true)
+                                    } else {
+                                        text.into_bytes()
+                                    };
+                                    sess.write(payload);
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(80))
+                                        .await;
+                                    sess.write(b"\r".to_vec());
+                                    let _ = reply.send(Ok(()));
+                                    return;
+                                }
+                                Some(false) => {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(250))
+                                        .await;
+                                }
+                            }
+                        }
+                        let _ = reply.send(Err(
+                            "pane has an unsent user draft; aborted submit after 30s draft wait"
+                                .into(),
+                        ));
+                    })
+                    .detach();
+                    return;
+                }
+                let mut payload = if text.contains(['\n', '\r']) && bracketed {
+                    crate::termview::paste_bytes(&text, true)
+                } else {
+                    text.into_bytes()
+                };
                 if enter {
                     payload.push(b'\r');
                 }
