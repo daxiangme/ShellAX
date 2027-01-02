@@ -1,0 +1,36 @@
+# Goose coding agent manifest (ShellAX).
+id = "goose"
+version = "2026.12.01.1"
+min_engine_version = 1
+updated_at = "2026-12-01T00:00:00Z"
+aliases = ["goose-cli"]
+
+[[rules]]
+id = "working_spinner"
+state = "working"
+priority = 100
+region = "bottom_non_empty_lines(10)"
+visible_working = true
+any = [
+  { line_regex = ['^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+(working|thinking|running|calling)'] },
+  { contains = ["working on it", "Ctrl+C to interrupt"] },
+]
+
+[[rules]]
+id = "blocked_approval"
+state = "blocked"
+priority = 120
+region = "bottom_non_empty_lines(12)"
+any = [
+  { contains = ["Allow once", "Always allow", "Do you want to allow"] },
+]
+
+[[rules]]
+id = "idle_prompt"
+state = "idle"
+priority = 50
+region = "bottom_non_empty_lines(4)"
+any = [
+  { line_regex = ['^\( O\)>\s*$'] },
+  { line_regex = ['^goose>\s*$'] },
+]

@@ -251,6 +251,7 @@ pub fn bundled() -> Vec<Manifest> {
         include_str!("../agents/droid.toml"),
         include_str!("../agents/gemini.toml"),
         include_str!("../agents/github-copilot.toml"),
+        include_str!("../agents/goose.toml"),
         include_str!("../agents/hermes.toml"),
         include_str!("../agents/kilo.toml"),
         include_str!("../agents/kimi.toml"),
@@ -258,6 +259,7 @@ pub fn bundled() -> Vec<Manifest> {
         include_str!("../agents/letta.toml"),
         include_str!("../agents/maki.toml"),
         include_str!("../agents/muse.toml"),
+        include_str!("../agents/omp.toml"),
         include_str!("../agents/opencode.toml"),
         include_str!("../agents/pi.toml"),
         include_str!("../agents/qodercli.toml"),
@@ -442,6 +444,7 @@ pub fn display_name(id: &str) -> &str {
         "droid" => "Droid",
         "gemini" => "Gemini CLI",
         "github-copilot" | "copilot" => "Copilot CLI",
+        "goose" | "goose-cli" => "Goose",
         "hermes" => "Hermes",
         "kilo" => "Kilo",
         "kimi" => "Kimi",
@@ -449,6 +452,7 @@ pub fn display_name(id: &str) -> &str {
         "letta" => "Letta",
         "maki" => "Maki",
         "muse" => "Muse",
+        "omp" | "oh-my-pi" => "Oh My Pi",
         "opencode" => "OpenCode",
         "pi" => "Pi",
         "qodercli" => "Qoder",
@@ -471,6 +475,7 @@ pub fn default_cli_command(id: &str) -> &str {
         "droid" => "droid",
         "gemini" => "gemini",
         "github-copilot" | "copilot" => "copilot",
+        "goose" | "goose-cli" => "goose",
         "hermes" => "hermes",
         "kilo" => "kilo",
         "kimi" => "kimi",
@@ -478,6 +483,7 @@ pub fn default_cli_command(id: &str) -> &str {
         "letta" => "letta",
         "maki" => "maki",
         "muse" => "muse",
+        "omp" | "oh-my-pi" => "omp",
         "opencode" => "opencode",
         "pi" => "pi",
         "qodercli" => "qodercli",
@@ -493,6 +499,8 @@ pub fn normalize_id(agent_id: &str) -> String {
         "claude-code" => "claude".into(),
         "github-copilot" => "copilot".into(),
         "cursor-agent" => "cursor".into(),
+        "goose-cli" => "goose".into(),
+        "oh-my-pi" => "omp".into(),
         other => other.into(),
     }
 }
@@ -651,6 +659,7 @@ pub const KNOWN_AGENT_CLIS: &[(&str, &str, &str)] = &[
     ("antigravity", "Antigravity", "agy"),
     ("aider", "Aider", "aider"),
     ("goose", "Goose", "goose"),
+    ("omp", "Oh My Pi", "omp"),
 ];
 
 /// Expand `%VAR%` placeholders using process environment variables (used for Windows registry PATH entries).
@@ -2602,11 +2611,13 @@ Completed
     #[test]
     fn bundled_manifests_compile() {
         let m = bundled();
-        assert_eq!(m.len(), 22);
+        assert_eq!(m.len(), 24);
         assert_eq!(
             &m.iter().map(|m| m.id.as_str()).collect::<Vec<_>>()[..3],
             ["claude", "codex", "grok"]
         );
+        assert!(m.iter().any(|x| x.id == "goose"));
+        assert!(m.iter().any(|x| x.id == "omp"));
         // Reject future engine versions cleanly without panicking.
         let future = "id = \"x\"\nmin_engine_version = 99\n[[rules]]\nid = \"r\"\nstate = \"idle\"\ncontains = [\"ok\"]\n";
         assert!(Manifest::parse(future).is_err());
