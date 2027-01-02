@@ -6,6 +6,30 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.7.2
+
+### 新增与优化
+
+- **新增内置「Velvet Charcoal」低反差柔炭暗色主题**：提供参考 Herdr / Atom One Dark 的温润丝绒炭灰三阶色阶（外框 `#15171c` → 侧栏 `#181b21` → 主画布/终端同色 `#1e222a`），搭配柔和前景色与高辨识 ANSI 调色板，久看更舒适。
+- **窗口骨架比例、终端水平呼吸留白与侧栏降密精修**：
+  - 将顶栏高度调整为 `40px` 并微调 macOS 红绿灯居中位置，放宽窗口呼吸边距（`6px`）、岛间距（`5px`）与主画布圆角（`11px`）；
+  - 放宽终端左右水平内边距（默认上下 `8px`、左右 `14px` 并随用户 padding 设置等比缩放），同步对齐列数、点击选区与 Quick Select 坐标；
+  - Agent 侧栏纯历史归档项目默认收敛展示 `2` 条（活跃项目保持 `5` 条），同时优化行高、分组间距与次级时间戳透明度。
+- **全局模态弹窗同心圆角与悬浮质感升级**：
+  - 将全局弹窗卡片（`ui::card`）升级为 `16px` 大圆角与三层接触/关键/广域环境悬浮阴影（`modal_shadow`），弹出菜单同步升级为 `12px`、全局输入框与按钮统一为 `8px`，弹窗底栏增加柔和轻托底色；
+  - 柔化输入框静息边线与聚焦态强调色轮廓；精修「新建 Agent 任务」弹窗内部同心圆角、圆润药丸项目标签、无硬边框未选中 Agent 卡片与主次按钮层次。
+
+### English
+
+- **New built-in “Velvet Charcoal” dark theme**: Added a low-contrast matte charcoal theme inspired by Herdr and Atom One Dark (`#15171c` chrome → `#181b21` sidebar → `#1e222a` unified sheet & terminal canvas) with soft foreground tones for comfortable long sessions.
+- **Refined window proportions, horizontal terminal breathing room & sidebar focus**:
+  - Raised the title bar height to `40px` with centered macOS traffic lights, expanded outer breathing margin (`6px`), inter-island gap (`5px`), and main sheet radius (`11px`);
+  - Added generous horizontal terminal padding (`14px` default left/right alongside `8px` top/bottom, scaling proportionally with `terminal.padding`) while keeping column sizing, hit-testing, and Quick Select aligned;
+  - Reduced default visible items for history-only projects in the Agent sidebar to `2` (keeping `5` for active projects) with improved row heights, group spacing, and dimmer inactive timestamps.
+- **Upgraded modal concentric radii & floating depth**:
+  - Upgraded `ui::card` modals to `16px` concentric corners with a 3-layer contact/key/ambient floating shadow, `12px` popovers, `8px` inputs and buttons, and a subtly tinted dialog footer;
+  - Softened input rest borders and focus rings, and refined the **New Agent Task** dialog with concentric `10px` option cards, pill project shortcuts, borderless unselected agent chips, and clearer primary/secondary button hierarchy.
+
 ## 1.7.1
 
 ### 新增与优化
