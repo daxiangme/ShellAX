@@ -104,6 +104,7 @@ pub const R_MD: f32 = 6.;
 pub const R_SUB: f32 = 8.;
 pub const R_LG: f32 = 10.;
 pub const R_XL: f32 = 12.;
+pub const R_MODAL: f32 = 16.;
 /// Control height scale: compact (chip, segmented), default (button, input, menu item), large (palette input, dialog CTA).
 pub const H_COMPACT: f32 = 24.;
 pub const H_DEFAULT: f32 = 28.;
@@ -142,7 +143,7 @@ pub fn text_field(
     gpui_component::input::Input::new(state)
         .w_full()
         .h(px(if large { H_LARGE } else { H_DEFAULT }))
-        .rounded(px(R_MD))
+        .rounded(px(R_SUB))
         .px(px(INPUT_PX))
         .text_size(px(fs_body()))
 }
@@ -723,7 +724,7 @@ fn button_base(
         .id(id)
         .h(px(h))
         .px(px(pad))
-        .rounded(px(R_MD))
+        .rounded(px(R_SUB))
         .flex()
         .items_center()
         .justify_center()
@@ -1338,13 +1339,14 @@ pub fn dialog_body(id: impl Into<ElementId>) -> Stateful<Div> {
         .gap(px(SP_3))
 }
 
-/// 弹窗底栏：顶部发丝线、无底色；按钮右对齐，危险按钮（如有）靠左。
+/// 弹窗底栏：轻柔和托底色 + 顶部极浅发丝线；按钮右对齐，危险按钮（如有）靠左。
 pub fn dialog_footer(danger: Option<AnyElement>, children: Vec<AnyElement>) -> Div {
     div()
         .w_full()
         .flex_shrink_0()
         .px(px(SP_5))
         .py(px(SP_3))
+        .bg(crate::theme::sub_bg())
         .flex()
         .items_center()
         .gap(px(SP_2))
@@ -1384,17 +1386,18 @@ pub fn modal(card: impl IntoElement + 'static) -> Div {
         )
 }
 
-/// 弹出面（菜单、命令面板）：圆角 10、1px 锐利轮廓边框、柔和分层阴影。
+/// 弹出面（菜单、命令面板）：圆角 12、1px 锐利轮廓边框、柔和分层阴影。
 pub fn popover() -> Div {
     div()
         .max_w(px(POPOVER_MAX_W))
-        .rounded(px(R_LG))
+        .rounded(px(R_XL))
         .bg(crate::theme::overlay_card_bg(1.0))
         .border_1()
         .border_color(crate::theme::overlay_border())
         .shadow(crate::chrome::soft_shadow(true))
 }
 
+/// 居中模态卡片：16px 同心大圆角、微高光外缘与多层悬浮阴影（Apple / Linear 弹窗规范）。
 pub fn card(w: f32) -> Div {
     div()
         .w(px(w))
@@ -1404,11 +1407,11 @@ pub fn card(w: f32) -> Div {
         .min_h_0()
         .occlude()
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .rounded(px(R_LG))
+        .rounded(px(R_MODAL))
         .bg(crate::theme::overlay_card_bg(1.0))
         .border_1()
         .border_color(crate::theme::overlay_border())
-        .shadow(crate::chrome::soft_shadow(true))
+        .shadow(crate::chrome::modal_shadow())
         .flex()
         .flex_col()
         .overflow_hidden()

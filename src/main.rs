@@ -5531,8 +5531,8 @@ pub(crate) fn sync_component_theme(th: &Theme, cx: &mut App) {
         t.colors.background = theme::input_bg();
         t.colors.foreground = c(th.text);
         t.colors.border = theme::divider();
-        t.colors.input = theme::input_border();
-        t.colors.ring = c(th.accent);
+        t.colors.input = theme::divider();
+        t.colors.ring = c(th.accent).opacity(0.68);
         t.colors.caret = c(th.accent);
         t.colors.primary = c(th.accent);
         t.colors.primary_foreground = theme::on_accent();

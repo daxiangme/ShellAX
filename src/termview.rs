@@ -40,6 +40,16 @@ use crate::{config, font_size, line_h};
 
 const SCROLLBAR_W: f32 = 8.0;
 
+/// Horizontal breathing padding for terminal content: wider than vertical `pad` (Herdr/Ghostty
+/// rhythm) so text never feels cramped against the sheet edges, while scaling with user setting.
+fn term_pad_x(pad_y: f32) -> f32 {
+    if pad_y <= 0.5 {
+        0.0
+    } else {
+        (pad_y * 1.75).round().max(14.0).min(48.0)
+    }
+}
+
 /// Pixels the scrollbar takes from the cell grid.
 ///
 /// The bar is painted in the rightmost `SCROLLBAR_W` px. Right padding already
@@ -262,18 +272,19 @@ impl Render for GridLayer {
                     crate::FONT_METRIC_H.store(mh.to_bits(), Ordering::Relaxed);
                 }
                 let pad = crate::term_pad();
+                let pad_x = term_pad_x(pad);
                 // Drop the term lock before resize(); that path locks the term again.
                 let history = session
                     .as_ref()
                     .map(|s| s.term.lock().unwrap().grid().history_size())
                     .unwrap_or(0);
-                let reserve = scrollbar_reserve(pad, history);
+                let reserve = scrollbar_reserve(pad_x, history);
                 let mut s = st.borrow_mut();
                 s.cell_w = cw;
                 s.pad = pad;
                 s.bounds = bounds;
-                s.origin = bounds.origin + point(px(pad), px(pad));
-                let cols = ((f32::from(bounds.size.width) - 2.0 * pad - reserve) / cw)
+                s.origin = bounds.origin + point(px(pad_x), px(pad));
+                let cols = ((f32::from(bounds.size.width) - 2.0 * pad_x - reserve) / cw)
                     .floor()
                     .max(10.0) as usize;
                 let rows = ((f32::from(bounds.size.height) - 2.0 * pad) / line_h())
@@ -7753,6 +7764,7 @@ impl Render for TermView {
                 let st = self.st.borrow();
                 (st.cell_w, st.pad, line_h())
             };
+            let pad_x = term_pad_x(pad);
             let badge_fs = (font_size() - 1.0).max(10.0);
             let typed = qs.typed.clone();
             let mut overlay = div()
@@ -7762,7 +7774,7 @@ impl Render for TermView {
                 .size_full();
             for (i, h) in qs.hints.iter().enumerate() {
                 let matches_prefix = typed.is_empty() || h.label.starts_with(&typed);
-                let x = pad + h.start_col as f32 * cw;
+                let x = pad_x + h.start_col as f32 * cw;
                 let y = pad + h.row as f32 * lh;
                 let span_w = (h.end_col.saturating_sub(h.start_col).max(1)) as f32 * cw;
                 let text = h.text.clone();

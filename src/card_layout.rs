@@ -14,12 +14,12 @@ pub const STATUS_BTN_H: f32 = 19.;
 /// mirroring the top tab row (`EDGE_GAP + TAB_PILL_H + EDGE_GAP`).
 pub const STATUS_H: f32 = STATUS_BTN_H + 2. * EDGE_GAP;
 /// Horizontal gap between cards (sidebar card, content card, right dock, icon strip).
-pub const CARD_GAP: f32 = 3.;
+pub const CARD_GAP: f32 = 5.;
 /// 模块内容区（终端、SFTP、数据库等）与内容卡片边缘的间距，也是卡片内子卡片之间的间隙。内容卡片本身不带内边距，
 /// 通栏条（如终端路径栏）可以贴满卡片左右边缘；需要留白的内容由模块自己加这个值。
 pub const CARD_PAD: f32 = 6.;
 /// Corner radius of the content card and sub-cards.
-pub const CARD_RADIUS: f32 = crate::ui::R_LG;
+pub const CARD_RADIUS: f32 = 11.;
 pub const SUB_RADIUS: f32 = crate::ui::R_SUB;
 
 /// 辅助面板岛（左工具岛、右侧停靠卡、底部面板）：采用过渡色阶 `panel_bg`（`mantle`）与极细发丝边，衔接外层框架与中间主卡片。
@@ -71,7 +71,7 @@ mod tests {
     #[test]
     fn spacing_rules() {
         // gap above the card equals the gap above the tab pills, and the status-bar gap matches it
-        assert_eq!(EDGE_GAP, 4.);
+        assert_eq!(EDGE_GAP, 6.);
         assert!(EDGE_GAP + TAB_PILL_H * 1. + EDGE_GAP == crate::chrome::TAB_H);
         assert_eq!(EDGE_GAP + STATUS_BTN_H + EDGE_GAP, STATUS_H);
         // inter-island gutter stays tighter than inner module padding, and module padding fits inside the corner radius

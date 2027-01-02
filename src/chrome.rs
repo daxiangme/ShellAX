@@ -14,7 +14,7 @@ pub const LIGHTS_W: f32 = 76.;
 /// Title bar height. Window buttons stretch to this row.
 pub const TITLE_H: f32 = 32.;
 /// Main window: the tab strip doubles as the title bar.
-pub const TAB_H: f32 = 36.;
+pub const TAB_H: f32 = 40.;
 /// Smallest drag area always left to the right of the tabs.
 pub const MIN_DRAG_W: f32 = 48.;
 
@@ -24,7 +24,7 @@ pub fn window_options(bounds: Bounds<Pixels>, title: Option<String>) -> WindowOp
         titlebar: Some(gpui::TitlebarOptions {
             title: title.map(Into::into),
             appears_transparent: true,
-            traffic_light_position: Some(gpui::point(px(14.), px(10.))),
+            traffic_light_position: Some(gpui::point(px(14.), px(12.))),
         }),
         window_decorations: Some(
             if std::env::var_os("SHELLAX_SERVER_DECORATIONS").is_some() {
@@ -366,6 +366,23 @@ pub fn soft_shadow(strong: bool) -> Vec<gpui::BoxShadow> {
         vec![sh(0.06, 1., 2.), sh(0.10, 8., 24.), sh(0.08, 24., 48.)]
     } else {
         vec![sh(0.05, 1., 2.), sh(0.08, 4., 12.)]
+    }
+}
+
+/// Deep multi-layer floating shadow for centered modal dialogs (contact + key + wide ambient).
+pub fn modal_shadow() -> Vec<gpui::BoxShadow> {
+    let dark = cur().appearance == Appearance::Dark;
+    let sh = |a: f32, y: f32, blur: f32| gpui::BoxShadow {
+        color: gpui::black().opacity(a),
+        offset: gpui::point(px(0.), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(0.),
+        inset: false,
+    };
+    if dark {
+        vec![sh(0.28, 2., 6.), sh(0.36, 12., 28.), sh(0.46, 28., 64.)]
+    } else {
+        vec![sh(0.06, 1., 3.), sh(0.10, 10., 26.), sh(0.12, 24., 54.)]
     }
 }
 

@@ -6395,7 +6395,8 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        const DEFAULT_PROJECT_VISIBLE: usize = 6;
+        const DEFAULT_LIVE_PROJECT_VISIBLE: usize = 5;
+        const DEFAULT_HISTORY_PROJECT_VISIBLE: usize = 2;
         self.ensure_agent_hub_started(cx);
         let th = cur();
         let remote_ctx = self.active_context.remote().cloned();
@@ -7134,12 +7135,17 @@ impl Root {
             if self.agent_hub.collapsed_projects.contains(&p.name) {
                 continue;
             }
+            let default_limit = if p.has_live {
+                DEFAULT_LIVE_PROJECT_VISIBLE
+            } else {
+                DEFAULT_HISTORY_PROJECT_VISIBLE
+            };
             let limit = if query.is_empty() {
                 self.agent_hub
                     .project_limits
                     .get(&p.name)
                     .copied()
-                    .unwrap_or(DEFAULT_PROJECT_VISIBLE)
+                    .unwrap_or(default_limit)
             } else {
                 p.items.len()
             };
@@ -7216,12 +7222,17 @@ impl Root {
                     format!("{}\n{}", proj.name, short_cwd)
                 };
                 let total_items = proj.items.len();
+                let default_limit = if proj.has_live {
+                    DEFAULT_LIVE_PROJECT_VISIBLE
+                } else {
+                    DEFAULT_HISTORY_PROJECT_VISIBLE
+                };
                 let limit = if query.is_empty() {
                     self.agent_hub
                         .project_limits
                         .get(&proj.name)
                         .copied()
-                        .unwrap_or(DEFAULT_PROJECT_VISIBLE)
+                        .unwrap_or(default_limit)
                 } else {
                     total_items
                 };
@@ -7267,9 +7278,9 @@ impl Root {
                     .id(("ag-proj-row", p_idx))
                     .group(proj_gid.clone())
                     .flex_shrink_0()
-                    .h(px(30.))
+                    .h(px(32.))
                     .mx(px(ui::SP_1 + 2.))
-                    .when(p_idx > 0, |d| d.mt(px(8.)))
+                    .when(p_idx > 0, |d| d.mt(px(10.)))
                     .px(px(ui::SP_2))
                     .rounded(px(ui::R_MD))
                     .cursor_pointer()
@@ -7453,7 +7464,7 @@ impl Root {
                         None => div()
                             .flex_shrink_0()
                             .text_size(px(ui::fs_caption()))
-                            .text_color(c(th.overlay0))
+                            .text_color(c(th.overlay0).opacity(0.75))
                             .child(item.age)
                             .into_any_element(),
                     };
@@ -7497,7 +7508,7 @@ impl Root {
                         .group(row_gid.clone())
                         .relative()
                         .flex_shrink_0()
-                        .h(px(29.))
+                        .h(px(30.))
                         .mx(px(ui::SP_1 + 2.))
                         .pl(px(if select_mode { 16. } else { 22. }))
                         .pr(px(ui::SP_2))
@@ -12056,8 +12067,8 @@ fn render_running_row_el(
                 div()
                     .id(("ag-nt-proj", ri))
                     .h(px(22.))
-                    .px(px(8.))
-                    .rounded(px(ui::R_MD))
+                    .px(px(9.))
+                    .rounded_full()
                     .flex()
                     .items_center()
                     .gap(px(5.))
@@ -12132,7 +12143,7 @@ fn render_running_row_el(
                     .border_color(if on {
                         crate::theme::active_border()
                     } else {
-                        crate::theme::divider()
+                        gpui::transparent_black()
                     })
                     .bg(if on {
                         crate::theme::accent_bg()
@@ -12212,7 +12223,7 @@ fn render_running_row_el(
                     .border_color(if more_active {
                         crate::theme::active_border()
                     } else {
-                        crate::theme::divider()
+                        gpui::transparent_black()
                     })
                     .bg(if more_open {
                         crate::theme::selected_bg()
@@ -12397,16 +12408,16 @@ fn render_running_row_el(
             .id("ag-nt-browse")
             .h(px(ui::H_DEFAULT))
             .px(px(ui::SP_3))
-            .rounded(px(ui::R_MD))
+            .rounded(px(ui::R_SUB))
             .flex()
             .items_center()
             .justify_center()
             .gap(px(6.))
             .flex_shrink_0()
             .whitespace_nowrap()
-            .bg(crate::theme::elevated_surface())
+            .bg(crate::theme::sub_bg())
             .border_1()
-            .border_color(crate::theme::control_border())
+            .border_color(crate::theme::divider())
             .text_size(px(ui::fs_body()))
             .font_weight(FontWeight::MEDIUM)
             .text_color(c(th.text))
@@ -12422,7 +12433,7 @@ fn render_running_row_el(
             }));
 
         let options_card = div()
-            .rounded(px(ui::R_SUB))
+            .rounded(px(ui::R_LG))
             .bg(crate::theme::sub_bg())
             .border_1()
             .border_color(crate::theme::divider())
@@ -12840,7 +12851,7 @@ fn render_running_row_el(
                                 .child(
                                     Textarea::new(&prompt_inp)
                                         .w_full()
-                                        .rounded(px(ui::R_MD))
+                                        .rounded(px(ui::R_SUB))
                                         .text_size(px(ui::fs_body())),
                                 ),
                         )
@@ -12863,6 +12874,7 @@ fn render_running_row_el(
                         .flex_shrink_0()
                         .px(px(ui::SP_5))
                         .py(px(ui::SP_3))
+                        .bg(crate::theme::sub_bg())
                         .flex()
                         .items_center()
                         .gap(px(ui::SP_2))
@@ -12870,7 +12882,7 @@ fn render_running_row_el(
                         .border_color(crate::theme::divider())
                         .child(footer_left)
                         .child(
-                            ui::button("ag-nt-cancel", t("ui.cancel"), 0)
+                            ui::button("ag-nt-cancel", t("ui.cancel"), 3)
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .on_click(cx.listener(|this, _, _, cx| {
