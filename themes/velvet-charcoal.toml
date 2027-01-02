@@ -1,0 +1,30 @@
+# Velvet Charcoal — low-contrast matte charcoal theme inspired by Herdr & Atom One Dark.
+name = "Velvet Charcoal"
+appearance = "dark"
+
+[ui]
+crust = "#15171c"
+mantle = "#181b21"
+base = "#1e222a"
+surface0 = "#242933"
+surface1 = "#2d3340"
+surface2 = "#3b4252"
+overlay0 = "#747d8f"
+overlay1 = "#98a1b3"
+text = "#d8dee9"
+subtext = "#98a1b3"
+accent = "#61afef"
+success = "#98c379"
+error = "#e06c75"
+warning = "#e5c07b"
+info = "#56b6c2"
+
+[terminal]
+foreground = "#d8dee9"
+background = "#1e222a"
+cursor = "#d8dee9"
+cursor_text = "#1e222a"
+selection = "#323844"
+suggestion = "#677082"
+ansi = ["#3f4654","#e06c75","#98c379","#e5c07b","#61afef","#c678dd","#56b6c2","#abb2bf",
+        "#636d83","#e8828a","#a9cf8d","#ebd093","#79bdf3","#d292e6","#6ec3cd","#e5e9f0"]

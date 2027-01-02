@@ -449,6 +449,7 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
 pub const BUILTIN: &[&str] = &[
     include_str!("../themes/light.toml"),
     include_str!("../themes/dark.toml"),
+    include_str!("../themes/velvet-charcoal.toml"),
     include_str!("../themes/obsidian.toml"),
     include_str!("../themes/linear-carbon.toml"),
     include_str!("../themes/linear-paper.toml"),
