@@ -1490,6 +1490,27 @@ fn is_path_delimiter(c: char) -> bool {
 }
 
 fn split_path_line_col(raw: &str) -> (&str, Option<u32>, Option<u32>) {
+    // Support GitHub / Markdown style `#L<line>`, `#L<line>-L<end>`, `#L<line>C<col>`.
+    if let Some((body, frag)) = raw.rsplit_once('#') {
+        if !body.is_empty() {
+            if let Some(rest) = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l')) {
+                let first_seg = rest.split('-').next().unwrap_or(rest);
+                let (line_part, col_part) = first_seg
+                    .split_once('C')
+                    .or_else(|| first_seg.split_once('c'))
+                    .map(|(l, c)| (l, Some(c)))
+                    .unwrap_or((first_seg, None));
+                if !line_part.is_empty() && line_part.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(line_no) = line_part.parse::<u32>() {
+                        let col_no = col_part
+                            .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()))
+                            .and_then(|c| c.parse::<u32>().ok());
+                        return (body, Some(line_no), col_no);
+                    }
+                }
+            }
+        }
+    }
     let b = raw.as_bytes();
     let min_colon =
         if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
@@ -2494,5 +2515,20 @@ mod tests {
             "screen did not flush after DEC 2026 timeout: {:?}",
             sess.screen_text()
         );
+    }
+
+    #[test]
+    fn path_at_parses_hash_line_anchors_and_ranges() {
+        let line = "see src/main.rs#L42-L58 and ./src/ui.rs#L12C4 now";
+        let hit1 = path_at(line, 6).expect("first path hit");
+        assert_eq!(hit1.path, "src/main.rs");
+        assert_eq!(hit1.line, Some(42));
+        assert_eq!(hit1.col, None);
+
+        let pos2 = line.find("./src/ui.rs").unwrap() + 3;
+        let hit2 = path_at(line, pos2).expect("second path hit");
+        assert_eq!(hit2.path, "./src/ui.rs");
+        assert_eq!(hit2.line, Some(12));
+        assert_eq!(hit2.col, Some(4));
     }
 }

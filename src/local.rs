@@ -301,6 +301,17 @@ pub fn spawn_local_with_pane_env(
     if sh.ends_with("zsh") {
         hist_file = ".zsh_history";
     }
+    // Strip inherited parent-session / nested-agent pollution variables before starting a fresh
+    // shell so launching ShellAX from inside another coding agent or non-color wrapper never leaks
+    // stale session flags into new terminals.
+    for key in INHERITED_ENV_STRIP_EXACT {
+        cmd.env_remove(key);
+    }
+    for (k, _) in std::env::vars() {
+        if should_strip_inherited_env(&k) {
+            cmd.env_remove(&k);
+        }
+    }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     if let Some(pid) = pane_id.filter(|s| !s.is_empty()) {
@@ -406,6 +417,27 @@ pub fn spawn_local_with_pane_env(
 }
 
 /// ConPTY（win32-input-mode）特殊控制键的按键记录：按下再松开。
+/// Exact inherited environment variables stripped before launching a fresh local shell/agent
+/// so nested agent sessions or non-color callers never pollute new terminals.
+const INHERITED_ENV_STRIP_EXACT: &[&str] = &[
+    "CLAUDECODE",
+    "NO_COLOR",
+    "SHELLAX_PANE",
+    "SHELLAX_URL",
+    "SHELLAX_TOKEN",
+];
+
+fn should_strip_inherited_env(key: &str) -> bool {
+    if key.starts_with("CLAUDE_CODE_")
+        && !key.ends_with("_API_KEY")
+        && !key.ends_with("_BASE_URL")
+        && !key.ends_with("_MODEL")
+    {
+        return true;
+    }
+    false
+}
+
 /// - Ctrl+C (`0x03`): VK_C=67，扫描码=46，Unicode=ETX(3)，LEFT_CTRL_PRESSED=8。
 /// - Esc (`0x1b`): VK_ESCAPE=27，扫描码=1，Unicode=ESC(27)，无修饰键=0。
 ///   裸 0x1b 会让 ConPTY 的 VT 输入状态机停在 Escape 状态等待后续序列，导致 Claude Code `/config` 等无法用 Esc 关闭。
@@ -447,6 +479,15 @@ mod cwd_tests {
         // 作为一个命令行参数传给 powershell，避免被转义规则破坏
         assert!(!PWSH_INTEGRATION.contains('"'));
         assert!(PWSH_INTEGRATION.contains("9;9;"));
+    }
+
+    #[test]
+    fn inherited_env_filter_strips_nested_agent_vars_but_keeps_api_keys() {
+        assert!(should_strip_inherited_env("CLAUDE_CODE_ENTRYPOINT"));
+        assert!(should_strip_inherited_env("CLAUDE_CODE_SSE_PORT"));
+        assert!(!should_strip_inherited_env("CLAUDE_CODE_API_KEY"));
+        assert!(!should_strip_inherited_env("ANTHROPIC_API_KEY"));
+        assert!(!should_strip_inherited_env("PATH"));
     }
     #[test]
     fn probe_reports_a_process_cwd() {
