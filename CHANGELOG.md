@@ -6,6 +6,39 @@
 
 **版本号规则（自 1.4.1 起）**：下一个版本是 `1.4.1`；此后每月发布一次，每月把中间的次版本号加 1（`1.4.x` → `1.5.x` → `1.6.x`…），末位从 1 开始。月内的补丁发布则只递增末位。
 
+## 1.7.1
+
+### 新增与优化
+
+- **右侧 Git 代码变更与内联 Diff 审阅面板**：在 Agent 底部栏分支旁、顶栏右上角及快捷键 `Alt+Shift+D` 新增「代码变更」右侧停靠面板，自动跟随当前对话的仓库与 Worktree 目录；支持查看暂存/未暂存/未跟踪文件列表与行增删统计、点击展开内联彩色 Unified Diff、一键复制路径与二次确认撤销单文件改动，并在窗口失焦时暂停轮询、大仓库扫描耗时高时自适应降频。
+- **Agent 工作台整体视觉减噪与交互升级**：
+  - Agent 模式下隐藏冗余的底层全局终端状态栏与右侧空工具条，在顶栏右上角提供常驻的「伴生终端」「代码变更」「历史会话」紧凑入口，移除压在终端首行上的悬浮「打开终端」按钮；
+  - 多窗格分屏时为 Agent 标签内各窗格展示极简 `22px` 轻头部，并新增「柔化非焦点分屏窗格（`terminal.dim_unfocused_pane`）」半透暗幕（可在「设置 → 终端」开关），输入焦点一目了然；
+  - 侧栏项目行新增「项目视觉标记（`agents.project_mark`）」，默认采用彩色圆点并支持切换为首字母徽标或文件夹图标，同时增大项目组间距、柔化发丝分割线、美化无标题的裸 UUID 会话显示，并移除运行中会话左侧竖线指示条。
+- **后台 Agent 悬浮 Peek 快速预览**：悬停侧栏后台运行中的非焦点 Agent 行可点击眼睛图标（或 `Option+单击`）打开居中悬浮预览卡片，实时查看终端输出并在底部输入框快速回复，不打断当前主对话，支持一键「切换过去」或按 `Esc` 关闭。
+- **终端与 Agent 效率增强**：
+  - 新增 `Goose` 与 `Oh My Pi (omp)` Agent 检测清单与启动支持；新增 `Alt+Shift+1..9` 快捷直达第 1～9 个运行中 Agent；
+  - 新增「终端字重（`font.weight`）」设置（偏细 / 标准 / 中等），支持 macOS `⌘A` 终端全选、`Shift+Click` 扩展选区、文件路径 `#L` 行号/区间锚点解析，以及顶栏标签溢出时的左右隐藏数量快跳徽标；
+  - 净化本地 PTY 启动时的继承环境变量（剥离外层残留的 `CLAUDECODE`、`CLAUDE_CODE_*` 会话变量与 `NO_COLOR`），加固 Worktree 删除前预检（拒绝误删主仓库、识别 `locked` 与未提交改动并先关标签停进程再删目录），并为自动化发送链路增加 30 秒草稿防误提交保护。
+
+### 问题修复
+
+- **修复 Agent 右侧打开伴生终端时侧栏与状态栏退化为终端样式**：通过统一解析标签主 Agent 窗格，伴生终端不再在侧栏生成独立的 `本地 · zsh` 会话行或抢走选中高亮，原 Agent 对话行保持选中态并展示紧凑伴生计数胶囊（`[>_ +1]`），同时完整保留顶栏图标与底部上下文、配额、模型及任务状态栏。
+
+### English
+
+- **Right-side Git Changes & Inline Diff Dock**: Added a live **Changes** dock panel (accessible from the Agent bottom bar, top-right title bar, or `Alt+Shift+D`) that follows the active conversation's repository/worktree, shows staged/unstaged/untracked files with `+/-` line stats, renders colorized inline unified diffs, supports path copy and confirmed single-file discard, pauses polling while unfocused, and adaptively backs off on large repositories.
+- **Streamlined Agent workbench chrome & visual polish**:
+  - Hid the redundant global terminal status bar and nearly-empty right icon strip in Agent mode, placing compact persistent **Companion Terminal**, **Changes**, and **Session History** buttons in the top-right title bar and removing the text-overlapping floating **Open terminal** overlay;
+  - Added slim `22px` split pane headers for multi-pane Agent tabs along with a configurable unfocused-pane veil (`terminal.dim_unfocused_pane`) so active keyboard focus stands out immediately;
+  - Added sidebar **Project marks** (`agents.project_mark`: Color dots / Letters / Folders), improved group spacing and softer hairline dividers, replaced raw UUID history titles with readable fallbacks, and removed the left vertical bar on running sessions.
+- **Background Agent Peek overlay**: Hover any live background Agent row and click the Eye button (or `Option+Click`) to preview recent terminal output and send quick replies in a centered modal without leaving your current tab, with one-click **Switch to tab** or `Esc` to dismiss.
+- **Terminal & Agent workflow enhancements**:
+  - Added `Goose` and `Oh My Pi (omp)` detection manifests and `Alt+Shift+1..9` shortcuts to jump directly to running Agents #1–#9;
+  - Added **Terminal font weight** (`font.weight`: Light / Regular / Medium), macOS `⌘A` terminal select-all, `Shift+Click` selection extension, `#L` file line/range anchor parsing, and clickable left/right hidden-tab overflow counts;
+  - Sanitized inherited nested-agent env vars (`CLAUDECODE`, `CLAUDE_CODE_*`, `NO_COLOR`) on local PTY spawn, hardened worktree removal pre-flight (blocking main/locked checkouts and closing panes before deletion), and added a 30s draft guard for automated submits.
+- **Fix companion terminal taking over Agent styling**: Resolved primary Agent panes per tab so opening a companion terminal no longer spawns a separate shell row in the sidebar or drops the Agent icon, selection highlight, or bottom telemetry bar; instead, the conversation row stays selected with a compact companion badge (`+1`).
+
 ## 1.6.9
 
 ### 新增与优化
